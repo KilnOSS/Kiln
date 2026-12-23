@@ -35,6 +35,8 @@ Kiln does not use the host Docker CLI, a global Docker context, Docker Desktop o
 - Safe removal with an explicit confirmation (keyboard delete included).
 - Docker Compose (`config`, `up`, `ps`, `stop`) from a trusted standalone file.
 - Storage usage summary and image pulling.
+- A native menu-bar extra with on-demand status and quick actions, plus a Settings window (⌘,) for Docker VM CPU and memory.
+- A Kiln-owned Docker API socket at `~/.kiln/docker.sock` (owner-only permissions), so real Docker tooling can connect with `DOCKER_HOST=unix://$HOME/.kiln/docker.sock`.
 - Inventory caching and bounded command output to keep memory and process cost down.
 
 ## Requirements

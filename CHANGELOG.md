@@ -28,6 +28,10 @@ Work after the first snapshot.
 - Structured engine error codes (`not-found`, `in-use`, `running`, `timeout`, `invalid`, `runtime`) beside the human message.
 - `stop <id> [seconds]` and Docker `logs --timestamps`.
 - A ⌘K command palette backed by one command registry, plus Docker published ports in the run sheet.
+- A Kiln-owned Docker API socket (`~/.kiln/docker.sock`, 0600 in a 0700 directory) exposed through SSH stream-local forwarding, with controls in the runtime menu.
+- A native menu-bar extra and a Settings window for Docker VM resources.
+- Host folder sharing into the Docker guest over read-only 9p, with path validation and content-addressed staging.
+- A native storage usage sheet with per-resource rows and capacity bars.
 - New containers default to the Small preset (1 CPU, 256 MiB), which measured faster to start and uses less memory than Apple's defaults.
 - Removable `Runtime` and `Resource` community files: `SECURITY.md`, `CODE_OF_CONDUCT.md`,
   `SUPPORT.md`, `CHANGELOG.md`, `CONTRIBUTING.md`, GitHub issue/PR templates and a CI
