@@ -303,8 +303,8 @@ struct Workspace: View {
             pending = [:]; settled = []; inFlight = []
             composeFilter = nil; composeError = nil; composeOutput = nil
         }
-        .onChange(of: composeFile) { composeError = nil; composeOutput = nil }
-        .onChange(of: project) { composeError = nil; composeOutput = nil }
+        .onChange(of: composeFile) { resetComposeOutput() }
+        .onChange(of: project) { resetComposeOutput() }
         .task(id: runtime.rawValue + resource.rawValue + refresh.uuidString) {
             let provider = runtime, section = resource
             let reply = await inventory.load(provider, section) {
@@ -537,6 +537,11 @@ struct Workspace: View {
                 confirmDelete = true
             }
         }
+    }
+
+    private func resetComposeOutput() {
+        composeError = nil
+        composeOutput = nil
     }
 
     private func newItem() {
