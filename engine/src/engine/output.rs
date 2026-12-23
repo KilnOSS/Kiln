@@ -190,6 +190,10 @@ fn collect(
     let deadline = Instant::now() + timeout;
     let (mut out_open, mut err_open) = (true, true);
     let mut timed_out = false;
+    // Short slice right after any activity so a just-exited child is noticed
+    // promptly; back off while nothing happens so a long quiet command does
+    // not wake dozens of times a second.
+    let mut slice = Duration::from_millis(5);
     let status = loop {
         if let Some(status) = child.try_wait()? {
             break status;
@@ -201,7 +205,7 @@ fn collect(
             let _ = child.kill();
             break child.wait()?;
         }
-        let wait = (deadline - now).min(Duration::from_millis(200));
+        let wait = (deadline - now).min(slice);
         let mut fds = [
             libc::pollfd {
                 fd: if out_open { out_fd } else { -1 },
@@ -230,6 +234,11 @@ fn collect(
         if err_open && fds[1].revents != 0 {
             err_open = read_once(&mut err, &mut err_sink, &mut buf);
         }
+        slice = if ready > 0 {
+            Duration::from_millis(5)
+        } else {
+            (slice * 2).min(Duration::from_millis(200))
+        };
     };
     drain_rest(&mut out, out_fd, &mut out_sink, &mut buf);
     drain_rest(&mut err, err_fd, &mut err_sink, &mut buf);
