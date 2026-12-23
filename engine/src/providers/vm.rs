@@ -38,8 +38,12 @@ impl Default for VmConfig {
     }
 }
 
+pub(crate) fn home() -> Result<PathBuf> {
+    Ok(PathBuf::from(env::var("HOME")?))
+}
+
 pub(crate) fn root() -> Result<PathBuf> {
-    Ok(PathBuf::from(env::var("HOME")?).join(".kiln"))
+    Ok(home()?.join(".kiln"))
 }
 
 /// Reuse one authenticated SSH transport across engine calls. The control
@@ -239,6 +243,25 @@ fn network_args() -> Vec<String> {
     ]
 }
 
+/// One fixed 9p export of the share root. The path is a QEMU option value, so
+/// a comma inside it would start another fsdev option; reject that instead of
+/// letting a home directory with a comma change the device configuration.
+fn share_args(shares: &Path) -> Result<Vec<String>> {
+    let path = shares
+        .to_str()
+        .context("The share root is not valid UTF-8")?;
+    ensure!(
+        !path.contains(','),
+        "Cannot share folders from a home directory containing a comma"
+    );
+    Ok(vec![
+        "-fsdev".to_owned(),
+        format!("local,id=kilnfs,path={path},security_model=none,readonly=on,multidevs=remap"),
+        "-device".to_owned(),
+        "virtio-9p-pci,fsdev=kilnfs,mount_tag=kiln".to_owned(),
+    ])
+}
+
 /// Parse a pid file, rejecting empty, malformed and non-positive values.
 fn parse_pid(text: &str) -> Option<u32> {
     text.trim().parse::<u32>().ok().filter(|pid| *pid > 0)
@@ -304,6 +327,9 @@ pub(crate) fn start() -> Result<String> {
         fs::create_dir_all(&home)?;
     }
     restrict(&home, 0o700)?;
+    let shares = home.join(super::share::SHARE_DIR);
+    fs::create_dir_all(&shares)?;
+    restrict(&shares, 0o700)?;
     let bin = PathBuf::from("/opt/homebrew/bin/qemu-system-aarch64");
     ensure!(bin.exists(), "Install QEMU with Homebrew for Docker mode");
     if running(&home) {
@@ -356,6 +382,7 @@ pub(crate) fn start() -> Result<String> {
             .args(&resources)
             .args(disk_args())
             .args(network_args())
+            .args(share_args(&shares)?)
             .args([
                 "-bios",
                 "/opt/homebrew/share/qemu/edk2-aarch64-code.fd",
@@ -473,6 +500,24 @@ mod tests {
         // Slirp cannot provide more than one queue, so no multiqueue flags.
         assert!(!args.iter().any(|arg| arg.contains("mq=on")));
         assert!(!args.iter().any(|arg| arg.contains("queues=")));
+    }
+
+    #[test]
+    fn shares_use_one_fixed_read_only_export() {
+        let args = share_args(Path::new("/Users/me/.kiln/shares")).unwrap();
+        assert_eq!(
+            args,
+            [
+                "-fsdev",
+                "local,id=kilnfs,path=/Users/me/.kiln/shares,security_model=none,readonly=on,multidevs=remap",
+                "-device",
+                "virtio-9p-pci,fsdev=kilnfs,mount_tag=kiln",
+            ]
+        );
+        // The path is never folded into a shell string.
+        assert!(args.iter().all(|arg| !arg.contains(char::is_whitespace)));
+        // A comma in the home path would inject an fsdev option.
+        assert!(share_args(Path::new("/Users/me,evil/.kiln/shares")).is_err());
     }
 
     #[test]

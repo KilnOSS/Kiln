@@ -2,7 +2,8 @@
 # Create a private, persistent ARM guest; no global Docker context changes.
 set -euo pipefail
 umask 077
-mkdir -p "$HOME/.kiln"
+mkdir -p "$HOME/.kiln/shares"
+chmod 700 "$HOME/.kiln/shares"
 cd "$HOME/.kiln"
 
 # A disk without its backing image cannot boot; qemu-img would only report it cryptically.
@@ -123,6 +124,15 @@ runcmd:
           systemctl restart docker || true
         fi
       fi
+    fi
+  # Mount the read-only 9p export of ~/.kiln/shares. The device is fixed at VM
+  # boot, so a guest that was created before sharing existed simply skips it;
+  # the engine mounts it on demand or asks for a restart.
+  - |
+    set -eu
+    install -d -m 0755 /mnt/kiln
+    if ! grep -qs ' /mnt/kiln ' /proc/mounts; then
+      mount -t 9p -o trans=virtio,version=9p2000.L,ro,cache=none,msize=1048576,access=any kiln /mnt/kiln || true
     fi
   - [touch, /var/lib/kiln-ready]
 CLOUD

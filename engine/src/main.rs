@@ -7,7 +7,7 @@ use crate::providers::apple::{
     copy_paths, disk_rows, disk_summary, launch, log_command, rejects_json_format, stats_line,
     stop_time,
 };
-use crate::providers::{command, forward, remove_command, vm};
+use crate::providers::{command, forward, remove_command, share, vm};
 use anyhow::{bail, ensure, Context, Result};
 use serde_json::{json, Value};
 use std::{env, fs::File};
@@ -103,6 +103,14 @@ fn run(args: &[String]) -> Result<Value> {
             let name = arg(0)?;
             let image = arg(1)?;
             if action == "run-published" && d {
+                // Host paths only exist on the Mac, so stage them into the 9p
+                // export and hand Docker the guest path instead. Do this before
+                // touching the forward ledger so a failure changes nothing.
+                let (extra, shared) =
+                    share::rewrite_args(rest.get(3..).unwrap_or_default(), &vm::home()?)?;
+                if shared {
+                    share::ensure_mounted()?;
+                }
                 let (host, guest) = ports(arg(2)?)?;
                 forward::validate_ports(host, guest)?;
                 ensure!(vm::is_running(), "Start the Docker VM first");
@@ -125,8 +133,11 @@ fn run(args: &[String]) -> Result<Value> {
                 // interface so slirp can reach it; the container port is the
                 // same number the UI typed.
                 let published = format!("{guest}:{guest}");
-                let mut cmd = vec!["run", "-d", "--name", name, "-p", published.as_str(), image];
-                cmd.extend(rest[3..].iter().map(String::as_str));
+                let (options, tail) = share::split_docker_args(&extra);
+                let mut cmd = vec!["run", "-d", "--name", name, "-p", published.as_str()];
+                cmd.extend(options.iter().map(String::as_str));
+                cmd.push(image);
+                cmd.extend(tail.iter().map(String::as_str));
                 match command(true, &cmd).and_then(|mut c| checked(&mut c)) {
                     Ok(text) => {
                         if let Some(entry) = ledger.last_mut() {
@@ -159,9 +170,23 @@ fn run(args: &[String]) -> Result<Value> {
                 cmd.extend(["-p", &binding]);
                 offset += 1;
             }
-            cmd.push(image);
-            cmd.extend(rest[offset..].iter().map(String::as_str));
-            call("run", &cmd)?
+            let extra = rest[offset..].to_vec();
+            if d {
+                let (rewritten, shared) = share::rewrite_args(&extra, &vm::home()?)?;
+                if shared {
+                    share::ensure_mounted()?;
+                }
+                // Docker options must precede the image; the rest is the command.
+                let (options, tail) = share::split_docker_args(&rewritten);
+                cmd.extend(options.iter().map(String::as_str));
+                cmd.push(image);
+                cmd.extend(tail.iter().map(String::as_str));
+                call("run", &cmd)?
+            } else {
+                cmd.push(image);
+                cmd.extend(extra.iter().map(String::as_str));
+                call("run", &cmd)?
+            }
         }
         "stop" => {
             let id = arg(0)?;
