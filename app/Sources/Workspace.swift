@@ -125,6 +125,8 @@ struct Workspace: View {
                 snapshot: snapshot,
                 busy: busy,
                 onStorage: { showStorage = true },
+                onSocket: { act("Docker socket", ["socket"]) },
+                onSocketStop: { act("Stop Docker socket", ["socket-stop"]) },
                 onStart: { act("Start", ["boot"]) },
                 onStop: { confirmStop = true }
             )

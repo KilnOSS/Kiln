@@ -5,6 +5,8 @@ struct Sidebar: View {
     let snapshot: Reply?
     let busy: Bool
     let onStorage: () -> Void
+    let onSocket: () -> Void
+    let onSocketStop: () -> Void
     let onStart: () -> Void
     let onStop: () -> Void
 
@@ -39,6 +41,12 @@ struct Sidebar: View {
                     Spacer()
                     Menu {
                         Button("Storage usage") { onStorage() }
+                        if runtime == .docker {
+                            Divider()
+                            Button("Start Docker socket") { onSocket() }
+                            Button("Stop Docker socket") { onSocketStop() }
+                        }
+                        Divider()
                         Button("Start runtime") { onStart() }
                         Button("Stop runtime", role: .destructive) { onStop() }
                     } label: { Image(systemName: "power") }
