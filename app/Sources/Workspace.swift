@@ -503,7 +503,10 @@ struct Workspace: View {
                         busy: busy,
                         reduceTransparency: reduceTransparency,
                         onRetry: { reload() },
-                        onStart: { act("Start", ["boot"]) }
+                        onStart: { act("Start", ["boot"]) },
+                        onStartKubernetes: resource.isKubernetes
+                            ? { act("Kubernetes", ["k8s-start"]) }
+                            : nil
                     )
                 }
             } else if rows.isEmpty {

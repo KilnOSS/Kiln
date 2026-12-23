@@ -49,6 +49,7 @@ struct RuntimeErrorView: View {
     let reduceTransparency: Bool
     let onRetry: () -> Void
     let onStart: () -> Void
+    var onStartKubernetes: (() -> Void)? = nil
 
     private var material: AnyShapeStyle {
         reduceTransparency
@@ -70,7 +71,12 @@ struct RuntimeErrorView: View {
                 .multilineTextAlignment(.center).frame(width: 385)
             HStack(spacing: 10) {
                 Button("Retry") { onRetry() }.buttonStyle(.bordered)
-                StartRuntimeButton(onStart: onStart)
+                if let onStartKubernetes {
+                    Button("Start Kubernetes") { onStartKubernetes() }
+                        .buttonStyle(.borderedProminent)
+                } else {
+                    StartRuntimeButton(onStart: onStart)
+                }
             }
             .padding(8)
             .background(material, in: Capsule())
