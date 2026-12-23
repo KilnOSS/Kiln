@@ -129,18 +129,22 @@ struct LogSheet: View {
                     ForEach(stream.lines) { line in
                         Text(line.text)
                             .font(.system(.body, design: .monospaced))
-                            .textSelection(.enabled)
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .padding(.horizontal, 8)
                             .padding(.vertical, 1)
-                            .background(
-                                stream.matchIDs.contains(line.id)
-                                    ? Color.yellow.opacity(0.18) : Color.clear
-                            )
+                            // A conditional background view rather than a
+                            // ternary color: non-matching lines draw nothing.
+                            .background {
+                                if stream.matchIDs.contains(line.id) {
+                                    Color.yellow.opacity(0.18)
+                                }
+                            }
                             .id(line.id)
                     }
                 }
                 .padding(.vertical, 4)
+                // One modifier for the whole console instead of one per line.
+                .textSelection(.enabled)
             }
             .defaultScrollAnchor(.bottom)
             .overlay {
