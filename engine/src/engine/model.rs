@@ -75,10 +75,32 @@ pub(crate) fn row(v: &Value, k: &str, d: bool) -> Result<Value> {
                 detail = published;
             }
         }
+    } else if d && k == "containers" {
+        local_ports = docker_local_ports(&detail);
     }
     Ok(
         json!({"key":id,"name":name,"source":source,"state":status,"detail":detail,"limits":limits(v),"localPorts":local_ports}),
     )
+}
+
+/// Host ports Docker published, parsed from entries like
+/// `127.0.0.1:8080->80/tcp`. Entries without a host port (`80/tcp`) are skipped.
+fn docker_local_ports(ports: &str) -> Vec<u16> {
+    let mut out = Vec::new();
+    for entry in ports.split(',') {
+        let Some((host, _)) = entry.trim().split_once("->") else {
+            continue;
+        };
+        let Some((_, port)) = host.rsplit_once(':') else {
+            continue;
+        };
+        if let Ok(port) = port.parse::<u16>() {
+            if port > 0 && !out.contains(&port) {
+                out.push(port);
+            }
+        }
+    }
+    out
 }
 
 pub(crate) fn human_bytes(n: u64) -> String {
@@ -159,6 +181,27 @@ mod tests {
         )
         .unwrap();
         assert_eq!(r["name"], "db");
+    }
+
+    #[test]
+    fn docker_published_ports() {
+        assert_eq!(
+            docker_local_ports("127.0.0.1:8080->80/tcp, 0.0.0.0:8443->443/tcp"),
+            [8080, 8443]
+        );
+        assert_eq!(docker_local_ports("80/tcp"), Vec::<u16>::new());
+        assert_eq!(docker_local_ports(":::9090->90/tcp"), [9090]);
+        assert_eq!(
+            docker_local_ports("127.0.0.1:8080->80/tcp, 127.0.0.1:8080->81/tcp"),
+            [8080]
+        );
+        let r = row(
+            &json!({"ID":"abc","Names":"web","State":"running","Ports":"127.0.0.1:8080->80/tcp"}),
+            "containers",
+            true,
+        )
+        .unwrap();
+        assert_eq!(r["localPorts"], json!([8080]));
     }
 
     #[test]
