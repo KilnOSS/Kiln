@@ -494,9 +494,12 @@ fn live_owners() -> Option<(Vec<String>, Vec<String>)> {
 
 /// Remove ledger rows whose container or Compose project no longer exists. On
 /// a running VM this also tears down any listener the stale row still owns.
-pub(crate) fn reconcile(home: &Path) -> Result<()> {
+///
+/// Returns whether the guest answered the listing: when it did, the caller
+/// already knows Docker is up and needs no second SSH probe.
+pub(crate) fn reconcile(home: &Path) -> Result<bool> {
     let Some((names, projects)) = live_owners() else {
-        return Ok(());
+        return Ok(false);
     };
     let entries = load(home);
     let (kept, stale): (Vec<_>, Vec<_>) = entries.into_iter().partition(|entry| {
@@ -504,11 +507,12 @@ pub(crate) fn reconcile(home: &Path) -> Result<()> {
             || projects.iter().any(|project| project == &entry.container)
     });
     if stale.is_empty() {
-        return Ok(());
+        return Ok(true);
     }
     // Best effort: a failed removal is ignored, as it was per row before.
     let _ = hmp_session(&forward_commands(&stale, false), false);
-    save(home, &kept)
+    save(home, &kept)?;
+    Ok(true)
 }
 
 /// Plan the host-port assignments for one Compose project.

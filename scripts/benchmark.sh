@@ -807,7 +807,7 @@ if docker_ok and docker_has_image(ALPINE):
     register("docker", exec_name)
     try:
         created = docker_cmd(["run", "-d", "--name", exec_name, ALPINE,
-                              "sleep", "600"])
+                              "sleep", "7200"])
         created_ok = created.returncode == 0
     except Exception:
         created_ok = False
@@ -865,9 +865,12 @@ if docker_ok:
         http_image, http_args = NGINX, []
     elif docker_has_image(ALPINE):
         http_image = ALPINE
+        # alpine's busybox has no httpd applet, so answer one request per
+        # connection with nc (which the image does ship).
         http_args = ["sh", "-c",
-                     "mkdir -p /var/www && echo ok > /var/www/index.html && "
-                     "exec httpd -f -p 80 -h /var/www"]
+                     "while true; do printf "
+                     "'HTTP/1.1 200 OK\\r\\nContent-Length: 2\\r\\nConnection: close\\r\\n\\r\\nok' "
+                     "| nc -l -p 80; done"]
 
 if http_image:
     def http_ready_docker():

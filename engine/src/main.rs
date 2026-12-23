@@ -156,6 +156,25 @@ fn run(args: &[String]) -> Result<Outcome> {
         }
         "shutdown" => call("system stop", &["system", "stop"])?,
         "pull" => call("image pull", &["image", "pull", arg(0)?])?,
+        // Tag and push work on both providers; each value is validated as a
+        // reference (non-empty, no leading dash) before it reaches argv.
+        "tag" => {
+            ensure!(rest.len() == 2, "Expected a source and a target reference");
+            let (source, target) = (arg(0)?, arg(1)?);
+            if d {
+                call("tag", &["tag", source, target])?
+            } else {
+                call("image tag", &["image", "tag", source, target])?
+            }
+        }
+        "push" => {
+            let reference = arg(0)?;
+            if d {
+                call("push", &["push", reference])?
+            } else {
+                call("image push", &["image", "push", reference])?
+            }
+        }
         "build" => {
             ensure!(
                 (2..=3).contains(&rest.len()),
@@ -432,7 +451,7 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::{delete_target, runtime_running};
+    use super::{delete_target, run, runtime_running};
 
     #[test]
     fn runtime_status_is_parsed_conservatively() {
@@ -441,6 +460,16 @@ mod tests {
             "apiserver is not running and not registered with launchd"
         ));
         assert!(!runtime_running(""));
+    }
+
+    #[test]
+    fn tag_and_push_validate_references() {
+        let args = |list: &[&str]| list.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        // A leading dash or an empty value is rejected before any CLI runs.
+        assert!(run(&args(&["apple", "tag", "-bad", "ok"])).is_err());
+        assert!(run(&args(&["docker", "tag", "ok", ""])).is_err());
+        assert!(run(&args(&["apple", "tag", "only-one"])).is_err());
+        assert!(run(&args(&["docker", "push", "-x"])).is_err());
     }
 
     #[test]

@@ -461,9 +461,11 @@ pub(crate) fn start() -> Result<String> {
     ensure!(bin.exists(), "Install QEMU with Homebrew for Docker mode");
     if running(&home) {
         // The VM survived an engine restart: drop ledger rows whose container
-        // no longer exists before reporting the existing instance.
-        super::forward::reconcile(&home)?;
-        return Ok(running_message(ready(&home)).into());
+        // no longer exists before reporting the existing instance. A successful
+        // reconcile already proved Docker answers, so the extra SSH probe is
+        // only needed when the guest did not respond.
+        let answered = super::forward::reconcile(&home)?;
+        return Ok(running_message(answered || ready(&home)).into());
     }
     for stale in ["qmp.sock", "vm.pid"] {
         let path = home.join(stale);
