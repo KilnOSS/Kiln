@@ -72,6 +72,11 @@ WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/${FIXTURE_PREFIX}.XXXXXX")"
 REGISTRY="$WORK_DIR/fixtures.txt"
 SHARE_STAGE_REGISTRY="$WORK_DIR/share-stages.txt"
 MOUNT_DIR="$WORK_DIR/mount"
+# The engine multiplexes SSH. The app-path cases reuse one master, but its
+# socket lives here (not in ~/.kiln) so it is removed with this run's fixtures.
+# Unix socket paths are limited to ~104 bytes on macOS, so this short-lived
+# directory is under /tmp rather than the possibly deep TMPDIR.
+SSH_CONTROL_DIR="$(mktemp -d /tmp/kiln-bench-ssh.XXXXXX)"
 mkdir -p "$MOUNT_DIR"
 : >"$REGISTRY"
 : >"$SHARE_STAGE_REGISTRY"
@@ -96,6 +101,20 @@ kiln_ssh() {
       -p 55229 \
       ubuntu@127.0.0.1 "$@"
   )
+}
+
+# Best-effort close of the multiplexed master opened by the app-path cases.
+# The control socket is under SSH_CONTROL_DIR, so the exit command must use the
+# same ControlPath (%C expands identically for the same host/port/user).
+close_ssh_master() {
+  [[ -d "$SSH_CONTROL_DIR" ]] || return 0
+  (
+    cd -- "$KILN_HOME" 2>/dev/null || exit 0
+    ssh -F /dev/null -o BatchMode=yes -o IdentitiesOnly=yes \
+      -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile=known_hosts \
+      -o "ControlPath=$SSH_CONTROL_DIR/master-%C" \
+      -i id_ed25519 -p 55229 ubuntu@127.0.0.1 -O exit
+  ) >/dev/null 2>&1 || true
 }
 
 # True only when the VM is already up and reachable. Never starts anything.
@@ -147,6 +166,8 @@ cleanup() {
       rm -rf -- "$HOME/.kiln/shares/$id"
     done <"$SHARE_STAGE_REGISTRY"
   fi
+  close_ssh_master
+  rm -rf -- "$SSH_CONTROL_DIR"
   rm -rf -- "$WORK_DIR"
   exit "$status"
 }
@@ -214,7 +235,7 @@ echo
 
 export PREFIX="$FIXTURE_PREFIX" RUNS DOCKER_RUNS WARMUP SEED MOUNT_RUNS DOCKER_MOUNT_RUNS MOUNT_MB
 export CONTAINER DOCKER ENGINE MOUNT_DIR REGISTRY
-export DOCKER_VM DOCKER_VM_REASON KILN_HOME SHARE_STAGE_REGISTRY
+export DOCKER_VM DOCKER_VM_REASON KILN_HOME SHARE_STAGE_REGISTRY CONTROL_DIR="$SSH_CONTROL_DIR"
 
 python3 - <<'PY'
 import json
@@ -251,28 +272,47 @@ NGINX = "nginx:alpine"
 DEVNULL = subprocess.DEVNULL
 CORES = os.cpu_count() or 1
 
-# Same connection details as the engine, but no multiplexing socket.
-SSH_BASE = [
+# Same connection details as the engine, but without multiplexing. Used for
+# fixture setup and as the no-master baseline.
+SSH_COMMON = [
     "ssh", "-F", "/dev/null",
     "-o", "ConnectTimeout=4", "-o", "BatchMode=yes",
     "-o", "IdentitiesOnly=yes",
     "-o", "StrictHostKeyChecking=accept-new",
     "-o", "UserKnownHostsFile=known_hosts",
-    "-o", "ControlMaster=no", "-o", "ControlPath=none",
-    "-i", "id_ed25519", "-p", "55229", "ubuntu@127.0.0.1",
 ]
+SSH_HOST = ["-i", "id_ed25519", "-p", "55229", "ubuntu@127.0.0.1"]
+SSH_BASE = SSH_COMMON + ["-o", "ControlMaster=no", "-o", "ControlPath=none"] + SSH_HOST
+# The engine's options (engine/src/providers/vm.rs): reuse one SSH master.
+# The socket is under this run's work dir, not ~/.kiln, so cleanup removes it.
+CONTROL_DIR = os.environ["CONTROL_DIR"]
+SSH_WARM = SSH_COMMON + [
+    "-o", "ControlMaster=auto",
+    "-o", f"ControlPath={CONTROL_DIR}/master-%C",
+    "-o", "ControlPersist=60",
+    "-o", "ServerAliveInterval=15",
+] + SSH_HOST
 
 
-def guest(remote, timeout=180):
+def guest(remote, timeout=180, argv=None):
     return subprocess.run(
-        SSH_BASE + [remote], cwd=KILN_HOME,
+        (argv or SSH_BASE) + [remote], cwd=KILN_HOME,
         capture_output=True, text=True, timeout=timeout,
     )
+
+
+def guest_warm(remote, timeout=180):
+    return guest(remote, timeout=timeout, argv=SSH_WARM)
 
 
 def docker_cmd(args, timeout=180):
     remote = "sudo -n docker " + " ".join(shlex.quote(str(a)) for a in args)
     return guest(remote, timeout=timeout)
+
+
+def docker_cmd_warm(args, timeout=180):
+    remote = "sudo -n docker " + " ".join(shlex.quote(str(a)) for a in args)
+    return guest_warm(remote, timeout=timeout)
 
 
 def timed(cmd, timeout=60):
@@ -289,6 +329,15 @@ def timed_docker(args, timeout=60):
     start = time.perf_counter()
     try:
         rc = docker_cmd(args, timeout=timeout).returncode
+    except subprocess.TimeoutExpired:
+        return (time.perf_counter() - start) * 1000.0, 124
+    return (time.perf_counter() - start) * 1000.0, rc
+
+
+def timed_docker_warm(args, timeout=60):
+    start = time.perf_counter()
+    try:
+        rc = docker_cmd_warm(args, timeout=timeout).returncode
     except subprocess.TimeoutExpired:
         return (time.perf_counter() - start) * 1000.0, 124
     return (time.perf_counter() - start) * 1000.0, rc
@@ -369,7 +418,43 @@ def print_snapshot(label, snap):
         print("   no contention gate tripped")
 
 
-print_snapshot("before", host_snapshot())
+# Absolute-number gate. A contended host may still be used for paired deltas
+# (same round, same conditions) but never for absolute medians or rankings.
+ABSOLUTE_GATE = {}
+
+
+def gate_reasons(snap):
+    reasons = []
+    if snap["load"][0] > CORES / 2:
+        reasons.append(f"1-min load {snap['load'][0]:.2f} > half of {CORES} cores")
+    if snap["swap_used_mib"] > 0:
+        reasons.append(f"swap in use ({snap['swap_used_mib']:.0f} MiB)")
+    return reasons
+
+
+def update_gate(snap):
+    for reason in gate_reasons(snap):
+        ABSOLUTE_GATE[reason] = True
+
+
+def gate_text():
+    return "; ".join(ABSOLUTE_GATE)
+
+
+def report_gate(stage):
+    if not ABSOLUTE_GATE:
+        print(f"== Absolute-number gate ({stage}): clear ==")
+        return
+    print(f"== Absolute-number gate ({stage}): ABORTED ==")
+    for reason in ABSOLUTE_GATE:
+        print(f"   reason: {reason}")
+    print("   Absolute medians/IQR/min/max are suppressed; paired deltas still print.")
+
+
+before_snapshot = host_snapshot()
+print_snapshot("before", before_snapshot)
+update_gate(before_snapshot)
+report_gate("before measurement")
 print()
 
 # --- Docker endpoint verification ---------------------------------------
@@ -673,22 +758,50 @@ if docker_ok and docker_has_image(ALPINE):
     except Exception:
         created_ok = False
     if created_ok:
-        def exec_docker():
+        # Prime the multiplexed master once; the warm case also re-primes
+        # untimed before each sample so a ControlPersist expiry between rounds
+        # is not charged to exec.
+        try:
+            guest_warm("true", timeout=10)
+        except Exception:
+            pass
+
+        def exec_docker_warm():
+            try:
+                guest_warm("true", timeout=10)
+            except Exception:
+                pass
+            ms, rc = timed_docker_warm(["exec", exec_name, "true"])
+            return ms if rc == 0 else None
+
+        def exec_docker_nomaster():
             ms, rc = timed_docker(["exec", exec_name, "true"])
             return ms if rc == 0 else None
 
-        add_case("docker exec <warm alpine> true (Kiln Docker)", exec_docker,
-                 key="docker_exec", runs=DOCKER_RUNS)
-    else:
-        add_case("docker exec <warm alpine> true (Kiln Docker)", None, False,
-                 "could not start the warm container", key="docker_exec",
+        add_case("docker exec <warm alpine> true (Kiln Docker, warm SSH master)",
+                 exec_docker_warm, key="docker_exec", pair="docker_exec_master",
                  runs=DOCKER_RUNS)
+        add_case("docker exec <warm alpine> true (Kiln Docker, no SSH master)",
+                 exec_docker_nomaster, key="docker_exec_nomaster",
+                 pair="docker_exec_master", runs=DOCKER_RUNS)
+    else:
+        for label, key in [
+            ("docker exec <warm alpine> true (Kiln Docker, warm SSH master)",
+             "docker_exec"),
+            ("docker exec <warm alpine> true (Kiln Docker, no SSH master)",
+             "docker_exec_nomaster"),
+        ]:
+            add_case(label, None, False, "could not start the warm container",
+                     key=key, pair="docker_exec_master", runs=DOCKER_RUNS)
 else:
     reason = (docker_reason if not docker_ok else
               f"{ALPINE} not present in the Kiln Docker VM; never pulled")
     for label, key in [
         ("docker run --rm alpine true (Kiln Docker cold start)", "docker_cold"),
-        ("docker exec <warm alpine> true (Kiln Docker)", "docker_exec"),
+        ("docker exec <warm alpine> true (Kiln Docker, warm SSH master)",
+         "docker_exec"),
+        ("docker exec <warm alpine> true (Kiln Docker, no SSH master)",
+         "docker_exec_nomaster"),
     ]:
         add_case(label, None, False, reason, key=key, runs=DOCKER_RUNS)
 
@@ -707,11 +820,17 @@ if http_image:
         port = free_port()
         name = new_name()
         register("docker", name)
+        # Use the engine-style warm master for the run and every probe, so the
+        # readiness poll is not dominated by an SSH handshake per iteration.
+        try:
+            guest_warm("true", timeout=10)
+        except Exception:
+            pass
         start = time.perf_counter()
         try:
-            run = docker_cmd(["run", "-d", "--name", name,
-                              "-p", f"127.0.0.1:{port}:80",
-                              http_image] + http_args)
+            run = docker_cmd_warm(["run", "-d", "--name", name,
+                                   "-p", f"127.0.0.1:{port}:80",
+                                   http_image] + http_args)
             if run.returncode != 0:
                 return None
             deadline = start + 30
@@ -719,7 +838,7 @@ if http_image:
                      f"wget -qO- http://127.0.0.1:{port}/ >/dev/null 2>&1")
             while time.perf_counter() < deadline:
                 try:
-                    if guest(probe, timeout=10).returncode == 0:
+                    if guest_warm(probe, timeout=10).returncode == 0:
                         return (time.perf_counter() - start) * 1000.0
                 except subprocess.TimeoutExpired:
                     pass
@@ -727,7 +846,7 @@ if http_image:
             return None
         finally:
             try:
-                docker_cmd(["rm", "-f", name], timeout=30)
+                docker_cmd_warm(["rm", "-f", name], timeout=30)
             except Exception:
                 pass
 
@@ -816,17 +935,21 @@ def summary(samples):
     values = sorted(s["value"] for s in samples if s["ok"])
     attempts = len(samples)
     failures = attempts - len(values)
+    rate = (100.0 * failures / attempts) if attempts else 0.0
+    counts = f"n={len(values)}/{attempts} fail={failures} ({rate:.0f}%)"
     if not values:
-        return f"n=0/{attempts} fail={failures} (no successful samples)"
+        head = f"{counts} (no successful samples)"
+        return (f"{head} absolute values suppressed: {gate_text()}"
+                if ABSOLUTE_GATE else head)
     median = statistics.median(values)
     if len(values) >= 2:
         q1, q3 = quantile_pair(values)
         spread = f"IQR={q3 - q1:.2f} [{q1:.2f}-{q3:.2f}]"
     else:
         spread = "IQR=n/a"
-    rate = (100.0 * failures / attempts) if attempts else 0.0
-    return (f"n={len(values)}/{attempts} fail={failures} ({rate:.0f}%) "
-            f"median={median:.2f} {spread} "
+    if ABSOLUTE_GATE:
+        return f"{counts} absolute median/IQR/min/max suppressed: {gate_text()}"
+    return (f"{counts} median={median:.2f} {spread} "
             f"min={values[0]:.2f} max={values[-1]:.2f}")
 
 
@@ -855,7 +978,8 @@ print()
 by_key = {case["key"]: case for case in cases if case["key"]}
 print("== Paired deltas (paired by round, ABBA; positive = A slower than B) ==")
 printed_pair = False
-for a_key, b_key in [("kiln_containers", "apple_list")]:
+for a_key, b_key in [("kiln_containers", "apple_list"),
+                     ("docker_exec_nomaster", "docker_exec")]:
     a, b = by_key.get(a_key), by_key.get(b_key)
     if not a or not b:
         continue
@@ -906,7 +1030,11 @@ def median_for(key):
 
 
 def cell(value):
-    return "not measured" if value is None else f"{value:.2f}"
+    if value is None:
+        return "not measured"
+    if ABSOLUTE_GATE:
+        return "suppressed"
+    return f"{value:.2f}"
 
 
 print("== Comparison (median; ms unless noted; NOT a ranking) ==")
@@ -916,7 +1044,8 @@ for label, orb, apple, docker in [
     ("Docker ps (running)", None, None, "docker_ps"),
     ("Kiln engine list", None, "kiln_containers", None),
     ("Cold start alpine", "orb_cold", "apple_cold", "docker_cold"),
-    ("Exec (warm container)", None, None, "docker_exec"),
+    ("Exec (warm, SSH master)", None, None, "docker_exec"),
+    ("Exec (warm, no master)", None, None, "docker_exec_nomaster"),
     ("Start-to-HTTP-ready", "orb_http", "apple_http", "docker_http"),
 ]:
     print(f"  {label:<26} {cell(median_for(orb)):>12} "
@@ -939,16 +1068,20 @@ mount_medians = {}
 
 
 def mount_summary(values, attempts):
-    if not values:
-        return f"n=0/{attempts} fail={attempts}"
     failures = attempts - len(values)
+    counts = f"n={len(values)}/{attempts} fail={failures}"
+    if not values:
+        return (f"{counts} absolute MB/s suppressed: {gate_text()}"
+                if ABSOLUTE_GATE else counts)
     median = statistics.median(values)
     if len(values) >= 2:
         q1, q3 = quantile_pair(sorted(values))
         spread = f"IQR={q3 - q1:.2f} [{q1:.2f}-{q3:.2f}]"
     else:
         spread = "IQR=n/a"
-    return (f"n={len(values)}/{attempts} fail={failures} median={median:.2f} "
+    if ABSOLUTE_GATE:
+        return f"{counts} absolute MB/s suppressed: {gate_text()}"
+    return (f"{counts} median={median:.2f} "
             f"{spread} min={min(values):.2f} max={max(values):.2f}")
 
 
