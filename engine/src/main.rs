@@ -12,6 +12,11 @@ use anyhow::{bail, ensure, Context, Result};
 use serde_json::{json, Value};
 use std::{env, fs::File};
 
+/// True only when Apple's runtime reports that its services are running.
+fn runtime_running(status: &str) -> bool {
+    status.contains("running") && !status.contains("not running")
+}
+
 fn run(args: &[String]) -> Result<Value> {
     let [provider, action, rest @ ..] = args else {
         bail!("Expected engine and action")
@@ -70,10 +75,19 @@ fn run(args: &[String]) -> Result<Value> {
             return Ok(json!({"items": items}));
         }
         "boot" if d => vm::start()?,
-        "boot" => call(
-            "system start",
-            &["system", "start", "--enable-kernel-install"],
-        )?,
+        "boot" => {
+            // Starting an already-running runtime re-registers launchd
+            // services and pays several XPC round trips. Probe first.
+            let status = checked(&mut command(false, &["system", "status"])?).unwrap_or_default();
+            if runtime_running(&status) {
+                "Apple Container runtime is already running".to_owned()
+            } else {
+                call(
+                    "system start",
+                    &["system", "start", "--enable-kernel-install"],
+                )?
+            }
+        }
         "shutdown" if d => checked(vm::ssh()?.arg("sudo -n systemctl poweroff"))
             .with_context(|| format!("{runtime} systemctl poweroff"))?,
         "shutdown" => call("system stop", &["system", "stop"])?,
@@ -274,5 +288,19 @@ fn main() {
             println!("{}", json!({"error": message, "code": code}));
             std::process::exit(1)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::runtime_running;
+
+    #[test]
+    fn runtime_status_is_parsed_conservatively() {
+        assert!(runtime_running("apiserver is running"));
+        assert!(!runtime_running(
+            "apiserver is not running and not registered with launchd"
+        ));
+        assert!(!runtime_running(""));
     }
 }
