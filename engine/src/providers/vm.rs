@@ -59,11 +59,12 @@ pub(crate) fn root() -> Result<PathBuf> {
 /// tradeoff is a small on-disk resource: `ControlPersist` makes the master
 /// exit (and remove the socket) after a few idle minutes, and a stale socket
 /// is harmless because `ControlMaster=auto` falls back to a fresh connection.
-/// Five minutes covers a normal burst of UI actions, each of which would
-/// otherwise pay the ~30 ms handshake again.
+/// The master lives for the whole VM session (it exits when the guest does),
+/// so the ~50 ms handshake is paid once instead of after every idle pause.
+/// That is a transport cache, not a daemon: no Kiln process stays running.
 const CONTROL_DIR: &str = "ssh";
 const CONTROL_PATH: &str = "ssh/%C";
-const CONTROL_PERSIST: &str = "300";
+const CONTROL_PERSIST: &str = "yes";
 const SERVER_ALIVE_INTERVAL: &str = "15";
 
 /// SSH options shared by every guest call, without the destination. A caller
@@ -830,7 +831,7 @@ mod tests {
             for option in [
                 "ControlMaster=auto",
                 "ControlPath=ssh/%C",
-                "ControlPersist=300",
+                "ControlPersist=yes",
                 "ServerAliveInterval=15",
             ] {
                 assert!(
