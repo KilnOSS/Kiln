@@ -1,11 +1,13 @@
 use crate::engine::output::checked;
-use anyhow::{ensure, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use std::{
     env, fs,
+    fs::{File, OpenOptions},
     ops::RangeInclusive,
+    os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    time::SystemTime,
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 /// Guest resources written to `~/.kiln/vm.json`. Anything outside these
@@ -225,6 +227,35 @@ pub(crate) fn restrict(path: &Path, mode: u32) -> Result<()> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(e).with_context(|| format!("Could not restrict {}", path.display())),
     }
+}
+
+/// A unique owner-only file under `~/.kiln/tmp`, with `label` as a prefix.
+/// Created with `create_new` so a stale file is never reused or followed, and
+/// with mode `0600` so staged context bytes are never readable by others.
+pub(crate) fn temp_file(home: &Path, label: &str) -> Result<(PathBuf, File)> {
+    let dir = home.join(".kiln").join("tmp");
+    fs::create_dir_all(&dir)?;
+    restrict(&dir, 0o700)?;
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    for attempt in 0..100 {
+        let path = dir.join(format!("{label}-{}-{nanos}-{attempt}", std::process::id()));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)
+        {
+            Ok(file) => return Ok((path, file)),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => {
+                return Err(error).with_context(|| format!("Could not create {}", path.display()))
+            }
+        }
+    }
+    bail!("Could not create a temporary file")
 }
 
 /// Clamp an optional numeric setting to `range`, falling back to `default`.

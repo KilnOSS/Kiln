@@ -12,12 +12,10 @@ use super::{push_quoted, share, vm};
 use crate::engine::output::{checked, checked_tail};
 use anyhow::{bail, ensure, Context, Result};
 use std::{
-    fs::{self, File, OpenOptions},
+    fs::{self, File},
     io::Write,
-    os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
     process::Command,
-    time::{SystemTime, UNIX_EPOCH},
 };
 
 /// Guest root for staged projects. One directory per Compose project name.
@@ -274,36 +272,9 @@ fn directory_size(root: &Path, limit: u64) -> Result<u64> {
     Ok(total)
 }
 
-/// A unique owner-only file under `~/.kiln/tmp`, with the label as a prefix.
-fn temp_path(home: &Path, label: &str) -> Result<(PathBuf, File)> {
-    let dir = home.join(".kiln").join("tmp");
-    fs::create_dir_all(&dir)?;
-    vm::restrict(&dir, 0o700)?;
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_nanos())
-        .unwrap_or(0);
-    for attempt in 0..100 {
-        let path = dir.join(format!("{label}-{}-{nanos}-{attempt}", std::process::id()));
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&path)
-        {
-            Ok(file) => return Ok((path, file)),
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(error) => {
-                return Err(error).with_context(|| format!("Could not create {}", path.display()))
-            }
-        }
-    }
-    bail!("Could not create a temporary file")
-}
-
 /// A unique owner-only tar under `~/.kiln/tmp`.
 fn temp_tar(home: &Path) -> Result<PathBuf> {
-    Ok(temp_path(home, "compose")?.0)
+    Ok(vm::temp_file(home, "compose")?.0)
 }
 
 /// Archive `dir` into `dest`, excluding every `.git` directory. The archive is
@@ -390,7 +361,7 @@ fn compose(remote: &str, name: &str, verb: &str) -> Result<String> {
 /// Write rewritten YAML over the guest copy of the Compose file. The user's
 /// file is never touched: the text is spooled through a private temp file.
 fn stage_text(text: &str, remote: &str, name: &str, home: &Path) -> Result<()> {
-    let (path, mut file) = temp_path(home, "compose-yaml")?;
+    let (path, mut file) = vm::temp_file(home, "compose-yaml")?;
     let written = (|| -> std::io::Result<()> {
         file.write_all(text.as_bytes())?;
         file.flush()
@@ -501,7 +472,11 @@ pub(crate) fn run(file: &str, project: &str, verb: &str) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{env, os::unix::fs::PermissionsExt};
+    use std::{
+        env,
+        os::unix::fs::PermissionsExt,
+        time::{SystemTime, UNIX_EPOCH},
+    };
 
     fn temp_dir(label: &str) -> PathBuf {
         let nanos = SystemTime::now()

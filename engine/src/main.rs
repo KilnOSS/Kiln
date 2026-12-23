@@ -8,7 +8,7 @@ use crate::providers::apple::{
     stats_line, stop_time,
 };
 use crate::providers::{
-    apple_compose, command, compose, forward, remove_command, share, socket, vm,
+    apple_compose, build, command, compose, forward, remove_command, share, socket, vm,
 };
 use anyhow::{bail, ensure, Context, Result};
 use serde_json::{json, Value};
@@ -102,14 +102,19 @@ fn run(args: &[String]) -> Result<Value> {
         }
         "shutdown" => call("system stop", &["system", "stop"])?,
         "pull" => call("image pull", &["image", "pull", arg(0)?])?,
-        "build" if d => bail!("Image builds are only available with Apple Container"),
         "build" => {
             ensure!(
                 (2..=3).contains(&rest.len()),
                 "Expected a tag, a context and an optional Dockerfile"
             );
-            let cmd = build_command(&rest[0], &rest[1], rest.get(2).map(String::as_str))?;
-            call("build", &cmd.iter().map(String::as_str).collect::<Vec<_>>())?
+            if d {
+                // Docker stages the context as a tar over SSH stdin; Apple's
+                // builder reads the Mac directory itself.
+                build::run(&rest[0], &rest[1], rest.get(2).map(String::as_str))?
+            } else {
+                let cmd = build_command(&rest[0], &rest[1], rest.get(2).map(String::as_str))?;
+                call("build", &cmd.iter().map(String::as_str).collect::<Vec<_>>())?
+            }
         }
         "create-volume" => call("volume create", &["volume", "create", arg(0)?])?,
         "launch" if !d => {

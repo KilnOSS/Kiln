@@ -3,6 +3,7 @@ use std::process::Command;
 
 pub(crate) mod apple;
 pub(crate) mod apple_compose;
+pub(crate) mod build;
 pub(crate) mod compose;
 pub(crate) mod forward;
 pub(crate) mod share;
