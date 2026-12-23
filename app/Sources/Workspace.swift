@@ -41,6 +41,7 @@ struct Workspace: View {
     @State private var checkingForUpdates = false
     @State private var updateStatus: UpdateStatus?
     @State private var showUpdate = false
+    @State private var showStorage = false
     @State private var message = ""
     @State private var title = ""
     @State private var showResult = false
@@ -123,7 +124,7 @@ struct Workspace: View {
                 runtime: $runtime,
                 snapshot: snapshot,
                 busy: busy,
-                onStorage: { act("Storage", ["disk"]) },
+                onStorage: { showStorage = true },
                 onStart: { act("Start", ["boot"]) },
                 onStop: { confirmStop = true }
             )
@@ -240,6 +241,9 @@ struct Workspace: View {
         .sheet(item: $statsTarget) { item in
             LiveStats(runtime: runtime, item: item)
         }
+        .sheet(isPresented: $showStorage) {
+            StorageSheet(runtime: runtime, isPresented: $showStorage)
+        }
         .sheet(isPresented: $showPalette, onDismiss: runPendingCommand) {
             CommandPalette(context: commandContext) { invocation in
                 pendingCommand = invocation
@@ -284,7 +288,7 @@ struct Workspace: View {
             checkForUpdates: { checkForUpdates() },
             checkingForUpdates: checkingForUpdates,
             stopRuntime: { confirmStop = true },
-            storage: { act("Storage", ["disk"]) },
+            storage: { showStorage = true },
             startRuntime: { act("Start", ["boot"]) },
             select: { page in resource = page },
             toggleSidebar: { sidebarVisible.toggle() },
@@ -317,7 +321,7 @@ struct Workspace: View {
             sidebarVisible: sidebarVisible,
             subject: commandSubject,
             blockingSheetPresented: showResult || showRun || showCreate
-                || showCompose || showUpdate || statsTarget != nil,
+                || showCompose || showUpdate || showStorage || statsTarget != nil,
             paletteVisible: showPalette
         )
     }

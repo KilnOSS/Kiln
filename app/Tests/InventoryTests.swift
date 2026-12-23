@@ -511,6 +511,43 @@ final class Payload {}
             preconditionFailure("multibyte reply should decode: \(error)")
         }
 
+        // `disk json` rows reuse Item: the storage fields are optional, and
+        // source/state/detail default to empty instead of failing the decode.
+        let diskJSON = Data(#"""
+        {"items":[
+          {"key":"images","name":"Images","total":3,"active":1,"size":40,"reclaimable":30,"sizeText":"40 B","reclaimableText":"30 B"},
+          {"key":"containers","name":"Containers","total":2,"active":0,"size":20,"reclaimable":10,"sizeText":"20 B","reclaimableText":"10 B"}
+        ],"output":"Images: 40 B used · 30 B reclaimable"}
+        """#.utf8)
+        do {
+            let reply = try JSONDecoder().decode(Reply.self, from: diskJSON)
+            precondition(reply.items?.count == 2)
+            let images = reply.items?.first
+            precondition(images?.key == "images")
+            precondition(images?.name == "Images")
+            precondition(images?.total == 3)
+            precondition(images?.active == 1)
+            precondition(images?.size == 40)
+            precondition(images?.reclaimable == 30)
+            precondition(images?.sizeText == "40 B")
+            precondition(images?.reclaimableText == "30 B")
+            precondition(images?.source == "")
+            precondition(images?.state == "")
+            precondition(images?.detail == "")
+            precondition(reply.output == "Images: 40 B used · 30 B reclaimable")
+        } catch {
+            preconditionFailure("disk rows should decode: \(error)")
+        }
+
+        // Ordinary container rows keep decoding and leave storage fields nil.
+        let containerJSON = Data(
+            #"{"items":[{"key":"abc","name":"web","source":"nginx","state":"running","detail":"8080:80"}]}"#.utf8)
+        let containerReply = try? JSONDecoder().decode(Reply.self, from: containerJSON)
+        precondition(containerReply?.items?.first?.state == "running")
+        precondition(containerReply?.items?.first?.source == "nginx")
+        precondition(containerReply?.items?.first?.total == nil)
+        precondition(containerReply?.items?.first?.sizeText == nil)
+
         // Provider status is classified from the last reply only: no probe,
         // no polling, and a stopped VM is separated from an SSH failure by the
         // engine's own wording.

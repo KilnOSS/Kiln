@@ -359,6 +359,15 @@ struct Item: Decodable, Identifiable, Sendable {
     let key, name, source, state, detail: String
     let limits: String?
     let localPorts: [UInt16]?
+    /// Storage rows from `disk json` reuse this model. They have no
+    /// source/state/detail, so those decode to empty strings above, and these
+    /// fields stay nil for ordinary container, image, volume and network rows.
+    let total: UInt64?
+    let active: UInt64?
+    let size: UInt64?
+    let reclaimable: UInt64?
+    let sizeText: String?
+    let reclaimableText: String?
     /// Stable identity computed once per decoded row. Joining the fields on
     /// every access allocated a fresh String each time SwiftUI asked for it.
     /// `id` is derived, not part of the JSON contract.
@@ -366,10 +375,14 @@ struct Item: Decodable, Identifiable, Sendable {
 
     enum CodingKeys: String, CodingKey {
         case key, name, source, state, detail, limits, localPorts
+        case total, active, size, reclaimable, sizeText, reclaimableText
     }
 
-    init(key: String, name: String, source: String, state: String, detail: String,
-         limits: String? = nil, localPorts: [UInt16]? = nil) {
+    init(key: String, name: String, source: String = "", state: String = "",
+         detail: String = "", limits: String? = nil, localPorts: [UInt16]? = nil,
+         total: UInt64? = nil, active: UInt64? = nil, size: UInt64? = nil,
+         reclaimable: UInt64? = nil, sizeText: String? = nil,
+         reclaimableText: String? = nil) {
         self.key = key
         self.name = name
         self.source = source
@@ -377,6 +390,12 @@ struct Item: Decodable, Identifiable, Sendable {
         self.detail = detail
         self.limits = limits
         self.localPorts = localPorts
+        self.total = total
+        self.active = active
+        self.size = size
+        self.reclaimable = reclaimable
+        self.sizeText = sizeText
+        self.reclaimableText = reclaimableText
         // Interpolation appends into one buffer; the array literal plus
         // `joined` allocated an array and a second string per row.
         self.id = "\(key):\(name):\(source)"
@@ -386,15 +405,20 @@ struct Item: Decodable, Identifiable, Sendable {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         let key = try container.decode(String.self, forKey: .key)
         let name = try container.decode(String.self, forKey: .name)
-        let source = try container.decode(String.self, forKey: .source)
         self.init(
             key: key,
             name: name,
-            source: source,
-            state: try container.decode(String.self, forKey: .state),
-            detail: try container.decode(String.self, forKey: .detail),
+            source: try container.decodeIfPresent(String.self, forKey: .source) ?? "",
+            state: try container.decodeIfPresent(String.self, forKey: .state) ?? "",
+            detail: try container.decodeIfPresent(String.self, forKey: .detail) ?? "",
             limits: try container.decodeIfPresent(String.self, forKey: .limits),
-            localPorts: try container.decodeIfPresent([UInt16].self, forKey: .localPorts)
+            localPorts: try container.decodeIfPresent([UInt16].self, forKey: .localPorts),
+            total: try container.decodeIfPresent(UInt64.self, forKey: .total),
+            active: try container.decodeIfPresent(UInt64.self, forKey: .active),
+            size: try container.decodeIfPresent(UInt64.self, forKey: .size),
+            reclaimable: try container.decodeIfPresent(UInt64.self, forKey: .reclaimable),
+            sizeText: try container.decodeIfPresent(String.self, forKey: .sizeText),
+            reclaimableText: try container.decodeIfPresent(String.self, forKey: .reclaimableText)
         )
     }
 }
