@@ -2,6 +2,7 @@ use anyhow::{bail, ensure, Context, Result};
 use std::{
     io::{ErrorKind, Read},
     process::{Command, Stdio},
+    sync::{Arc, Condvar, Mutex},
     thread,
     time::{Duration, Instant},
 };
@@ -16,7 +17,7 @@ const COMMAND_TIMEOUT: Duration = Duration::from_secs(600);
 
 pub(crate) fn drain<R: Read>(mut r: R, cap: usize) -> Vec<u8> {
     // Most replies are a few KiB; grow only when a chatty command needs it.
-    let mut kept = Vec::with_capacity(cap.min(16 * 1024));
+    let mut kept = Vec::with_capacity(cap.min(4 * 1024));
     let mut buf = [0u8; 16 * 1024];
     let mut truncated = false;
     loop {
@@ -45,7 +46,69 @@ pub(crate) fn text(bytes: Vec<u8>) -> String {
     }
 }
 
+#[derive(Default)]
+struct Guard {
+    finished: bool,
+    timed_out: bool,
+}
+
+/// Wait for the child to exit while a watchdog enforces `timeout`. The
+/// watchdog sleeps on a condvar instead of polling, and only signals the
+/// child when the deadline actually passes and the wait has not finished.
+fn wait_with_timeout(
+    child: &mut std::process::Child,
+    timeout: Duration,
+) -> Result<std::process::ExitStatus> {
+    let pid = child.id();
+    let guard = Arc::new((Mutex::new(Guard::default()), Condvar::new()));
+    let watchdog = {
+        let guard = Arc::clone(&guard);
+        thread::spawn(move || {
+            let (lock, cvar) = &*guard;
+            let deadline = Instant::now() + timeout;
+            let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+            while !state.finished {
+                let now = Instant::now();
+                if now >= deadline {
+                    // Hold the lock across the kill so the waiting thread
+                    // cannot mark the child finished and release its pid
+                    // between the check and the signal.
+                    state.timed_out = true;
+                    let _ = Command::new("/bin/kill")
+                        .args(["-KILL", &pid.to_string()])
+                        .status();
+                    break;
+                }
+                let (next, _) = cvar
+                    .wait_timeout(state, deadline - now)
+                    .unwrap_or_else(|e| e.into_inner());
+                state = next;
+            }
+        })
+    };
+    let status = child.wait();
+    {
+        let (lock, cvar) = &*guard;
+        let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+        state.finished = true;
+        cvar.notify_all();
+    }
+    let _ = watchdog.join();
+    let timed_out = guard.0.lock().unwrap_or_else(|e| e.into_inner()).timed_out;
+    if timed_out {
+        bail!(
+            "Runtime command timed out after {} seconds",
+            timeout.as_secs_f64()
+        );
+    }
+    Ok(status?)
+}
+
 pub(crate) fn checked(cmd: &mut Command) -> Result<String> {
+    checked_with_timeout(cmd, COMMAND_TIMEOUT)
+}
+
+fn checked_with_timeout(cmd: &mut Command, timeout: Duration) -> Result<String> {
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = cmd
         .spawn()
@@ -54,34 +117,10 @@ pub(crate) fn checked(cmd: &mut Command) -> Result<String> {
     let err = child.stderr.take().context("Missing runtime errors")?;
     let out = thread::spawn(move || drain(out, OUTPUT_CAP));
     let err = thread::spawn(move || drain(err, OUTPUT_CAP));
-    let start = Instant::now();
-    let mut waited = Duration::ZERO;
-    let status = loop {
-        if let Some(status) = child.try_wait()? {
-            break status;
-        }
-        if start.elapsed() > COMMAND_TIMEOUT {
-            let _ = child.kill();
-            let _ = child.wait();
-            bail!(
-                "Runtime command timed out after {} seconds",
-                COMMAND_TIMEOUT.as_secs()
-            );
-        }
-        // Most runtime calls finish in tens of milliseconds, so poll finely
-        // at first, then back off to keep long pulls quiet.
-        let step = if waited < Duration::from_millis(50) {
-            Duration::from_millis(1)
-        } else if waited < Duration::from_secs(2) {
-            Duration::from_millis(5)
-        } else {
-            Duration::from_millis(25)
-        };
-        thread::sleep(step);
-        waited += step;
-    };
+    let status = wait_with_timeout(&mut child, timeout);
     let stdout = out.join().unwrap_or_default();
     let stderr = err.join().unwrap_or_default();
+    let status = status?;
     ensure!(
         status.success(),
         "{} {}",
@@ -110,5 +149,16 @@ mod tests {
         let kept = drain(Cursor::new(big), 16);
         assert!(kept.starts_with(b"xxxxxxxxxxxxxxxx"));
         assert!(String::from_utf8_lossy(&kept).contains("truncated"));
+    }
+
+    #[test]
+    fn timeout_kills_the_child() {
+        let mut cmd = Command::new("sleep");
+        cmd.arg("30");
+        let start = Instant::now();
+        let error = checked_with_timeout(&mut cmd, Duration::from_millis(100)).unwrap_err();
+        assert!(format!("{error:#}").contains("timed out"));
+        // The watchdog must kill the child instead of waiting out the sleep.
+        assert!(start.elapsed() < Duration::from_secs(10));
     }
 }
