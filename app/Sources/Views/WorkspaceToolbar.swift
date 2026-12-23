@@ -10,6 +10,7 @@ struct WorkspaceToolbar: View {
     let onCompose: () -> Void
     let onNew: () -> Void
     let onPalette: () -> Void
+    let onLoadImage: () -> Void
 
     var body: some View {
         // Conditions and the help string were rebuilt for each control on every
@@ -36,6 +37,11 @@ struct WorkspaceToolbar: View {
             Button("Resource snapshot", systemImage: "gauge.with.dots.needle.67percent") { onUsage() }
                 .disabled(busy || !hasSnapshot)
                 .help("Show live resource usage for running containers")
+        }
+        if resource == .images {
+            Button("Load Image", systemImage: "square.and.arrow.down") { onLoadImage() }
+                .disabled(busy)
+                .help("Load an image archive (tar) into this runtime")
         }
         Button("Commands", systemImage: "command") { onPalette() }
             .disabled(busy)

@@ -212,7 +212,8 @@ struct Workspace: View {
                         onRefresh: { reload() },
                         onCompose: { pickCompose() },
                         onNew: { newItem() },
-                        onPalette: { showPalette = true }
+                        onPalette: { showPalette = true },
+                        onLoadImage: { loadImage() }
                     )
                 }
         }
@@ -721,6 +722,7 @@ struct Workspace: View {
         } else if !resource.isKubernetes {
             if resource == .images {
                 Button("Run") { prepareRun(runtime == .apple ? row.name : row.item.key) }
+                Button("Save Image…") { saveImage(row) }
                 Divider()
             }
             Button("Remove…", role: .destructive) {
@@ -924,6 +926,27 @@ struct Workspace: View {
     private func prepareRun(_ ref: String = "") {
         folder = ""; network = ""; volume = ""
         image = ref; name = ""; command = ""; port = ""; showRun = true
+    }
+
+    /// Save one image as a tar on the Mac. Apple names images by reference
+    /// (`alpine:3.22`), Docker by id, matching the Run action above.
+    private func saveImage(_ row: Row) {
+        let reference = runtime == .apple ? row.name : row.item.key
+        let panel = NSSavePanel()
+        panel.canCreateDirectories = true
+        panel.nameFieldStringValue =
+            reference.replacingOccurrences(of: "/", with: "-")
+            .replacingOccurrences(of: ":", with: "-") + ".tar"
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        act("Save Image", ["image-save", reference, url.path])
+    }
+
+    private func loadImage() {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        act("Load Image", ["image-load", url.path])
     }
 
     private func pickCompose() {
