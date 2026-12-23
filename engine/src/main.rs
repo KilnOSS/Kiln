@@ -19,6 +19,13 @@ fn runtime_running(status: &str) -> bool {
     status.contains("running") && !status.contains("not running")
 }
 
+/// Parse `delete <kind> <id>`. Kind first keeps the CLI consistent with the UI.
+fn delete_target(args: &[String]) -> Result<(&str, &str)> {
+    let kind = args.first().context("Missing resource type")?;
+    let id = args.get(1).context("Missing resource id")?;
+    Ok((target(kind)?, target(id)?))
+}
+
 fn run(args: &[String]) -> Result<Value> {
     let [provider, action, rest @ ..] = args else {
         bail!("Expected engine and action")
@@ -243,8 +250,7 @@ fn run(args: &[String]) -> Result<Value> {
             text
         }
         "delete" => {
-            let id = arg(0)?;
-            let kind = arg(1)?;
+            let (kind, id) = delete_target(rest)?;
             let (label, cmd) = remove_command(d, kind, id)?;
             let text = call(label, &cmd)?;
             if d && kind == "container" {
@@ -335,7 +341,7 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::runtime_running;
+    use super::{delete_target, runtime_running};
 
     #[test]
     fn runtime_status_is_parsed_conservatively() {
@@ -344,5 +350,13 @@ mod tests {
             "apiserver is not running and not registered with launchd"
         ));
         assert!(!runtime_running(""));
+    }
+
+    #[test]
+    fn delete_is_kind_first() {
+        let args = ["container".to_owned(), "web".to_owned()];
+        assert_eq!(delete_target(&args).unwrap(), ("container", "web"));
+        assert!(delete_target(&[]).is_err());
+        assert!(delete_target(&["container".to_owned()]).is_err());
     }
 }
