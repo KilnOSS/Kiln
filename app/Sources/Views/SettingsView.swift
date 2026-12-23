@@ -331,8 +331,18 @@ struct SettingsView: View {
                 at: directory, withIntermediateDirectories: true,
                 attributes: [.posixPermissions: 0o700]
             )
+            // Read-modify-write: this sheet edits resources only, so other
+            // boot settings in vm.json (the read-write share, for one) must
+            // survive a save instead of being silently dropped.
+            var object: [String: Any] = [:]
+            if let existing = try? Data(contentsOf: configURL),
+               let parsed = try? JSONSerialization.jsonObject(with: existing) as? [String: Any] {
+                object = parsed
+            }
+            object["cpus"] = cpus
+            object["memoryMiB"] = memory
             let data = try JSONSerialization.data(
-                withJSONObject: ["cpus": cpus, "memoryMiB": memory],
+                withJSONObject: object,
                 options: [.prettyPrinted, .sortedKeys]
             )
             try data.write(to: configURL, options: .atomic)

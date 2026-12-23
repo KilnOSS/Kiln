@@ -725,6 +725,13 @@ struct Workspace: View {
                 Button("Save Image…") { saveImage(row) }
                 Divider()
             }
+            // Volume archives are a Docker-VM feature: Apple volumes are
+            // ext4 images on the Mac, not directories the engine can tar.
+            if resource == .volumes, runtime == .docker {
+                Button("Export Volume…") { exportVolume(row) }
+                Button("Import into Volume…") { importVolume(row) }
+                Divider()
+            }
             Button("Remove…", role: .destructive) {
                 removal = RemovalRequest(item: row.item, resource: resource)
                 confirmDelete = true
@@ -939,6 +946,25 @@ struct Workspace: View {
             .replacingOccurrences(of: ":", with: "-") + ".tar"
         guard panel.runModal() == .OK, let url = panel.url else { return }
         act("Save Image", ["image-save", reference, url.path])
+    }
+
+    /// Export a Docker VM volume as a tar on the Mac. The engine tars the
+    /// guest's volume directory over one SSH session.
+    private func exportVolume(_ row: Row) {
+        let panel = NSSavePanel()
+        panel.canCreateDirectories = true
+        panel.nameFieldStringValue = row.name.replacingOccurrences(of: "/", with: "-") + ".tar"
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        act("Export Volume", ["volume-export", row.item.key, url.path])
+    }
+
+    /// Import a tar into an existing Docker VM volume.
+    private func importVolume(_ row: Row) {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        act("Import Volume", ["volume-import", row.item.key, url.path])
     }
 
     private func loadImage() {

@@ -9,7 +9,7 @@ use crate::providers::apple::{
 };
 use crate::providers::{
     apple_compose, build, command, command_mounted, compose, ensure_context, forward, k8s, machine,
-    remove_command, share, socket, vm,
+    push_quoted, remove_command, share, socket, vm,
 };
 use anyhow::{bail, ensure, Context, Result};
 use serde_json::{json, Value};
@@ -212,6 +212,41 @@ fn run(args: &[String]) -> Result<Outcome> {
                 checked(&mut cmd).with_context(|| format!("{runtime} image load"))?
             } else {
                 call("image load", &["image", "load", "-i", path])?
+            }
+        }
+        // Volume archives: the guest volume is a plain directory, so tar reads
+        // or writes it through one SSH session with no helper image.
+        "volume-export" | "volume-import" => {
+            ensure!(rest.len() == 2, "Expected a volume name and a file path");
+            let name = arg(0)?;
+            let path = host_path(arg(1)?)?;
+            ensure!(
+                d,
+                "Volume export and import are only available with the Kiln Docker VM"
+            );
+            let mut remote =
+                String::from("mp=$(sudo -n docker volume inspect -f '{{.Mountpoint}}' ");
+            push_quoted(&mut remote, name);
+            remote.push_str(") && ");
+            if action == "volume-export" {
+                remote.push_str("sudo -n tar -cf - -C \"$mp\" .");
+                let mut cmd = vm::ssh()?;
+                cmd.arg(remote);
+                let result = checked_to_file(&mut cmd, Path::new(path));
+                if result.is_err() {
+                    // Never leave a half-written archive that looks complete.
+                    let _ = std::fs::remove_file(path);
+                }
+                result.with_context(|| format!("{runtime} volume export"))?;
+                format!("Exported {name} to {path}")
+            } else {
+                let input =
+                    File::open(path).with_context(|| format!("Could not open {path}"))?;
+                remote.push_str("sudo -n tar -xf - -C \"$mp\"");
+                let mut cmd = vm::ssh()?;
+                cmd.arg(remote).stdin(Stdio::from(input));
+                checked(&mut cmd).with_context(|| format!("{runtime} volume import"))?;
+                format!("Imported {path} into {name}")
             }
         }
         "build" => {
@@ -506,6 +541,22 @@ mod tests {
             "apiserver is not running and not registered with launchd"
         ));
         assert!(!runtime_running(""));
+    }
+
+    #[test]
+    fn volume_transfers_are_validated() {
+        let args = |list: &[&str]| list.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        // Apple volumes are ext4 images on the Mac, not directories to tar.
+        assert!(run(&args(&["apple", "volume-export", "data", "/tmp/x.tar"])).is_err());
+        assert!(run(&args(&["docker", "volume-export", "data", "relative.tar"])).is_err());
+        // A missing archive fails on the host, before any SSH call.
+        assert!(run(&args(&[
+            "docker",
+            "volume-import",
+            "/tmp/kiln-missing-volume.tar"
+        ]))
+        .is_err());
+        assert!(run(&args(&["docker", "volume-export"])).is_err());
     }
 
     #[test]

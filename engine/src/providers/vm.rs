@@ -309,10 +309,10 @@ fn load_config(home: &Path) -> VmConfig {
 }
 
 /// The validated read-write share root for the current boot, if configured.
-pub(crate) fn configured_rw_share() -> Option<PathBuf> {
-    let user_home = home().ok()?;
-    let configured = load_config(&user_home.join(".kiln")).share_rw?;
-    rw_share_root(&user_home, &configured).ok()
+/// `home_dir` is the user's home (`$HOME` in production).
+pub(crate) fn configured_rw_share(home_dir: &Path) -> Option<PathBuf> {
+    let configured = load_config(&home_dir.join(".kiln")).share_rw?;
+    rw_share_root(home_dir, &configured).ok()
 }
 
 /// The CPU and memory the next VM boot would use. Kubernetes warns from this

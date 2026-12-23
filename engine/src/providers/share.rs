@@ -389,8 +389,8 @@ pub(crate) fn ensure_mounted(mounts: Mounts) -> Result<()> {
 /// configured read-write root. The path is canonicalized first, so a link that
 /// resolves into the root is treated as inside it, and one that resolves out
 /// is not.
-fn live_guest_path(source: &str) -> Option<String> {
-    let root = vm::configured_rw_share()?;
+fn live_guest_path(source: &str, home: &Path) -> Option<String> {
+    let root = vm::configured_rw_share(home)?;
     let canonical = fs::canonicalize(source).ok()?;
     let relative = canonical.strip_prefix(&root).ok()?;
     if relative.as_os_str().is_empty() {
@@ -411,8 +411,19 @@ fn rewrite_volume(value: &str, home: &Path, mounts: &mut Mounts) -> Result<Strin
         return Ok(value.to_owned());
     };
     let options = parts.next();
+    // `:ro` means never touch the live read-write export: stage instead.
+    let read_only = options.is_some_and(|options| {
+        options
+            .split(',')
+            .any(|part| matches!(part, "ro" | "readonly"))
+    });
     if source.starts_with('/') {
-        let guest = match live_guest_path(source) {
+        let live = if read_only {
+            None
+        } else {
+            live_guest_path(source, home)
+        };
+        let guest = match live {
             Some(guest) => {
                 mounts.read_write = true;
                 guest
@@ -445,13 +456,21 @@ fn rewrite_mount(value: &str, home: &Path, mounts: &mut Mounts) -> Result<String
     if kind != Some("bind") {
         return Ok(value.to_owned());
     }
+    let read_only = fields
+        .iter()
+        .any(|field| matches!(*field, "ro" | "readonly" | "ro=true"));
     let mut rewritten = Vec::with_capacity(fields.len());
     for field in fields {
         if let Some(source) = field
             .strip_prefix("source=")
             .or_else(|| field.strip_prefix("src="))
         {
-            let guest = match live_guest_path(source) {
+            let live = if read_only {
+                None
+            } else {
+                live_guest_path(source, home)
+            };
+            let guest = match live {
                 Some(guest) => {
                     mounts.read_write = true;
                     guest
@@ -776,6 +795,63 @@ mod tests {
         .unwrap();
         assert!(!mounts.any());
         assert_eq!(volume_mount[1], "type=volume,source=cache,target=/data");
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn rw_share_maps_live_but_ro_stays_staged() {
+        let home = temp_home("rw-live");
+        let root = home.join("live");
+        fs::create_dir_all(root.join("app")).unwrap();
+        fs::create_dir_all(home.join(".kiln")).unwrap();
+        fs::write(
+            home.join(".kiln/vm.json"),
+            format!(r#"{{"shareRw":"{}"}}"#, root.display()),
+        )
+        .unwrap();
+        let source = root.join("app");
+        let source = source.to_str().unwrap();
+
+        let mut mounts = Mounts::default();
+        assert_eq!(
+            rewrite_volume(&format!("{source}:/w"), &home, &mut mounts).unwrap(),
+            format!("{RW_GUEST_ROOT}/app:/w")
+        );
+        assert_eq!(
+            mounts,
+            Mounts {
+                read_only: false,
+                read_write: true
+            }
+        );
+
+        // An explicit read-only request never gets the live export.
+        let mut mounts = Mounts::default();
+        let ro = rewrite_volume(&format!("{source}:/w:ro"), &home, &mut mounts).unwrap();
+        assert!(!ro.starts_with(RW_GUEST_ROOT), "{ro}");
+        assert_eq!(
+            mounts,
+            Mounts {
+                read_only: true,
+                read_write: false
+            }
+        );
+
+        let mut mounts = Mounts::default();
+        let mount = rewrite_mount(
+            &format!("type=bind,source={source},target=/data,readonly"),
+            &home,
+            &mut mounts,
+        )
+        .unwrap();
+        assert!(!mount.contains(RW_GUEST_ROOT), "{mount}");
+        assert_eq!(
+            mounts,
+            Mounts {
+                read_only: true,
+                read_write: false
+            }
+        );
         let _ = fs::remove_dir_all(&home);
     }
 
