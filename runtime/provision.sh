@@ -110,6 +110,12 @@ runcmd:
     if [ -n "${wrote:-}" ]; then
       systemctl restart docker
     fi
+    # Let the default user reach the socket directly, so engine calls do not
+    # pay for a sudo hop. Running sessions pick the group up on next login.
+    default_user=$(getent passwd 1000 | cut -d: -f1)
+    if [ -n "$default_user" ]; then
+      usermod -aG docker "$default_user"
+    fi
     # The containerd image store needs an empty store and a Docker that supports
     # it; roll back if the daemon rejects it so the guest still boots.
     if [ -n "${wrote:-}" ] && [ -n "$fresh" ] && ! grep -q containerd-snapshotter /etc/docker/daemon.json; then

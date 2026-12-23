@@ -24,10 +24,10 @@ pub(crate) fn command(docker: bool, args: &[&str]) -> Result<Command> {
         let mut c = vm::ssh()?;
         // Quote straight into the remote command so each argument does not
         // allocate its own String only to be joined and dropped.
-        const PREFIX: &str = "sudo -n docker";
+        let prefix = vm::docker_prefix();
         let mut remote =
-            String::with_capacity(PREFIX.len() + args.iter().map(|a| a.len() + 3).sum::<usize>());
-        remote.push_str(PREFIX);
+            String::with_capacity(prefix.len() + args.iter().map(|a| a.len() + 3).sum::<usize>());
+        remote.push_str(prefix);
         for arg in args {
             remote.push(' ');
             push_quoted(&mut remote, arg);

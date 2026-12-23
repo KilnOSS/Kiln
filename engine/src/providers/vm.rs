@@ -129,6 +129,70 @@ fn ready(home: &Path) -> bool {
         .is_ok_and(|status| status.success())
 }
 
+/// Recorded result of the one-time probe for whether the default user can run
+/// `docker` without sudo. Guests that predate the docker group have no file,
+/// or the sudo value, so they keep the old behaviour.
+const DOCKER_PREFIX_FILE: &str = "docker-prefix";
+const DOCKER_PLAIN: &str = "docker";
+const DOCKER_SUDO: &str = "sudo -n docker";
+
+/// Map a cached marker to a prefix. Anything unrecognized is a miss, so a
+/// truncated or edited file can only cause a fresh probe, never a wrong guess.
+fn cached_prefix(raw: Option<&str>) -> Option<&'static str> {
+    match raw.map(str::trim) {
+        Some(DOCKER_PLAIN) => Some(DOCKER_PLAIN),
+        Some(DOCKER_SUDO) => Some(DOCKER_SUDO),
+        _ => None,
+    }
+}
+
+/// Docker's permission error, not a connection failure. Only the former means
+/// the guest is up and the fallback is worth caching.
+fn permission_denied(stderr: &[u8]) -> bool {
+    String::from_utf8_lossy(stderr)
+        .to_ascii_lowercase()
+        .contains("permission denied")
+}
+
+/// The prefix for guest Docker commands: plain `docker` once the default user
+/// is in the docker group, otherwise the sudo fallback that always worked.
+///
+/// The choice is probed at most once per guest and cached in
+/// `~/.kiln/docker-prefix`, so the hot path is one small file read. A probe
+/// that cannot reach the guest is never cached: the next call retries.
+pub(crate) fn docker_prefix() -> &'static str {
+    let Ok(home) = root() else {
+        return DOCKER_SUDO;
+    };
+    let marker = home.join(DOCKER_PREFIX_FILE);
+    let raw = fs::read_to_string(&marker).ok();
+    if let Some(prefix) = cached_prefix(raw.as_deref()) {
+        return prefix;
+    }
+    // Do not spend a connect timeout when the VM is down: the command that
+    // follows would fail at SSH anyway.
+    if !is_running() {
+        return DOCKER_SUDO;
+    }
+    let _ = control_dir(&home);
+    let output = Command::new("/usr/bin/ssh")
+        .current_dir(&home)
+        .args(ssh_args("2"))
+        .args([DOCKER_PLAIN, "version"])
+        .stdin(Stdio::null())
+        .output();
+    let (prefix, cache) = match &output {
+        Ok(output) if output.status.success() => (DOCKER_PLAIN, true),
+        Ok(output) if permission_denied(&output.stderr) => (DOCKER_SUDO, true),
+        _ => (DOCKER_SUDO, false),
+    };
+    if cache {
+        let _ = fs::write(&marker, format!("{prefix}\n"));
+        let _ = restrict(&marker, 0o600);
+    }
+    prefix
+}
+
 /// Message for the already-running branch, kept pure so it can be tested.
 fn running_message(ready: bool) -> &'static str {
     if ready {
@@ -611,5 +675,28 @@ mod tests {
             running_message(false),
             "VM is running but still starting; refresh shortly"
         );
+    }
+
+    #[test]
+    fn docker_prefix_marker_is_parsed_conservatively() {
+        assert_eq!(cached_prefix(Some("docker\n")), Some("docker"));
+        assert_eq!(
+            cached_prefix(Some(" sudo -n docker ")),
+            Some("sudo -n docker")
+        );
+        for bad in [None, Some(""), Some("dockerx"), Some("sudo docker")] {
+            assert_eq!(cached_prefix(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn only_permission_errors_are_cached() {
+        assert!(permission_denied(
+            b"permission denied while trying to connect to the docker API"
+        ));
+        assert!(!permission_denied(
+            b"ssh: connect to host 127.0.0.1 port 55229: Connection refused"
+        ));
+        assert!(!permission_denied(b""));
     }
 }
