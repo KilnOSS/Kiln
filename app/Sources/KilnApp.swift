@@ -41,6 +41,8 @@ struct WorkspaceCommands: Commands {
         case .images: "2"
         case .volumes: "3"
         case .networks: "4"
+        case .pods: "5"
+        case .services: "6"
         }
     }
 

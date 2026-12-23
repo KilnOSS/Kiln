@@ -154,6 +154,8 @@ struct Workspace: View {
                 onStorage: { showStorage = true },
                 onSocket: { act("Docker socket", ["socket"]) },
                 onSocketStop: { act("Stop Docker socket", ["socket-stop"]) },
+                onK8sStart: { act("Kubernetes", ["k8s-start"]) },
+                onK8sStop: { act("Kubernetes", ["k8s-stop"]) },
                 onStart: { act("Start", ["boot"]) },
                 onStop: { confirmStop = true }
             )
@@ -305,7 +307,12 @@ struct Workspace: View {
         .task(id: runtime.rawValue + resource.rawValue + refresh.uuidString) {
             await loadSection()
         }
-        .onAppear { composeProjects = ComposeProjectStore.load() }
+        .onAppear {
+            composeProjects = ComposeProjectStore.load()
+            // Kubernetes pages are Docker-only; a restored selection must not
+            // point at them when the Apple runtime is selected.
+            if runtime == .apple && resource.isKubernetes { resource = .containers }
+        }
     }
 
     private func loadSection() async {
@@ -487,6 +494,7 @@ struct Workspace: View {
                         onDelete: { deleteSelected() },
                         onRunImage: { row in prepareRun(runtime == .apple ? row.name : row.item.key) },
                         onPrimary: { row in
+                            if resource == .pods { podLogs(row.item); return }
                             guard resource == .containers else { return }
                             if row.running { console(row.item) }
                             else { logsTarget = row.item }
@@ -530,7 +538,9 @@ struct Workspace: View {
     @ViewBuilder private func contextActions(_ row: Row) -> some View {
         if resource == .containers {
             rowActions(row)
-        } else {
+        } else if resource == .pods {
+            Button("Logs") { podLogs(row.item) }
+        } else if !resource.isKubernetes {
             if resource == .images {
                 Button("Run") { prepareRun(runtime == .apple ? row.name : row.item.key) }
                 Divider()
@@ -540,6 +550,13 @@ struct Workspace: View {
                 confirmDelete = true
             }
         }
+    }
+
+    /// Pod keys are `<context>/<namespace>/pod/<name>`.
+    private func podLogs(_ item: Item) {
+        let parts = item.key.split(separator: "/")
+        guard parts.count == 4 else { return }
+        act("Logs", ["pod-logs", String(parts[1]), String(parts[3])])
     }
 
     private var stopTitle: String {
@@ -568,6 +585,9 @@ struct Workspace: View {
         composeFilter = nil
         composeError = nil
         composeOutput = nil
+        if new == .apple && resource.isKubernetes {
+            resource = .containers
+        }
     }
 
     private func resetComposeOutput() {
@@ -576,6 +596,7 @@ struct Workspace: View {
     }
 
     private func newItem() {
+        guard !resource.isKubernetes else { return }
         if resource == .networks || resource == .volumes {
             name = ""
             showCreate = true

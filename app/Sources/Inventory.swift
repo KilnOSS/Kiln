@@ -335,14 +335,17 @@ enum ProviderStatus: Equatable {
 }
 
 enum Resource: String, CaseIterable, Identifiable {
-    case containers, images, volumes, networks
+    case containers, images, volumes, networks, pods, services
     var id: Self { self }
+    var isKubernetes: Bool { self == .pods || self == .services }
     var symbol: String {
         switch self {
         case .containers: "shippingbox"
         case .images: "square.3.layers.3d"
         case .volumes: "externaldrive"
         case .networks: "network"
+        case .pods: "cube.box"
+        case .services: "point.3.connected.trianglepath.dotted"
         }
     }
     var source: String {
@@ -351,6 +354,8 @@ enum Resource: String, CaseIterable, Identifiable {
         case .images: "Platform / Tag"
         case .volumes: "Format / Driver"
         case .networks: "Driver"
+        case .pods: "Image"
+        case .services: "Type / Address"
         }
     }
 }

@@ -15,6 +15,7 @@ struct ResourceTable<RowMenu: View, ContextMenu: View>: View {
         // Derived once per pass instead of once per visible row.
         let isContainers = resource == .containers
         let isImages = resource == .images
+        let isPods = resource == .pods
         let sourceTitle = resource.source
         let detailTitle = isContainers ? "Address / Ports" : "Details"
         let actionsHint = "Start, stop, inspect or view logs for this \(resource.rawValue.dropLast())"
@@ -88,6 +89,8 @@ struct ResourceTable<RowMenu: View, ContextMenu: View>: View {
                     .menuIndicator(.hidden)
                     .accessibilityLabel("Actions for \(row.name)")
                     .accessibilityHint(actionsHint)
+                } else if isPods {
+                    Button("Logs") { onPrimary(row) }
                 } else if isImages {
                     Button("Run") { onRunImage(row) }
                 }

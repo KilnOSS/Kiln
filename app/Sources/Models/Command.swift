@@ -820,6 +820,8 @@ enum CommandCatalog {
         case .images: "Images"
         case .volumes: "Volumes"
         case .networks: "Networks"
+        case .pods: "Pods"
+        case .services: "Services"
         }
     }
 
@@ -829,6 +831,8 @@ enum CommandCatalog {
         case .images: "2"
         case .volumes: "3"
         case .networks: "4"
+        case .pods: "5"
+        case .services: "6"
         }
     }
 }

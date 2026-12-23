@@ -7,6 +7,8 @@ struct Sidebar: View {
     let onStorage: () -> Void
     let onSocket: () -> Void
     let onSocketStop: () -> Void
+    let onK8sStart: () -> Void
+    let onK8sStop: () -> Void
     let onStart: () -> Void
     let onStop: () -> Void
 
@@ -21,8 +23,15 @@ struct Sidebar: View {
         }
         List(selection: $resource) {
             Section("Workspace") {
-                ForEach(Resource.allCases) { page in
+                ForEach(Resource.allCases.filter { !$0.isKubernetes }) { page in
                     Label(title(for: page), systemImage: page.symbol).tag(page)
+                }
+            }
+            if runtime == .docker {
+                Section("Kubernetes") {
+                    ForEach(Resource.allCases.filter(\.isKubernetes)) { page in
+                        Label(title(for: page), systemImage: page.symbol).tag(page)
+                    }
                 }
             }
         }
@@ -45,6 +54,9 @@ struct Sidebar: View {
                             Divider()
                             Button("Start Docker socket") { onSocket() }
                             Button("Stop Docker socket") { onSocketStop() }
+                            Divider()
+                            Button("Start Kubernetes") { onK8sStart() }
+                            Button("Stop Kubernetes") { onK8sStop() }
                         }
                         Divider()
                         Button("Start runtime") { onStart() }
@@ -69,6 +81,8 @@ struct Sidebar: View {
         case .images: "Images"
         case .volumes: "Volumes"
         case .networks: "Networks"
+        case .pods: "Pods"
+        case .services: "Services"
         }
     }
 }

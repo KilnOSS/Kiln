@@ -423,7 +423,7 @@ final class Payload {}
         // Stress: many concurrent callers over the same and different keys.
         // Each key fetches once, the cache stays under its cap, and every
         // caller lands in exactly one counter bucket.
-        let stress = Inventory(lifetime: .seconds(60), capacity: 8)
+        let stress = Inventory(lifetime: .seconds(60), capacity: 32)
         let stressCalls = Counter()
         let stressKeys = Runtime.allCases.flatMap { runtime in
             Resource.allCases.map { (runtime, $0) }
@@ -455,7 +455,7 @@ final class Payload {}
                      == stressCallers, "every caller must be counted exactly once")
 
         // Expired stress entries are swept on the next load, not retained.
-        let expiring = Inventory(lifetime: .milliseconds(1), capacity: 4)
+        let expiring = Inventory(lifetime: .milliseconds(1), capacity: 32)
         let expiringCalls = Counter()
         @Sendable func expiringLoad(_ runtime: Runtime, _ resource: Resource) async -> Reply {
             await expiring.load(runtime, resource) {

@@ -95,6 +95,8 @@ struct RemovalRequest: Identifiable {
         case .images: "image"
         case .networks: "network"
         case .volumes: "volume"
+        case .pods: "pod"
+        case .services: "service"
         }
     }
 
@@ -112,6 +114,8 @@ struct RemovalRequest: Identifiable {
             "This deletes the network \(item.name). Attached containers may lose connectivity."
         case .volumes:
             "This permanently deletes the volume \(item.name) and all data stored in it. This cannot be undone."
+        case .pods, .services:
+            "Kubernetes resources are managed with kubectl; Kiln does not delete them."
         }
     }
 }
