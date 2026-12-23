@@ -15,6 +15,12 @@ const MEMORY_RANGE: RangeInclusive<u32> = 1024..=8192;
 const DEFAULT_CPUS: u32 = 2;
 const DEFAULT_MEMORY_MIB: u32 = 2048;
 
+/// The slirp netdev is addressed by name from the QMP monitor, so it needs an
+/// explicit id instead of the `-nic` shorthand.
+pub(crate) const NETDEV: &str = "net0";
+/// Host port reserved for SSH into the guest. It is never a publish target.
+pub(crate) const SSH_PORT: u16 = 55229;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct VmConfig {
     cpus: u32,
@@ -48,36 +54,31 @@ const SERVER_ALIVE_INTERVAL: &str = "15";
 /// SSH options shared by every guest call. Each value stays its own argument,
 /// and `BatchMode` guarantees a call never waits on an interactive prompt.
 fn ssh_args(connect_timeout: &str) -> Vec<String> {
-    [
-        "-F",
-        "/dev/null",
-        "-o",
-        &format!("ConnectTimeout={connect_timeout}"),
-        "-o",
-        "BatchMode=yes",
-        "-o",
-        "IdentitiesOnly=yes",
-        "-o",
-        "StrictHostKeyChecking=accept-new",
-        "-o",
-        "UserKnownHostsFile=known_hosts",
-        "-o",
-        "ControlMaster=auto",
-        "-o",
-        &format!("ControlPath={CONTROL_PATH}"),
-        "-o",
-        &format!("ControlPersist={CONTROL_PERSIST}"),
-        "-o",
-        &format!("ServerAliveInterval={SERVER_ALIVE_INTERVAL}"),
-        "-i",
-        "id_ed25519",
-        "-p",
-        "55229",
-        "ubuntu@127.0.0.1",
-    ]
-    .into_iter()
-    .map(str::to_owned)
-    .collect()
+    let mut args = vec!["-F".to_owned(), "/dev/null".to_owned()];
+    for option in [
+        format!("ConnectTimeout={connect_timeout}"),
+        "BatchMode=yes".to_owned(),
+        "IdentitiesOnly=yes".to_owned(),
+        "StrictHostKeyChecking=accept-new".to_owned(),
+        "UserKnownHostsFile=known_hosts".to_owned(),
+        "ControlMaster=auto".to_owned(),
+        format!("ControlPath={CONTROL_PATH}"),
+        format!("ControlPersist={CONTROL_PERSIST}"),
+        format!("ServerAliveInterval={SERVER_ALIVE_INTERVAL}"),
+    ] {
+        args.push("-o".to_owned());
+        args.push(option);
+    }
+    for value in [
+        "-i".to_owned(),
+        "id_ed25519".to_owned(),
+        "-p".to_owned(),
+        SSH_PORT.to_string(),
+        "ubuntu@127.0.0.1".to_owned(),
+    ] {
+        args.push(value);
+    }
+    args
 }
 
 /// Create the multiplexing directory with owner-only access. `ControlPath` is
@@ -185,6 +186,18 @@ fn resource_args(config: VmConfig) -> Vec<String> {
     ]
 }
 
+/// The explicit netdev/device pair replaces the `-nic` shorthand so the QMP
+/// monitor can add and remove host forwards on the named netdev `net0`.
+/// SSH stays on loopback only.
+fn network_args() -> Vec<String> {
+    vec![
+        "-netdev".to_owned(),
+        format!("user,id={NETDEV},hostfwd=tcp:127.0.0.1:{SSH_PORT}-:22"),
+        "-device".to_owned(),
+        format!("virtio-net-pci,netdev={NETDEV}"),
+    ]
+}
+
 /// Parse a pid file, rejecting empty, malformed and non-positive values.
 fn parse_pid(text: &str) -> Option<u32> {
     text.trim().parse::<u32>().ok().filter(|pid| *pid > 0)
@@ -214,6 +227,12 @@ fn alive(pidfile: &Path) -> bool {
 fn running(home: &Path) -> bool {
     std::os::unix::net::UnixStream::connect(home.join("qmp.sock")).is_ok()
         && alive(&home.join("vm.pid"))
+}
+
+/// Whether the Docker guest is up right now. Forward bookkeeping uses this to
+/// skip QMP when there is no QEMU process to talk to.
+pub(crate) fn is_running() -> bool {
+    root().map(|home| running(&home)).unwrap_or(false)
 }
 
 fn modified(path: &Path) -> Option<SystemTime> {
@@ -247,6 +266,9 @@ pub(crate) fn start() -> Result<String> {
     let bin = PathBuf::from("/opt/homebrew/bin/qemu-system-aarch64");
     ensure!(bin.exists(), "Install QEMU with Homebrew for Docker mode");
     if running(&home) {
+        // The VM survived an engine restart: drop ledger rows whose container
+        // no longer exists before reporting the existing instance.
+        super::forward::reconcile(&home)?;
         return Ok(running_message(ready(&home)).into());
     }
     for stale in ["qmp.sock", "vm.pid"] {
@@ -287,6 +309,7 @@ pub(crate) fn start() -> Result<String> {
                 "host",
             ])
             .args(&resources)
+            .args(network_args())
             .args([
                 "-bios",
                 "/opt/homebrew/share/qemu/edk2-aarch64-code.fd",
@@ -294,8 +317,6 @@ pub(crate) fn start() -> Result<String> {
                 "file=disk.qcow2,if=virtio,format=qcow2",
                 "-drive",
                 "file=seed.iso,if=virtio,format=raw,readonly=on",
-                "-nic",
-                "user,model=virtio-net-pci,hostfwd=tcp:127.0.0.1:55229-:22",
                 "-device",
                 "virtio-rng-pci",
                 "-display",
@@ -312,6 +333,9 @@ pub(crate) fn start() -> Result<String> {
     for name in ["boot.log", "vm.pid"] {
         restrict(&home.join(name), 0o600)?;
     }
+    // A fresh QEMU knows only the SSH forward, so replay the ledger onto the
+    // new netdev now. Entries that can no longer bind are dropped.
+    super::forward::restore(&home)?;
     Ok("Starting Linux. First boot installs Docker and Compose. Refresh in a few minutes.".into())
 }
 
@@ -389,6 +413,21 @@ mod tests {
             }),
             ["-smp", "4", "-m", "4096"]
         );
+    }
+
+    #[test]
+    fn network_uses_an_explicit_netdev() {
+        let args = network_args();
+        assert_eq!(
+            args,
+            [
+                "-netdev",
+                "user,id=net0,hostfwd=tcp:127.0.0.1:55229-:22",
+                "-device",
+                "virtio-net-pci,netdev=net0",
+            ]
+        );
+        assert!(!args.iter().any(|arg| arg == "-nic"));
     }
 
     #[test]

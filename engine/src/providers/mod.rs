@@ -2,6 +2,7 @@ use anyhow::{bail, Result};
 use std::process::Command;
 
 pub(crate) mod apple;
+pub(crate) mod forward;
 pub(crate) mod vm;
 
 /// Append `s` to `out` as one POSIX shell word. Each embedded single quote

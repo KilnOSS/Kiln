@@ -1,13 +1,13 @@
 mod engine;
 mod providers;
 
-use crate::engine::model::{publish, target};
+use crate::engine::model::{ports, publish, target};
 use crate::engine::output::checked;
 use crate::providers::apple::{
     copy_paths, disk_rows, disk_summary, launch, log_command, rejects_json_format, stats_line,
     stop_time,
 };
-use crate::providers::{command, remove_command, vm};
+use crate::providers::{command, forward, remove_command, vm};
 use anyhow::{bail, ensure, Context, Result};
 use serde_json::{json, Value};
 use std::{env, fs::File};
@@ -86,33 +86,109 @@ fn run(args: &[String]) -> Result<Value> {
         }
         "usage" => call("stats", &["stats", "--no-stream"])?,
         "run" | "run-published" => {
-            let mut cmd = vec!["run", "-d", "--name", arg(0)?];
+            let name = arg(0)?;
+            let image = arg(1)?;
+            if action == "run-published" && d {
+                let (host, guest) = ports(arg(2)?)?;
+                forward::validate_ports(host, guest)?;
+                ensure!(vm::is_running(), "Start the Docker VM first");
+                let home = vm::root()?;
+                let mut ledger = forward::load(&home);
+                forward::allocate(&ledger, host, guest, name)?;
+                forward::ensure_host_port(host)?;
+                forward::add_forward(host, guest)?;
+                ledger.push(forward::Forward {
+                    container: name.to_owned(),
+                    container_id: String::new(),
+                    host_port: host,
+                    guest_port: guest,
+                });
+                if let Err(error) = forward::save(&home, &ledger) {
+                    let _ = forward::remove_forward(host);
+                    return Err(error);
+                }
+                // Docker must publish the guest port on the VM's external
+                // interface so slirp can reach it; the container port is the
+                // same number the UI typed.
+                let published = format!("{guest}:{guest}");
+                let mut cmd = vec!["run", "-d", "--name", name, "-p", published.as_str(), image];
+                cmd.extend(rest[3..].iter().map(String::as_str));
+                match command(true, &cmd).and_then(|mut c| checked(&mut c)) {
+                    Ok(text) => {
+                        if let Some(entry) = ledger.last_mut() {
+                            entry.container_id = text.trim().to_owned();
+                        }
+                        forward::save(&home, &ledger)?;
+                        return Ok(json!({
+                            "items": [{
+                                "container": name,
+                                "hostPort": host,
+                                "guestPort": guest,
+                                "url": format!("http://127.0.0.1:{host}"),
+                            }],
+                            "output": text,
+                        }));
+                    }
+                    Err(error) => {
+                        let _ = forward::remove_forward(host);
+                        ledger.retain(|entry| entry.host_port != host);
+                        let _ = forward::save(&home, &ledger);
+                        return Err(error).with_context(|| format!("{runtime} run"));
+                    }
+                }
+            }
+            let mut cmd = vec!["run", "-d", "--name", name];
             let mut offset = 2;
             let binding;
             if action == "run-published" {
-                ensure!(!d, "Host publishing is only available with Apple Container");
                 binding = publish(arg(2)?)?;
                 cmd.extend(["-p", &binding]);
                 offset += 1;
             }
-            cmd.push(arg(1)?);
+            cmd.push(image);
             cmd.extend(rest[offset..].iter().map(String::as_str));
             call("run", &cmd)?
         }
         "stop" => {
             let id = arg(0)?;
-            match stop_time(&rest[1..])? {
+            let text = match stop_time(&rest[1..])? {
                 Some(seconds) => {
                     let seconds = seconds.to_string();
                     call("stop", &["stop", "--time", &seconds, id])?
                 }
                 None => call("stop", &["stop", id])?,
+            };
+            if d {
+                forward::deactivate(id)?;
             }
+            text
         }
-        "start" | "inspect" | "kill" => call(action, &[action, arg(0)?])?,
+        "start" => {
+            let id = arg(0)?;
+            let text = call("start", &["start", id])?;
+            if d {
+                forward::activate(id)?;
+            }
+            text
+        }
+        "inspect" => call("inspect", &["inspect", arg(0)?])?,
+        "kill" => {
+            let id = arg(0)?;
+            let text = call("kill", &["kill", id])?;
+            if d {
+                forward::forget(id)?;
+            }
+            text
+        }
         "delete" => {
-            let (label, cmd) = remove_command(d, arg(0)?, arg(1)?)?;
-            call(label, &cmd)?
+            let id = arg(0)?;
+            let kind = arg(1)?;
+            let (label, cmd) = remove_command(d, kind, id)?;
+            let text = call(label, &cmd)?;
+            if d && kind == "container" {
+                forward::forget(id)?;
+            }
+            text
         }
         // Copy crosses the host/container boundary, so the Apple runtime is
         // the only provider that can do it here. Docker gets an explicit
@@ -140,7 +216,14 @@ fn run(args: &[String]) -> Result<Value> {
         "restart" => {
             let id = arg(0)?;
             call("stop", &["stop", id])?;
-            call("start", &["start", id])?
+            if d {
+                forward::deactivate(id)?;
+            }
+            let text = call("start", &["start", id])?;
+            if d {
+                forward::activate(id)?;
+            }
+            text
         }
         "logs" => {
             let cmd = log_command(d, rest)?;

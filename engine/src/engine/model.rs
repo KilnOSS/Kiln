@@ -118,10 +118,17 @@ pub(crate) fn target(s: &str) -> Result<&str> {
     Ok(s)
 }
 
-pub(crate) fn publish(spec: &str) -> Result<String> {
+/// Parse `host:guest` into two nonzero ports. Shared by every provider so the
+/// accepted syntax never drifts between the Apple and Docker paths.
+pub(crate) fn ports(spec: &str) -> Result<(u16, u16)> {
     let (host, guest) = spec.split_once(':').context("Enter host:container ports")?;
     let (host, guest) = (host.parse::<u16>()?, guest.parse::<u16>()?);
     ensure!(host > 0 && guest > 0, "Ports must be between 1 and 65535");
+    Ok((host, guest))
+}
+
+pub(crate) fn publish(spec: &str) -> Result<String> {
+    let (host, guest) = ports(spec)?;
     Ok(format!("127.0.0.1:{host}:{guest}"))
 }
 
@@ -164,7 +171,8 @@ mod tests {
     }
 
     #[test]
-    fn ports() {
+    fn port_pairs() {
+        assert_eq!(ports("8080:80").unwrap(), (8080, 80));
         assert_eq!(publish("8080:80").unwrap(), "127.0.0.1:8080:80");
         for bad in ["80", "0:80", "0.0.0.0:80:80", "65536:80"] {
             assert!(publish(bad).is_err());
