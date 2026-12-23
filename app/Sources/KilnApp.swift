@@ -122,5 +122,8 @@ struct WorkspaceCommands: Commands {
             MenuBarView()
         }
         .menuBarExtraStyle(.window)
+        Settings {
+            SettingsView()
+        }
     }
 }
