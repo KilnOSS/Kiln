@@ -1,6 +1,8 @@
 use anyhow::{bail, ensure, Context, Result};
 use std::{
+    fs::File,
     io::{ErrorKind, Read, Write},
+    path::Path,
     process::{Command, Stdio},
     thread,
     time::{Duration, Instant},
@@ -181,14 +183,17 @@ fn collect(
     stderr_tail: bool,
 ) -> Result<(std::process::ExitStatus, Vec<u8>, Vec<u8>, bool)> {
     use std::os::fd::AsRawFd;
-    let mut out = child.stdout.take().context("Missing runtime output")?;
-    let mut err = child.stderr.take().context("Missing runtime errors")?;
-    let (out_fd, err_fd) = (out.as_raw_fd(), err.as_raw_fd());
+    // Either stream may be absent: a caller can hand stdout straight to a
+    // file, and then there is nothing to poll for it.
+    let mut out = child.stdout.take();
+    let mut err = child.stderr.take();
+    let out_fd = out.as_ref().map_or(-1, |stream| stream.as_raw_fd());
+    let err_fd = err.as_ref().map_or(-1, |stream| stream.as_raw_fd());
     let mut out_sink = Sink::new(stdout_cap, false);
     let mut err_sink = Sink::new(stderr_cap, stderr_tail);
     let mut buf = [0u8; 16 * 1024];
     let deadline = Instant::now() + timeout;
-    let (mut out_open, mut err_open) = (true, true);
+    let (mut out_open, mut err_open) = (out.is_some(), err.is_some());
     let mut timed_out = false;
     // Short slice right after any activity so a just-exited child is noticed
     // promptly; back off while nothing happens so a long quiet command does
@@ -229,10 +234,14 @@ fn collect(
             bail!("Could not read runtime output: {error}");
         }
         if out_open && fds[0].revents != 0 {
-            out_open = read_once(&mut out, &mut out_sink, &mut buf);
+            if let Some(stream) = out.as_mut() {
+                out_open = read_once(stream, &mut out_sink, &mut buf);
+            }
         }
         if err_open && fds[1].revents != 0 {
-            err_open = read_once(&mut err, &mut err_sink, &mut buf);
+            if let Some(stream) = err.as_mut() {
+                err_open = read_once(stream, &mut err_sink, &mut buf);
+            }
         }
         slice = if ready > 0 {
             Duration::from_millis(5)
@@ -240,8 +249,12 @@ fn collect(
             (slice * 2).min(Duration::from_millis(200))
         };
     };
-    drain_rest(&mut out, out_fd, &mut out_sink, &mut buf);
-    drain_rest(&mut err, err_fd, &mut err_sink, &mut buf);
+    if let Some(stream) = out.as_mut() {
+        drain_rest(stream, out_fd, &mut out_sink, &mut buf);
+    }
+    if let Some(stream) = err.as_mut() {
+        drain_rest(stream, err_fd, &mut err_sink, &mut buf);
+    }
     Ok((status, out_sink.finish(), err_sink.finish(), timed_out))
 }
 
@@ -282,6 +295,28 @@ pub(crate) fn capture(cmd: &mut Command, timeout: Duration) -> Result<Captured> 
 
 pub(crate) fn checked(cmd: &mut Command) -> Result<String> {
     checked_with_timeout(cmd, COMMAND_TIMEOUT)
+}
+
+/// [`checked`] with the child's stdout written straight to `path`. There is no
+/// pipe and no in-memory copy, so a binary archive is neither bounded nor
+/// corrupted by the text cap; only stderr is collected for the error message.
+pub(crate) fn checked_to_file(cmd: &mut Command, path: &Path) -> Result<()> {
+    let file =
+        File::create(path).with_context(|| format!("Could not create {}", path.display()))?;
+    cmd.stdout(Stdio::from(file)).stderr(Stdio::piped());
+    let mut child = cmd
+        .spawn()
+        .with_context(|| format!("Could not launch {:?}", cmd.get_program()))?;
+    let (status, _, stderr, timed_out) =
+        collect(&mut child, COMMAND_TIMEOUT, 0, OUTPUT_CAP, false)?;
+    ensure!(!timed_out, timeout_error(COMMAND_TIMEOUT));
+    ensure!(
+        status.success(),
+        "{} {}",
+        status,
+        String::from_utf8_lossy(&stderr).trim()
+    );
+    Ok(())
 }
 
 /// [`checked`] with bytes written to the child's stdin. The writer runs on its

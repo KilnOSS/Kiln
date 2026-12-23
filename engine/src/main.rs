@@ -2,7 +2,7 @@ mod engine;
 mod providers;
 
 use crate::engine::model::{ports, publish, target};
-use crate::engine::output::checked;
+use crate::engine::output::{checked, checked_to_file};
 use crate::providers::apple::{
     build_command, copy_paths, disk_rows, disk_summary, launch, log_command, rejects_json_format,
     stats_line, stop_time,
@@ -13,7 +13,7 @@ use crate::providers::{
 };
 use anyhow::{bail, ensure, Context, Result};
 use serde_json::{json, Value};
-use std::env;
+use std::{env, fs::File, path::Path, process::Stdio};
 
 /// True only when Apple's runtime reports that its services are running.
 fn runtime_running(status: &str) -> bool {
@@ -25,6 +25,17 @@ fn delete_target(args: &[String]) -> Result<(&str, &str)> {
     let kind = args.first().context("Missing resource type")?;
     let id = args.get(1).context("Missing resource id")?;
     Ok((target(kind)?, target(id)?))
+}
+
+/// A host path the user typed. Absolute, so it never depends on the engine's
+/// working directory, and validated like any other argument.
+fn host_path(path: &str) -> Result<&str> {
+    let path = target(path)?;
+    ensure!(
+        Path::new(path).is_absolute(),
+        "The file path must be absolute"
+    );
+    Ok(path)
 }
 
 /// A normal action returns the one-shot JSON reply; a streaming action has
@@ -173,6 +184,34 @@ fn run(args: &[String]) -> Result<Outcome> {
                 call("push", &["push", reference])?
             } else {
                 call("image push", &["image", "push", reference])?
+            }
+        }
+        // Move an image archive between the Mac and the provider's store.
+        // Docker streams it over SSH; the file side is always a host path.
+        "image-save" => {
+            ensure!(rest.len() == 2, "Expected an image reference and a file path");
+            let reference = arg(0)?;
+            let path = host_path(arg(1)?)?;
+            if d {
+                let mut cmd = command(true, &["image", "save", reference])?;
+                checked_to_file(&mut cmd, Path::new(path))
+                    .with_context(|| format!("{runtime} image save"))?;
+                format!("Saved {reference} to {path}")
+            } else {
+                call("image save", &["image", "save", "-o", path, reference])?
+            }
+        }
+        "image-load" => {
+            let path = host_path(arg(0)?)?;
+            if d {
+                // The guest never sees the Mac path: ssh carries the file in.
+                let input = File::open(path)
+                    .with_context(|| format!("Could not open {path}"))?;
+                let mut cmd = command(true, &["image", "load"])?;
+                cmd.stdin(Stdio::from(input));
+                checked(&mut cmd).with_context(|| format!("{runtime} image load"))?
+            } else {
+                call("image load", &["image", "load", "-i", path])?
             }
         }
         "build" => {
@@ -467,6 +506,22 @@ mod tests {
             "apiserver is not running and not registered with launchd"
         ));
         assert!(!runtime_running(""));
+    }
+
+    #[test]
+    fn image_transfer_paths_are_validated() {
+        let args = |list: &[&str]| list.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        // Host paths must be absolute and never flag-shaped.
+        assert!(run(&args(&["apple", "image-save", "alpine", "relative.tar"])).is_err());
+        assert!(run(&args(&["docker", "image-save", "-bad", "/tmp/x.tar"])).is_err());
+        assert!(run(&args(&["apple", "image-load"])).is_err());
+        // A missing input file fails on the host, before any runtime call.
+        assert!(run(&args(&[
+            "docker",
+            "image-load",
+            "/tmp/kiln-missing-image.tar"
+        ]))
+        .is_err());
     }
 
     #[test]
