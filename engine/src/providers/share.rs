@@ -37,6 +37,28 @@ install -d -m 0755 /mnt/kiln; \
 mount -t 9p -o trans=virtio,version=9p2000.L,ro,cache=fscache,msize=1048576,access=any kiln /mnt/kiln; \
 fi";
 
+/// Where the guest mounts the read-write export.
+pub(crate) const RW_GUEST_ROOT: &str = "/mnt/kiln-rw";
+/// Read-write 9p mount. `cache=none` is required: a cached writable export can
+/// serve stale data between guest and host, unlike the immutable read-only one.
+pub(crate) const RW_MOUNT_SCRIPT: &str = "set -e; if ! grep -qs \" /mnt/kiln-rw \" /proc/mounts; then \
+install -d -m 0755 /mnt/kiln-rw; \
+mount -t 9p -o trans=virtio,version=9p2000.L,rw,cache=none,msize=1048576,access=any kiln-rw /mnt/kiln-rw; \
+fi";
+
+/// Which 9p tags one Docker invocation needs mounted.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Mounts {
+    pub read_only: bool,
+    pub read_write: bool,
+}
+
+impl Mounts {
+    pub(crate) fn any(self) -> bool {
+        self.read_only || self.read_write
+    }
+}
+
 pub(crate) fn shares_root(home: &Path) -> PathBuf {
     home.join(".kiln").join(SHARE_DIR)
 }
@@ -331,21 +353,57 @@ pub(crate) fn guest_path(staged: &Path, home: &Path) -> Result<String> {
     Ok(format!("{GUEST_ROOT}/{}", relative.to_string_lossy()))
 }
 
-/// Mount the 9p tag on demand. The device is fixed at VM boot, so an older
-/// running guest cannot gain it without a restart; that case must be a clear
+/// The mount preamble for one SSH session, or an empty string when no share is
+/// needed. Both tags are mounted in the same `sh -c` when a run uses both.
+pub(crate) fn mount_preamble(mounts: Mounts) -> String {
+    let mut script = String::new();
+    if mounts.read_only {
+        script.push_str(MOUNT_SCRIPT);
+    }
+    if mounts.read_write {
+        if !script.is_empty() {
+            script.push_str("; ");
+        }
+        script.push_str(RW_MOUNT_SCRIPT);
+    }
+    script
+}
+
+/// Mount the 9p tags on demand. The devices are fixed at VM boot, so an older
+/// running guest cannot gain them without a restart; that case must be a clear
 /// message, never an automatic restart.
-pub(crate) fn ensure_mounted() -> Result<()> {
+pub(crate) fn ensure_mounted(mounts: Mounts) -> Result<()> {
+    let script = mount_preamble(mounts);
+    if script.is_empty() {
+        return Ok(());
+    }
     ensure!(vm::is_running(), "Start the Docker VM first");
     let mut command = vm::ssh()?;
-    command.arg(format!("sudo -n sh -c '{MOUNT_SCRIPT}'"));
+    command.arg(format!("sudo -n sh -c '{script}'"));
     crate::engine::output::checked(&mut command)
         .map(|_| ())
         .with_context(|| "Restart the Kiln Docker VM to enable shared folders")
 }
 
+/// Map a host path to the live read-write guest path when it lives under the
+/// configured read-write root. The path is canonicalized first, so a link that
+/// resolves into the root is treated as inside it, and one that resolves out
+/// is not.
+fn live_guest_path(source: &str) -> Option<String> {
+    let root = vm::configured_rw_share()?;
+    let canonical = fs::canonicalize(source).ok()?;
+    let relative = canonical.strip_prefix(&root).ok()?;
+    if relative.as_os_str().is_empty() {
+        Some(RW_GUEST_ROOT.to_owned())
+    } else {
+        Some(format!("{RW_GUEST_ROOT}/{}", relative.to_string_lossy()))
+    }
+}
+
 /// Rewrite one `-v`/`--volume` value. Named volumes are untouched; an absolute
-/// host path is staged and replaced with its guest path.
-fn rewrite_volume(value: &str, home: &Path) -> Result<String> {
+/// host path under the live read-write root maps to it, anything else is
+/// staged read-only and replaced with its guest path.
+fn rewrite_volume(value: &str, home: &Path, mounts: &mut Mounts) -> Result<String> {
     let mut parts = value.splitn(3, ':');
     let source = parts.next().unwrap_or("");
     let Some(container) = parts.next() else {
@@ -354,8 +412,17 @@ fn rewrite_volume(value: &str, home: &Path) -> Result<String> {
     };
     let options = parts.next();
     if source.starts_with('/') {
-        let staged = stage_in(source, home)?;
-        let guest = guest_path(&staged, home)?;
+        let guest = match live_guest_path(source) {
+            Some(guest) => {
+                mounts.read_write = true;
+                guest
+            }
+            None => {
+                let staged = stage_in(source, home)?;
+                mounts.read_only = true;
+                guest_path(&staged, home)?
+            }
+        };
         let mut rewritten = format!("{guest}:{container}");
         if let Some(options) = options {
             rewritten.push(':');
@@ -372,7 +439,7 @@ fn rewrite_volume(value: &str, home: &Path) -> Result<String> {
 
 /// Rewrite one `--mount` value. Only `type=bind` carries a host path; volume
 /// and tmpfs mounts are left exactly as given.
-fn rewrite_mount(value: &str, home: &Path) -> Result<String> {
+fn rewrite_mount(value: &str, home: &Path, mounts: &mut Mounts) -> Result<String> {
     let fields: Vec<&str> = value.split(',').collect();
     let kind = fields.iter().find_map(|field| field.strip_prefix("type="));
     if kind != Some("bind") {
@@ -384,8 +451,18 @@ fn rewrite_mount(value: &str, home: &Path) -> Result<String> {
             .strip_prefix("source=")
             .or_else(|| field.strip_prefix("src="))
         {
-            let staged = stage_in(source, home)?;
-            rewritten.push(format!("source={}", guest_path(&staged, home)?));
+            let guest = match live_guest_path(source) {
+                Some(guest) => {
+                    mounts.read_write = true;
+                    guest
+                }
+                None => {
+                    let staged = stage_in(source, home)?;
+                    mounts.read_only = true;
+                    guest_path(&staged, home)?
+                }
+            };
+            rewritten.push(format!("source={guest}"));
         } else {
             rewritten.push(field.to_owned());
         }
@@ -394,39 +471,35 @@ fn rewrite_mount(value: &str, home: &Path) -> Result<String> {
 }
 
 /// Rewrite every bind mount in a Docker argument list. Returns the new
-/// arguments and whether anything was staged (so the caller only pays for a
-/// 9p mount when a share is actually present).
-pub(crate) fn rewrite_args(args: &[String], home: &Path) -> Result<(Vec<String>, bool)> {
+/// arguments and which 9p tags they need (so the caller only pays for mounts
+/// that are actually used).
+pub(crate) fn rewrite_args(args: &[String], home: &Path) -> Result<(Vec<String>, Mounts)> {
     let mut out = Vec::with_capacity(args.len());
-    let mut shared = false;
+    let mut mounts = Mounts::default();
     let mut index = 0;
     while index < args.len() {
         let arg = &args[index];
         match arg.as_str() {
             "-v" | "--volume" => {
                 let value = args.get(index + 1).context("Missing volume value")?;
-                let rewritten = rewrite_volume(value, home)?;
-                shared |= rewritten != *value;
+                let rewritten = rewrite_volume(value, home, &mut mounts)?;
                 out.push(arg.clone());
                 out.push(rewritten);
                 index += 2;
             }
             "--mount" => {
                 let value = args.get(index + 1).context("Missing mount value")?;
-                let rewritten = rewrite_mount(value, home)?;
-                shared |= rewritten != *value;
+                let rewritten = rewrite_mount(value, home, &mut mounts)?;
                 out.push(arg.clone());
                 out.push(rewritten);
                 index += 2;
             }
             other => {
                 if let Some(value) = other.strip_prefix("--volume=") {
-                    let rewritten = rewrite_volume(value, home)?;
-                    shared |= rewritten != value;
+                    let rewritten = rewrite_volume(value, home, &mut mounts)?;
                     out.push(format!("--volume={rewritten}"));
                 } else if let Some(value) = other.strip_prefix("--mount=") {
-                    let rewritten = rewrite_mount(value, home)?;
-                    shared |= rewritten != value;
+                    let rewritten = rewrite_mount(value, home, &mut mounts)?;
                     out.push(format!("--mount={rewritten}"));
                 } else {
                     out.push(other.to_owned());
@@ -435,7 +508,7 @@ pub(crate) fn rewrite_args(args: &[String], home: &Path) -> Result<(Vec<String>,
             }
         }
     }
-    Ok((out, shared))
+    Ok((out, mounts))
 }
 
 /// Options that take a separate value and must precede the image.
@@ -648,16 +721,30 @@ mod tests {
         let source = project.to_str().unwrap();
         let guest = guest_path(&stage_in(source, &home).unwrap(), &home).unwrap();
 
+        let mut mounts = Mounts::default();
         assert_eq!(
-            rewrite_volume(&format!("{source}:/workspace:ro"), &home).unwrap(),
+            rewrite_volume(&format!("{source}:/workspace:ro"), &home, &mut mounts).unwrap(),
             format!("{guest}:/workspace:ro")
         );
-        assert_eq!(rewrite_volume("cache:/data", &home).unwrap(), "cache:/data");
-        assert_eq!(rewrite_volume("/anonymous", &home).unwrap(), "/anonymous");
+        assert_eq!(
+            rewrite_volume("cache:/data", &home, &mut mounts).unwrap(),
+            "cache:/data"
+        );
+        assert_eq!(
+            rewrite_volume("/anonymous", &home, &mut mounts).unwrap(),
+            "/anonymous"
+        );
         for bad in ["./project:/w", "../project:/w", "~/project:/w"] {
-            assert!(rewrite_volume(bad, &home).is_err(), "{bad}");
+            assert!(rewrite_volume(bad, &home, &mut mounts).is_err(), "{bad}");
         }
-        assert!(rewrite_volume("relative/path:/w", &home).is_err());
+        assert!(rewrite_volume("relative/path:/w", &home, &mut mounts).is_err());
+        assert_eq!(
+            mounts,
+            Mounts {
+                read_only: true,
+                read_write: false
+            }
+        );
 
         let args: Vec<String> = [
             "-e",
@@ -670,8 +757,8 @@ mod tests {
         .iter()
         .map(|value| value.replace("$SRC", source))
         .collect();
-        let (rewritten, shared) = rewrite_args(&args, &home).unwrap();
-        assert!(shared);
+        let (rewritten, mounts) = rewrite_args(&args, &home).unwrap();
+        assert!(mounts.read_only);
         assert_eq!(&rewritten[..2], ["-e", "A=B"]);
         assert_eq!(rewritten[3], format!("{guest}:/workspace:ro"));
         assert_eq!(
@@ -679,7 +766,7 @@ mod tests {
             format!("type=bind,source={guest},target=/data,readonly")
         );
 
-        let (volume_mount, shared) = rewrite_args(
+        let (volume_mount, mounts) = rewrite_args(
             &[
                 "--mount".to_owned(),
                 "type=volume,source=cache,target=/data".to_owned(),
@@ -687,7 +774,7 @@ mod tests {
             &home,
         )
         .unwrap();
-        assert!(!shared);
+        assert!(!mounts.any());
         assert_eq!(volume_mount[1], "type=volume,source=cache,target=/data");
         let _ = fs::remove_dir_all(&home);
     }

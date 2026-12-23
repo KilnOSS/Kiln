@@ -202,7 +202,7 @@ fn run(args: &[String]) -> Result<Outcome> {
                 // Host paths only exist on the Mac, so stage them into the 9p
                 // export and hand Docker the guest path instead. Do this before
                 // touching the forward ledger so a failure changes nothing.
-                let (extra, shared) =
+                let (extra, mounts) =
                     share::rewrite_args(rest.get(3..).unwrap_or_default(), &vm::home()?)?;
                 let (host, guest) = ports(arg(2)?)?;
                 forward::validate_ports(host, guest)?;
@@ -232,8 +232,8 @@ fn run(args: &[String]) -> Result<Outcome> {
                 cmd.push(image);
                 cmd.extend(tail.iter().map(String::as_str));
                 // A shared run mounts 9p first in the same SSH session.
-                let built = if shared {
-                    command_mounted(&cmd)
+                let built = if mounts.any() {
+                    command_mounted(&cmd, mounts)
                 } else {
                     command(true, &cmd)
                 };
@@ -271,15 +271,15 @@ fn run(args: &[String]) -> Result<Outcome> {
             }
             let extra = rest[offset..].to_vec();
             if d {
-                let (rewritten, shared) = share::rewrite_args(&extra, &vm::home()?)?;
+                let (rewritten, mounts) = share::rewrite_args(&extra, &vm::home()?)?;
                 // Docker options must precede the image; the rest is the command.
                 let (options, tail) = share::split_docker_args(&rewritten);
                 cmd.extend(options.iter().map(String::as_str));
                 cmd.push(image);
                 cmd.extend(tail.iter().map(String::as_str));
-                if shared {
+                if mounts.any() {
                     // Mount 9p first in the same SSH session: one round trip.
-                    command_mounted(&cmd)
+                    command_mounted(&cmd, mounts)
                         .and_then(|mut c| checked(&mut c))
                         .with_context(|| format!("{runtime} run"))?
                 } else {

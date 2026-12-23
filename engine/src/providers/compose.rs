@@ -626,7 +626,10 @@ pub(crate) fn run(file: &str, project: &str, verb: &str, args: &[String]) -> Res
         let (yaml, shared) = rewrite_mounts(&original, &home)?;
         check_host_paths(&yaml)?;
         if shared {
-            share::ensure_mounted()?;
+            share::ensure_mounted(share::Mounts {
+                read_only: true,
+                read_write: false,
+            })?;
         }
         (yaml != original).then_some(yaml)
     } else {

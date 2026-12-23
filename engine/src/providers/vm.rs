@@ -25,10 +25,14 @@ const IO_THREAD: &str = "io0";
 /// Host port reserved for SSH into the guest. It is never a publish target.
 pub(crate) const SSH_PORT: u16 = 55229;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct VmConfig {
     cpus: u32,
     memory_mib: u32,
+    /// One host directory exported read-write at boot as the `kiln-rw` tag.
+    /// Adding or changing it needs a VM restart, so it is deliberately a boot
+    /// setting rather than a per-run flag.
+    share_rw: Option<PathBuf>,
 }
 
 impl Default for VmConfig {
@@ -36,6 +40,7 @@ impl Default for VmConfig {
         Self {
             cpus: DEFAULT_CPUS,
             memory_mib: DEFAULT_MEMORY_MIB,
+            share_rw: None,
         }
     }
 }
@@ -285,6 +290,13 @@ fn parse_config(raw: &str) -> VmConfig {
             MEMORY_RANGE,
             DEFAULT_MEMORY_MIB,
         ),
+        // Validated again where it is exported: a config file is not trusted
+        // input just because it is ours.
+        share_rw: value
+            .get("shareRw")
+            .and_then(serde_json::Value::as_str)
+            .filter(|path| !path.is_empty())
+            .map(PathBuf::from),
     }
 }
 
@@ -293,6 +305,13 @@ fn load_config(home: &Path) -> VmConfig {
     fs::read_to_string(home.join("vm.json"))
         .map(|raw| parse_config(&raw))
         .unwrap_or_default()
+}
+
+/// The validated read-write share root for the current boot, if configured.
+pub(crate) fn configured_rw_share() -> Option<PathBuf> {
+    let user_home = home().ok()?;
+    let configured = load_config(&user_home.join(".kiln")).share_rw?;
+    rw_share_root(&user_home, &configured).ok()
 }
 
 /// The CPU and memory the next VM boot would use. Kubernetes warns from this
@@ -384,6 +403,56 @@ fn share_args(shares: &Path) -> Result<Vec<String>> {
     ])
 }
 
+/// The optional read-write export. Only a real directory that is not `$HOME`,
+/// one of its ancestors, or `~/.kiln` itself is accepted: the guest gets write
+/// access, so the root must be a deliberate project tree.
+pub(crate) fn rw_share_root(home_dir: &Path, configured: &Path) -> Result<PathBuf> {
+    // $HOME itself may be a symlink (on macOS /var is one), so compare
+    // canonical forms or an ancestor check would miss the real home.
+    let home_dir = &fs::canonicalize(home_dir).unwrap_or_else(|_| home_dir.to_path_buf());
+    let canonical = fs::canonicalize(configured).with_context(|| {
+        format!(
+            "The read-write share {} does not exist",
+            configured.display()
+        )
+    })?;
+    ensure!(
+        canonical.is_dir(),
+        "The read-write share must be a directory"
+    );
+    ensure!(
+        canonical.as_path() != home_dir.as_path(),
+        "Refusing to share the home directory read-write"
+    );
+    ensure!(
+        !home_dir.starts_with(&canonical),
+        "Refusing to share a parent of the home directory read-write"
+    );
+    ensure!(
+        !canonical.starts_with(home_dir.join(".kiln")),
+        "Refusing to share Kiln's own state directory read-write"
+    );
+    Ok(canonical)
+}
+
+/// QEMU flags for the gated second 9p export. Read-write, so the guest can
+/// change host files; the caller must have validated the root first.
+fn rw_share_args(root: &Path) -> Result<Vec<String>> {
+    let path = root
+        .to_str()
+        .context("The read-write share path is not valid UTF-8")?;
+    ensure!(
+        !path.contains(','),
+        "Cannot read-write share a directory containing a comma"
+    );
+    Ok(vec![
+        "-fsdev".to_owned(),
+        format!("local,id=kilnrw,path={path},security_model=none,readonly=off,multidevs=remap"),
+        "-device".to_owned(),
+        "virtio-9p-pci,fsdev=kilnrw,mount_tag=kiln-rw".to_owned(),
+    ])
+}
+
 /// Parse a pid file, rejecting empty, malformed and non-positive values.
 pub(crate) fn parse_pid(text: &str) -> Option<u32> {
     text.trim().parse::<u32>().ok().filter(|pid| *pid > 0)
@@ -449,6 +518,8 @@ fn provisioned(home: &Path) -> bool {
 }
 
 pub(crate) fn start() -> Result<String> {
+    // Read before `home` shadows the function with the state directory.
+    let user_home = home()?;
     let home = root()?;
     if !home.is_dir() {
         fs::create_dir_all(&home)?;
@@ -492,7 +563,14 @@ pub(crate) fn start() -> Result<String> {
             home.display()
         );
     }
-    let resources = resource_args(load_config(&home));
+    let config = load_config(&home);
+    // The read-write export is a boot device: a configured root that no longer
+    // validates is an error, not a silently missing mount.
+    let rw_args = match &config.share_rw {
+        Some(configured) => rw_share_args(&rw_share_root(&user_home, configured)?)?,
+        None => Vec::new(),
+    };
+    let resources = resource_args(config);
     // Follow-up, not enabled: `-nodefaults` and direct kernel boot
     // (`-kernel`/`-initrd`/`-append` instead of `-bios` + edk2) are the largest
     // realistic boot-time wins, but a wrong device set or `root=` leaves the
@@ -512,6 +590,7 @@ pub(crate) fn start() -> Result<String> {
             .args(disk_args())
             .args(network_args())
             .args(share_args(&shares)?)
+            .args(&rw_args)
             .args([
                 // Skip edk2's boot menu and its PXE attempts on the slirp NIC:
                 // the virtio disk is the only bootable device Kiln wants.
@@ -550,6 +629,7 @@ mod tests {
         let default = VmConfig {
             cpus: 2,
             memory_mib: 2048,
+            share_rw: None,
         };
         assert_eq!(parse_config("{}"), default);
         assert_eq!(parse_config("not json"), default);
@@ -557,14 +637,16 @@ mod tests {
             parse_config(r#"{"cpus":4,"memoryMiB":4096}"#),
             VmConfig {
                 cpus: 4,
-                memory_mib: 4096
+                memory_mib: 4096,
+                share_rw: None,
             }
         );
         assert_eq!(
             parse_config(r#"{"vcpus":8,"memory":8192}"#),
             VmConfig {
                 cpus: 8,
-                memory_mib: 8192
+                memory_mib: 8192,
+                share_rw: None,
             }
         );
         // Boundaries are inclusive.
@@ -572,7 +654,8 @@ mod tests {
             parse_config(r#"{"cpus":1,"memoryMiB":1024}"#),
             VmConfig {
                 cpus: 1,
-                memory_mib: 1024
+                memory_mib: 1024,
+                share_rw: None,
             }
         );
         // Out-of-range, wrong-typed and negative values fall back.
@@ -589,9 +672,34 @@ mod tests {
             parse_config(r#"{"cpus":4,"memoryMiB":100}"#),
             VmConfig {
                 cpus: 4,
-                memory_mib: 2048
+                memory_mib: 2048,
+                share_rw: None,
             }
         );
+    }
+
+    #[test]
+    fn rw_share_root_is_validated() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let home = std::env::temp_dir().join(format!(
+            "kiln-rw-test-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let project = home.join("code/app");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir_all(home.join(".kiln")).unwrap();
+
+        assert_eq!(
+            rw_share_root(&home, &project).unwrap(),
+            std::fs::canonicalize(&project).unwrap()
+        );
+        assert!(rw_share_root(&home, &home).is_err());
+        assert!(rw_share_root(&home, &home.join(".kiln")).is_err());
+        assert!(rw_share_root(&home, &home.join("missing")).is_err());
+        assert!(rw_share_root(&project, &home).is_err());
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]
@@ -616,7 +724,8 @@ mod tests {
         assert_eq!(
             resource_args(VmConfig {
                 cpus: 4,
-                memory_mib: 4096
+                memory_mib: 4096,
+                share_rw: None,
             }),
             ["-smp", "4", "-m", "4096"]
         );
