@@ -6,21 +6,40 @@
 #     `docker ps -a` and reads its processes with `ps`. It never creates,
 #     starts, stops, pulls or deletes anything on OrbStack.
 #   * Every fixture is named kiln-check-bench-<date>-<pid>-<n> (containers) or
-#     /tmp/kiln-check-bench-<date>-<pid>-mount (a guest directory). A trap
-#     deletes exactly the names recorded in a per-run registry. Nothing else
-#     is touched, and the prefix makes repeated runs independent.
+#     kiln-check-bench-<date>-<pid>-mount (a directory under a mounted host
+#     share, only when one exists). A trap deletes exactly the names recorded
+#     in a per-run registry. Nothing else is touched, and the prefix makes
+#     repeated runs independent.
 #   * The Kiln Docker VM is only used if it is ALREADY running. This script
 #     never boots it (`kiln-engine docker boot` / QEMU are never invoked).
 #   * No image is ever pulled; a workload whose image is missing is skipped.
 #   * No prune, no `orb stop`, no runtime shutdown, no writes to ~/.kiln.
+#   * Docker endpoints are identified before measuring: the local CLI must
+#     really be OrbStack to be labelled OrbStack, and the Kiln VM daemon must
+#     be the VM's own daemon (matching the guest hostname), never a forwarded
+#     OrbStack socket. Otherwise the affected section is refused and explained.
+#   * Failed samples are counted and reported, never silently dropped.
+#
+# Measurement model (see docs/BENCHMARK-METHODOLOGY.md):
+#   * Warmups per case are discarded, then every case runs in randomised
+#     rounds with a recorded seed. Paired cases alternate ABBA between rounds.
+#   * Headline Docker cases default to n=30. Every case reports n_ok/attempted,
+#     failures, median, IQR (Q1-Q3), min and max. Comparable cases also report
+#     a paired median delta, IQR, sign counts and an exact sign test.
+#   * Host load, power source, Low Power Mode, CPU speed limit and swap are
+#     recorded before AND after the run.
 #
 # Usage:
 #   scripts/benchmark.sh
 #
 # Environment overrides:
-#   KILN_BENCH_RUNS         timed runs per latency/start case (default 10)
-#   KILN_BENCH_MOUNT_RUNS   bind-mount runs (default 10)
-#   KILN_BENCH_MOUNT_MB     payload per bind-mount run in MiB (default 100)
+#   KILN_BENCH_RUNS          timed runs per non-Docker case (default 10)
+#   KILN_BENCH_DOCKER_RUNS   timed runs per headline Docker case (default 30)
+#   KILN_BENCH_WARMUP        discarded warmup samples per case (default 3, max 10)
+#   KILN_BENCH_SEED          RNG seed for round order (default: current epoch second)
+#   KILN_BENCH_MOUNT_RUNS    Apple bind-mount runs (default 10)
+#   KILN_BENCH_DOCKER_MOUNT_RUNS  Docker host-share mount runs (default: DOCKER_RUNS)
+#   KILN_BENCH_MOUNT_MB      payload per bind-mount run in MiB (default 100)
 #   KILN_ENGINE             kiln-engine binary (default engine/target/release)
 #   CONTAINER               Apple container CLI (default /usr/local/bin/container)
 #   DOCKER                  docker CLI (default docker)
@@ -35,7 +54,11 @@ DOCKER="${DOCKER:-docker}"
 ENGINE="${KILN_ENGINE:-$REPO_ROOT/engine/target/release/kiln-engine}"
 KILN_HOME="${KILN_HOME:-$HOME/.kiln}"
 RUNS="${KILN_BENCH_RUNS:-10}"
+DOCKER_RUNS="${KILN_BENCH_DOCKER_RUNS:-30}"
+WARMUP="${KILN_BENCH_WARMUP:-3}"
+SEED="${KILN_BENCH_SEED:-$(date +%s)}"
 MOUNT_RUNS="${KILN_BENCH_MOUNT_RUNS:-10}"
+DOCKER_MOUNT_RUNS="${KILN_BENCH_DOCKER_MOUNT_RUNS:-$DOCKER_RUNS}"
 MOUNT_MB="${KILN_BENCH_MOUNT_MB:-100}"
 
 # Date plus pid: two runs never share a prefix, even on the same day.
@@ -112,7 +135,11 @@ cleanup() {
   fi
   if [[ -s "$DOCKER_MOUNT_REGISTRY" ]]; then
     while IFS= read -r dir; do
-      [[ "$dir" =~ ^/tmp/kiln-check-bench-[0-9]{8}-[0-9]+-mount$ ]] || continue
+      # Only remove absolute paths whose final component is this run's fixture
+      # name, and never a path containing a quote (the remote rm is quoted).
+      [[ "$dir" == /* ]] || continue
+      [[ "${dir##*/}" =~ ^kiln-check-bench-[0-9]{8}-[0-9]+-mount$ ]] || continue
+      [[ "$dir" != *"'"* && "$dir" != *$'\n'* ]] || continue
       if docker_vm_ready; then
         kiln_ssh 4 "rm -rf -- '$dir'" >/dev/null 2>&1
       else
@@ -130,6 +157,7 @@ trap 'exit 129' HUP
 
 command -v "$DOCKER" >/dev/null 2>&1 || { echo "error: $DOCKER not found" >&2; exit 1; }
 [[ -x "$CONTAINER" ]] || { echo "error: $CONTAINER not found" >&2; exit 1; }
+command -v python3 >/dev/null 2>&1 || { echo "error: python3 not found" >&2; exit 1; }
 
 echo "== Host =="
 sw_vers
@@ -184,13 +212,15 @@ read -r n rss cpu <<<"$(sum_ps '/Kiln.app/Contents/MacOS/Kiln')"
 printf 'Kiln app UI:         n=%s RSS=%s MiB CPU=%s%%  (desktop UI, if open)\n' "$n" "$((rss / 1024))" "$cpu"
 echo
 
-export PREFIX="$FIXTURE_PREFIX" RUNS MOUNT_RUNS MOUNT_MB
+export PREFIX="$FIXTURE_PREFIX" RUNS DOCKER_RUNS WARMUP SEED MOUNT_RUNS DOCKER_MOUNT_RUNS MOUNT_MB
 export CONTAINER DOCKER ENGINE MOUNT_DIR REGISTRY
 export DOCKER_VM DOCKER_VM_REASON KILN_HOME DOCKER_MOUNT_REGISTRY
 
 python3 - <<'PY'
 import json
+import math
 import os
+import random
 import re
 import shlex
 import socket
@@ -200,8 +230,12 @@ import time
 import urllib.request
 
 PREFIX = os.environ["PREFIX"]
-RUNS = int(os.environ["RUNS"])
-MOUNT_RUNS = int(os.environ["MOUNT_RUNS"])
+RUNS = max(1, int(os.environ["RUNS"]))
+DOCKER_RUNS = max(1, int(os.environ["DOCKER_RUNS"]))
+WARMUP = max(0, min(10, int(os.environ["WARMUP"])))
+SEED = int(os.environ["SEED"])
+MOUNT_RUNS = max(1, int(os.environ["MOUNT_RUNS"]))
+DOCKER_MOUNT_RUNS = max(1, int(os.environ["DOCKER_MOUNT_RUNS"]))
 MOUNT_MB = int(os.environ["MOUNT_MB"])
 CONTAINER = os.environ["CONTAINER"]
 DOCKER = os.environ["DOCKER"]
@@ -215,6 +249,7 @@ DOCKER_MOUNT_REGISTRY = os.environ["DOCKER_MOUNT_REGISTRY"]
 ALPINE = "alpine:3.22"
 NGINX = "nginx:alpine"
 DEVNULL = subprocess.DEVNULL
+CORES = os.cpu_count() or 1
 
 # Same connection details as the engine, but no multiplexing socket.
 SSH_BASE = [
@@ -240,16 +275,171 @@ def docker_cmd(args, timeout=180):
     return guest(remote, timeout=timeout)
 
 
-def timed(cmd):
+def timed(cmd, timeout=60):
     start = time.perf_counter()
-    rc = subprocess.run(cmd, stdout=DEVNULL, stderr=DEVNULL).returncode
+    try:
+        rc = subprocess.run(cmd, stdout=DEVNULL, stderr=DEVNULL,
+                            timeout=timeout).returncode
+    except subprocess.TimeoutExpired:
+        return (time.perf_counter() - start) * 1000.0, 124
     return (time.perf_counter() - start) * 1000.0, rc
 
 
-def timed_docker(args):
+def timed_docker(args, timeout=60):
     start = time.perf_counter()
-    rc = docker_cmd(args).returncode
+    try:
+        rc = docker_cmd(args, timeout=timeout).returncode
+    except subprocess.TimeoutExpired:
+        return (time.perf_counter() - start) * 1000.0, 124
     return (time.perf_counter() - start) * 1000.0, rc
+
+
+# --- Host state before and after -----------------------------------------
+def run_text(cmd, timeout=15):
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True,
+                              timeout=timeout).stdout.strip()
+    except Exception:
+        return ""
+
+
+def host_snapshot():
+    load = os.getloadavg()
+    swap = run_text(["sysctl", "-n", "vm.swapusage"])
+    batt = run_text(["pmset", "-g", "batt"])
+    therm = run_text(["pmset", "-g", "therm"])
+    pmset = run_text(["pmset", "-g"])
+    lpm_match = re.search(r"lowpowermode\s+(\d+)", pmset, re.I)
+    lpm = "unknown"
+    if lpm_match:
+        lpm = "on" if lpm_match.group(1) == "1" else "off"
+    power = "unknown"
+    if "AC Power" in batt:
+        power = "AC"
+    elif "Battery Power" in batt:
+        power = "battery"
+    cpu_limit = "unknown"
+    limit_match = re.search(r"CPU_Speed_Limit\s*=\s*(\d+)", therm)
+    if limit_match:
+        cpu_limit = f"{limit_match.group(1)}%"
+    swap_used = 0.0
+    swap_match = re.search(r"used\s*=\s*([0-9.]+)([KMG])", swap)
+    if swap_match:
+        factor = {"K": 1 / 1024, "M": 1, "G": 1024}[swap_match.group(2)]
+        swap_used = float(swap_match.group(1)) * factor
+    ps_out = run_text(["ps", "-Ao", "%cpu=,comm="])
+    top = []
+    for line in ps_out.splitlines():
+        parts = line.strip().split(None, 1)
+        if len(parts) == 2:
+            try:
+                top.append((float(parts[0]), parts[1]))
+            except ValueError:
+                pass
+    top.sort(reverse=True)
+    return {
+        "load": load, "swap": swap, "swap_used_mib": swap_used,
+        "power": power, "lpm": lpm, "cpu_limit": cpu_limit,
+        "top": [f"{cpu:.0f}% {cmd}" for cpu, cmd in top[:3]],
+    }
+
+
+def print_snapshot(label, snap):
+    l1, l5, l15 = snap["load"]
+    print(f"-- host {label}: load {l1:.2f}/{l5:.2f}/{l15:.2f}; "
+          f"power={snap['power']}; low-power-mode={snap['lpm']}; "
+          f"cpu-speed-limit={snap['cpu_limit']}; swap={snap['swap'] or 'unknown'}")
+    if snap["top"]:
+        print(f"   top CPU: {'; '.join(snap['top'])}")
+    reasons = []
+    if l1 > CORES / 2:
+        reasons.append(f"1-min load {l1:.2f} > half of {CORES} cores")
+    if snap["swap_used_mib"] > 0:
+        reasons.append(f"swap in use ({snap['swap_used_mib']:.0f} MiB)")
+    if snap["lpm"] == "on":
+        reasons.append("Low Power Mode on")
+    if snap["power"] == "battery":
+        reasons.append("on battery")
+    if snap["cpu_limit"] not in ("unknown", "100%"):
+        reasons.append(f"CPU speed limit {snap['cpu_limit']}")
+    if reasons:
+        print(f"   CONTENDED: {'; '.join(reasons)}")
+        print("   Contended runs support paired deltas only, never absolute claims or rankings.")
+    else:
+        print("   no contention gate tripped")
+
+
+print_snapshot("before", host_snapshot())
+print()
+
+# --- Docker endpoint verification ---------------------------------------
+def local_docker_identity():
+    context = "unknown"
+    name = os_name = version = ""
+    try:
+        result = subprocess.run([DOCKER, "context", "show"], capture_output=True,
+                                text=True, timeout=20)
+        if result.returncode == 0:
+            context = result.stdout.strip() or "default"
+        info = subprocess.run(
+            [DOCKER, "info", "--format", "{{.Name}}|{{.OperatingSystem}}|{{.ServerVersion}}"],
+            capture_output=True, text=True, timeout=30)
+        if info.returncode == 0:
+            parts = (info.stdout.strip().split("|") + ["", "", ""])[:3]
+            name, os_name, version = parts
+    except Exception as exc:
+        return context, "", "", "", f"identity query failed: {exc!r}"
+    return context, name, os_name, version, ""
+
+
+def docker_vm_identity():
+    if not DOCKER_VM:
+        return False, DOCKER_VM_REASON
+    try:
+        host = guest("hostname", timeout=10).stdout.strip()
+        ctx = docker_cmd(["context", "show"], timeout=15)
+        context = ctx.stdout.strip() if ctx.returncode == 0 else "unknown"
+        info = docker_cmd(
+            ["info", "--format", "{{.Name}}|{{.OperatingSystem}}|{{.ServerVersion}}"],
+            timeout=20)
+        name = os_name = version = ""
+        if info.returncode == 0:
+            parts = (info.stdout.strip().split("|") + ["", "", ""])[:3]
+            name, os_name, version = parts
+    except Exception as exc:
+        return False, f"could not identify the Kiln VM Docker endpoint: {exc!r}"
+    if context not in ("default", ""):
+        return False, f"guest Docker context is {context!r}, not the VM's own default context"
+    if not name:
+        return False, "could not read Docker server identity inside the Kiln VM"
+    if host and name != host:
+        return False, (f"guest Docker daemon reports name {name!r} but the guest "
+                       f"hostname is {host!r}; refusing (possible forwarded socket)")
+    if "orbstack" in (name + " " + os_name).lower():
+        return False, f"guest Docker daemon identifies as OrbStack ({name} / {os_name})"
+    return True, f"daemon {name!r} ({os_name} {version}) matches guest hostname {host!r}"
+
+
+local_ctx, local_name, local_os, local_ver, local_err = local_docker_identity()
+orbstack_ok = "orbstack" in (local_ctx + " " + local_name + " " + local_os).lower()
+docker_ok, docker_reason = docker_vm_identity()
+
+print("== Docker context verification (before any Docker measurement) ==")
+print(f"  local docker context: {local_ctx} "
+      f"(server {local_name or '?'}, {local_os or '?'} {local_ver or '?'})")
+if local_err:
+    print(f"    note: {local_err}")
+if orbstack_ok:
+    print("  -> OrbStack baseline: VERIFIED (active context is OrbStack)")
+else:
+    print("  -> OrbStack baseline: REFUSED - the active Docker context is not "
+          "OrbStack, so it will not be labelled OrbStack")
+print(f"  Kiln VM docker:       {'VERIFIED' if docker_ok else 'REFUSED'} - {docker_reason}")
+print()
+
+# --- Fixtures ------------------------------------------------------------
+_docker_names = None
+_docker_images = {}
 
 
 def register(runtime, name):
@@ -260,26 +450,24 @@ def register(runtime, name):
 
 
 def apple_container_names():
-    result = subprocess.run(
-        [CONTAINER, "ls", "-a", "--format", "json"],
-        capture_output=True, text=True,
-    )
     try:
+        result = subprocess.run(
+            [CONTAINER, "ls", "-a", "--format", "json"],
+            capture_output=True, text=True, timeout=30)
         return {item["configuration"]["id"] for item in json.loads(result.stdout)}
     except Exception:
         return set()
 
 
-_docker_names = None
-_docker_images = {}
-
-
 def docker_container_names():
     global _docker_names
     if _docker_names is None:
-        result = docker_cmd(["container", "ls", "-a", "--format", "{{.Names}}"],
-                            timeout=30)
-        _docker_names = set(result.stdout.split()) if result.returncode == 0 else set()
+        try:
+            result = docker_cmd(["container", "ls", "-a", "--format", "{{.Names}}"],
+                                timeout=30)
+            _docker_names = set(result.stdout.split()) if result.returncode == 0 else set()
+        except Exception:
+            _docker_names = set()
     return _docker_names
 
 
@@ -299,14 +487,21 @@ def new_name():
 
 
 def has_image(ref):
-    return subprocess.run(
-        [CONTAINER, "image", "inspect", ref], stdout=DEVNULL, stderr=DEVNULL
-    ).returncode == 0
+    try:
+        return subprocess.run(
+            [CONTAINER, "image", "inspect", ref], stdout=DEVNULL,
+            stderr=DEVNULL, timeout=30).returncode == 0
+    except Exception:
+        return False
 
 
 def docker_has_image(ref):
     if ref not in _docker_images:
-        _docker_images[ref] = docker_cmd(["image", "inspect", ref], timeout=30).returncode == 0
+        try:
+            _docker_images[ref] = docker_cmd(["image", "inspect", ref],
+                                             timeout=30).returncode == 0
+        except Exception:
+            _docker_images[ref] = False
     return _docker_images[ref]
 
 
@@ -335,12 +530,17 @@ def parse_dd_rates(text):
             for value, unit in _DD_RATE.findall(text)]
 
 
+# --- Cases ---------------------------------------------------------------
 cases = []
 
 
-def add_case(label, fn, enabled=True, reason="", key=None):
-    cases.append({"label": label, "fn": fn, "enabled": enabled,
-                  "reason": reason, "samples": [], "key": key})
+def add_case(label, fn, enabled=True, reason="", key=None, runs=None, pair=None):
+    cases.append({
+        "label": label, "fn": fn, "enabled": enabled, "reason": reason,
+        "samples": [], "key": key, "pair": pair,
+        "runs": RUNS if runs is None else runs,
+        "warmup_n": 0, "warmup_fail": 0, "errors": [],
+    })
 
 
 # --- CLI listing latency -------------------------------------------------
@@ -354,8 +554,11 @@ def list_apple():
     return ms if rc == 0 else None
 
 
-add_case("docker ps -a (OrbStack, read-only)", list_docker, key="orb_list")
-add_case("container ls -a --format json (Apple)", list_apple, key="apple_list")
+add_case("docker ps -a (OrbStack, read-only)", list_docker, enabled=orbstack_ok,
+         reason="" if orbstack_ok else "active Docker context is not OrbStack",
+         key="orb_list")
+add_case("container ls -a --format json (Apple)", list_apple, key="apple_list",
+         pair="engine_vs_cli")
 
 if os.access(ENGINE, os.X_OK):
     def list_kiln_containers():
@@ -367,7 +570,7 @@ if os.access(ENGINE, os.X_OK):
         return ms if rc == 0 else None
 
     add_case("kiln-engine apple containers (Kiln path)", list_kiln_containers,
-             key="kiln_containers")
+             key="kiln_containers", pair="engine_vs_cli")
     add_case("kiln-engine apple images (Kiln path)", list_kiln_images,
              key="kiln_images")
 
@@ -436,46 +639,61 @@ else:
              key="apple_http")
 
 # --- Kiln Docker provider (only when its VM is already running) ----------
-if DOCKER_VM:
-    def list_docker_kiln():
-        ms, rc = timed_docker(["ps", "-a"])
+def list_docker_ps_kiln():
+    ms, rc = timed_docker(["ps"])
+    return ms if rc == 0 else None
+
+
+def list_docker_kiln():
+    ms, rc = timed_docker(["ps", "-a"])
+    return ms if rc == 0 else None
+
+
+add_case("docker ps (Kiln Docker VM)", list_docker_ps_kiln, enabled=docker_ok,
+         reason=docker_reason, key="docker_ps", runs=DOCKER_RUNS)
+add_case("docker ps -a (Kiln Docker VM)", list_docker_kiln, enabled=docker_ok,
+         reason=docker_reason, key="docker_list", runs=DOCKER_RUNS)
+
+if docker_ok and docker_has_image(ALPINE):
+    def cold_start_docker():
+        name = new_name()
+        register("docker", name)
+        ms, rc = timed_docker(["run", "--rm", "--name", name, ALPINE, "true"])
         return ms if rc == 0 else None
 
-    add_case("docker ps -a (Kiln Docker VM)", list_docker_kiln, key="docker_list")
+    add_case("docker run --rm alpine true (Kiln Docker cold start)",
+             cold_start_docker, key="docker_cold", runs=DOCKER_RUNS)
 
-    if docker_has_image(ALPINE):
-        def cold_start_docker():
-            name = new_name()
-            register("docker", name)
-            ms, rc = timed_docker(["run", "--rm", "--name", name, ALPINE, "true"])
+    exec_name = new_name()
+    register("docker", exec_name)
+    try:
+        created = docker_cmd(["run", "-d", "--name", exec_name, ALPINE,
+                              "sleep", "600"])
+        created_ok = created.returncode == 0
+    except Exception:
+        created_ok = False
+    if created_ok:
+        def exec_docker():
+            ms, rc = timed_docker(["exec", exec_name, "true"])
             return ms if rc == 0 else None
 
-        add_case("docker run --rm alpine true (Kiln Docker cold start)",
-                 cold_start_docker, key="docker_cold")
-
-        exec_name = new_name()
-        register("docker", exec_name)
-        created = docker_cmd(["run", "-d", "--name", exec_name, ALPINE, "sleep", "600"])
-        if created.returncode == 0:
-            def exec_docker():
-                ms, rc = timed_docker(["exec", exec_name, "true"])
-                return ms if rc == 0 else None
-
-            add_case("docker exec <warm alpine> true (Kiln Docker)", exec_docker,
-                     key="docker_exec")
-        else:
-            add_case("docker exec <warm alpine> true (Kiln Docker)", None, False,
-                     "could not start the warm container", key="docker_exec")
+        add_case("docker exec <warm alpine> true (Kiln Docker)", exec_docker,
+                 key="docker_exec", runs=DOCKER_RUNS)
     else:
-        for label, key in [
-            ("docker run --rm alpine true (Kiln Docker cold start)", "docker_cold"),
-            ("docker exec <warm alpine> true (Kiln Docker)", "docker_exec"),
-        ]:
-            add_case(label, None, False,
-                     f"{ALPINE} not present in the Kiln Docker VM; never pulled",
-                     key=key)
+        add_case("docker exec <warm alpine> true (Kiln Docker)", None, False,
+                 "could not start the warm container", key="docker_exec",
+                 runs=DOCKER_RUNS)
+else:
+    reason = (docker_reason if not docker_ok else
+              f"{ALPINE} not present in the Kiln Docker VM; never pulled")
+    for label, key in [
+        ("docker run --rm alpine true (Kiln Docker cold start)", "docker_cold"),
+        ("docker exec <warm alpine> true (Kiln Docker)", "docker_exec"),
+    ]:
+        add_case(label, None, False, reason, key=key, runs=DOCKER_RUNS)
 
-    http_image = http_args = None
+http_image = http_args = None
+if docker_ok:
     if docker_has_image(NGINX):
         http_image, http_args = NGINX, []
     elif docker_has_image(ALPINE):
@@ -484,151 +702,218 @@ if DOCKER_VM:
                      "mkdir -p /var/www && echo ok > /var/www/index.html && "
                      "exec httpd -f -p 80 -h /var/www"]
 
-    if http_image:
-        def http_ready_docker():
-            port = free_port()
-            name = new_name()
-            register("docker", name)
-            start = time.perf_counter()
-            try:
-                run = docker_cmd(["run", "-d", "--name", name,
-                                  "-p", f"127.0.0.1:{port}:80",
-                                  http_image] + http_args)
-                if run.returncode != 0:
-                    return None
-                deadline = start + 30
-                probe = (f"curl -fsS http://127.0.0.1:{port}/ >/dev/null 2>&1 || "
-                         f"wget -qO- http://127.0.0.1:{port}/ >/dev/null 2>&1")
-                while time.perf_counter() < deadline:
-                    if guest(probe, timeout=10).returncode == 0:
-                        return (time.perf_counter() - start) * 1000.0
-                    time.sleep(0.05)
-                return None
-            finally:
-                docker_cmd(["rm", "-f", name])
-
-        add_case("docker start-to-HTTP-ready (published port, Kiln Docker)",
-                 http_ready_docker, key="docker_http")
-    else:
-        add_case("docker start-to-HTTP-ready (published port, Kiln Docker)",
-                 None, False,
-                 "no nginx:alpine or alpine image in the Kiln Docker VM; never pulled",
-                 key="docker_http")
-else:
-    for label, key in [
-        ("docker ps -a (Kiln Docker VM)", "docker_list"),
-        ("docker run --rm alpine true (Kiln Docker cold start)", "docker_cold"),
-        ("docker exec <warm alpine> true (Kiln Docker)", "docker_exec"),
-        ("docker start-to-HTTP-ready (published port, Kiln Docker)", "docker_http"),
-    ]:
-        add_case(label, None, False, DOCKER_VM_REASON, key=key)
-
-# --- Interleaved timed runs ----------------------------------------------
-for _ in range(RUNS):
-    for case in cases:
-        if not case["enabled"]:
-            continue
-        value = case["fn"]()
-        if value is not None:
-            case["samples"].append(value)
-
-
-def summary(values):
-    if not values:
-        return "n=0 (no successful samples)"
-    values = sorted(values)
-    return (f"n={len(values)} min={values[0]:.2f} "
-            f"median={statistics.median(values):.2f} max={values[-1]:.2f}")
-
-
-print(f"== Results ({RUNS} interleaved runs per case; ms) ==")
-for case in cases:
-    if case["enabled"]:
-        print(f"  {case['label']:<56} {summary(case['samples'])}")
-    else:
-        print(f"  {case['label']:<56} skipped: {case['reason']}")
-print()
-
-# --- Bind-mount throughput ----------------------------------------------
-print(f"== Bind-mount throughput ({MOUNT_MB} MiB dd, {MOUNT_RUNS} runs; MB/s) ==")
-dd_script = (
-    f"dd if=/dev/zero of=/mnt/write.bin bs=1M count={MOUNT_MB} 2>&1; "
-    "sync; "
-    "dd if=/mnt/write.bin of=/dev/null bs=1M 2>&1"
-)
-mount_medians = {}
-
-if has_image(ALPINE):
-    writes, reads = [], []
-    for _ in range(MOUNT_RUNS):
-        name = new_name()
-        register("apple", name)
-        result = subprocess.run(
-            [CONTAINER, "run", "--rm", "--name", name,
-             "-v", f"{MOUNT_DIR}:/mnt", ALPINE, "sh", "-c", dd_script],
-            capture_output=True, text=True,
-        )
-        rates = parse_dd_rates(result.stdout)
-        if len(rates) >= 2:
-            writes.append(rates[0])
-            reads.append(rates[1])
-    print(f"  {'container -v shared dir, write':<56} {summary(writes)}")
-    print(f"  {'container -v shared dir, read':<56} {summary(reads)}")
-    if writes:
-        mount_medians["apple_write"] = statistics.median(writes)
-    if reads:
-        mount_medians["apple_read"] = statistics.median(reads)
-else:
-    print(f"  {'container -v shared dir':<56} skipped: {ALPINE} not present")
-
-if DOCKER_VM and docker_has_image(ALPINE):
-    docker_mount_dir = f"/tmp/{PREFIX}-mount"
-    with open(DOCKER_MOUNT_REGISTRY, "a", encoding="utf-8") as fh:
-        fh.write(docker_mount_dir + "\n")
-    guest(f"mkdir -p {shlex.quote(docker_mount_dir)}", timeout=30)
-    writes, reads = [], []
-    for _ in range(MOUNT_RUNS):
+if http_image:
+    def http_ready_docker():
+        port = free_port()
         name = new_name()
         register("docker", name)
-        result = docker_cmd(["run", "--rm", "--name", name,
-                             "-v", f"{docker_mount_dir}:/mnt", ALPINE,
-                             "sh", "-c", dd_script])
-        rates = parse_dd_rates(result.stdout)
-        if len(rates) >= 2:
-            writes.append(rates[0])
-            reads.append(rates[1])
-    print(f"  {'docker -v guest dir, write (Kiln Docker)':<56} {summary(writes)}")
-    print(f"  {'docker -v guest dir, read (Kiln Docker)':<56} {summary(reads)}")
-    if writes:
-        mount_medians["docker_write"] = statistics.median(writes)
-    if reads:
-        mount_medians["docker_read"] = statistics.median(reads)
-elif DOCKER_VM:
-    print(f"  {'docker -v guest dir (Kiln Docker)':<56} skipped: {ALPINE} not present")
+        start = time.perf_counter()
+        try:
+            run = docker_cmd(["run", "-d", "--name", name,
+                              "-p", f"127.0.0.1:{port}:80",
+                              http_image] + http_args)
+            if run.returncode != 0:
+                return None
+            deadline = start + 30
+            probe = (f"curl -fsS http://127.0.0.1:{port}/ >/dev/null 2>&1 || "
+                     f"wget -qO- http://127.0.0.1:{port}/ >/dev/null 2>&1")
+            while time.perf_counter() < deadline:
+                try:
+                    if guest(probe, timeout=10).returncode == 0:
+                        return (time.perf_counter() - start) * 1000.0
+                except subprocess.TimeoutExpired:
+                    pass
+                time.sleep(0.05)
+            return None
+        finally:
+            try:
+                docker_cmd(["rm", "-f", name], timeout=30)
+            except Exception:
+                pass
+
+    add_case("docker start-to-HTTP-ready (published port, Kiln Docker)",
+             http_ready_docker, key="docker_http", runs=DOCKER_RUNS)
 else:
-    print(f"  {'docker -v guest dir (Kiln Docker)':<56} skipped: {DOCKER_VM_REASON}")
-print(f"  {'docker -v shared dir (OrbStack)':<56} skipped: OrbStack is read-only in this harness")
+    reason = (docker_reason if not docker_ok else
+              "no nginx:alpine or alpine image in the Kiln Docker VM; never pulled")
+    add_case("docker start-to-HTTP-ready (published port, Kiln Docker)",
+             None, False, reason, key="docker_http", runs=DOCKER_RUNS)
+
+# --- Warmup, randomised rounds, ABBA for pairs ---------------------------
+def attempt(case):
+    try:
+        return case["fn"]()
+    except Exception as exc:
+        case["errors"].append(repr(exc))
+        return None
+
+
+def warm_case(case):
+    values = []
+    failures = 0
+    if WARMUP <= 0:
+        return 0, 0
+    for _ in range(10):
+        value = attempt(case)
+        if value is None:
+            failures += 1
+        else:
+            values.append(value)
+        if len(values) >= WARMUP:
+            if len(values) < 5:
+                break
+            recent = statistics.median(values[-5:])
+            previous = statistics.median(values[-6:-1])
+            if previous and abs(recent - previous) / previous < 0.05:
+                break
+    return len(values), failures
+
+
+rng = random.Random(SEED)
+print(f"== Measurement plan: seed={SEED}, warmup={WARMUP} (discarded), "
+      f"runs={RUNS}, docker runs={DOCKER_RUNS} ==")
+warm_order = [case for case in cases if case["enabled"]]
+rng.shuffle(warm_order)
+for case in warm_order:
+    case["warmup_n"], case["warmup_fail"] = warm_case(case)
 print()
 
-# --- Comparison table ----------------------------------------------------
+rounds = max((case["runs"] for case in cases if case["enabled"]), default=0)
+for round_index in range(rounds):
+    order = [case for case in cases
+             if case["enabled"] and round_index < case["runs"]]
+    rng.shuffle(order)
+    groups = {}
+    for case in order:
+        if case["pair"]:
+            groups.setdefault(case["pair"], []).append(case)
+    for group in groups.values():
+        if len(group) != 2:
+            continue
+        a, b = sorted(group, key=lambda case: case["label"])
+        ia, ib = order.index(a), order.index(b)
+        want_a_first = (round_index % 2 == 0)
+        if (ia < ib) != want_a_first:
+            order[ia], order[ib] = b, a
+    for case in order:
+        case["samples"].append(
+            {"value": attempt(case), "round": round_index})
+
+for case in cases:
+    for sample in case["samples"]:
+        sample["ok"] = sample["value"] is not None
+
+
+# --- Statistics ----------------------------------------------------------
+def quantile_pair(values):
+    if len(values) < 2:
+        return values[0], values[0]
+    q1, _, q3 = statistics.quantiles(values, n=4, method="inclusive")
+    return q1, q3
+
+
+def summary(samples):
+    values = sorted(s["value"] for s in samples if s["ok"])
+    attempts = len(samples)
+    failures = attempts - len(values)
+    if not values:
+        return f"n=0/{attempts} fail={failures} (no successful samples)"
+    median = statistics.median(values)
+    if len(values) >= 2:
+        q1, q3 = quantile_pair(values)
+        spread = f"IQR={q3 - q1:.2f} [{q1:.2f}-{q3:.2f}]"
+    else:
+        spread = "IQR=n/a"
+    rate = (100.0 * failures / attempts) if attempts else 0.0
+    return (f"n={len(values)}/{attempts} fail={failures} ({rate:.0f}%) "
+            f"median={median:.2f} {spread} "
+            f"min={values[0]:.2f} max={values[-1]:.2f}")
+
+
+def sign_test(positive, negative):
+    n = positive + negative
+    if n == 0:
+        return 1.0
+    k = min(positive, negative)
+    tail = sum(math.comb(n, i) for i in range(k + 1)) / (2 ** n)
+    return min(1.0, 2 * tail)
+
+
+print("== Results (ms; n_ok/attempted, IQR = Q1-Q3, min/max are single samples) ==")
+for case in cases:
+    if case["enabled"]:
+        warm = (f"  [warmup discarded: {case['warmup_n']} ok/"
+                f"{case['warmup_fail']} fail]")
+        print(f"  {case['label']:<58} {summary(case['samples'])}{warm}")
+    else:
+        print(f"  {case['label']:<58} skipped: {case['reason']}")
+    for error in case["errors"][:3]:
+        print(f"      error: {error}")
+print()
+
+# --- Paired deltas (only same-operation, same-implementation pairs) ------
 by_key = {case["key"]: case for case in cases if case["key"]}
+print("== Paired deltas (paired by round, ABBA; positive = A slower than B) ==")
+printed_pair = False
+for a_key, b_key in [("kiln_containers", "apple_list")]:
+    a, b = by_key.get(a_key), by_key.get(b_key)
+    if not a or not b:
+        continue
+    a_values = {s["round"]: s["value"] for s in a["samples"] if s["ok"]}
+    b_values = {s["round"]: s["value"] for s in b["samples"] if s["ok"]}
+    shared = sorted(set(a_values) & set(b_values))
+    dropped = len((set(a_values) | set(b_values)) - set(shared))
+    deltas = [a_values[r] - b_values[r] for r in shared]
+    if not deltas:
+        print(f"  A={a['label']}")
+        print(f"  B={b['label']}")
+        print("    n_pairs=0 (not measured)")
+        continue
+    median = statistics.median(deltas)
+    if len(deltas) >= 2:
+        q1, q3 = quantile_pair(sorted(deltas))
+        spread = f"IQR={q3 - q1:.2f} [{q1:.2f}-{q3:.2f}]"
+    else:
+        spread = "IQR=n/a"
+    positive = sum(1 for d in deltas if d > 0)
+    negative = sum(1 for d in deltas if d < 0)
+    zero = sum(1 for d in deltas if d == 0)
+    p_value = sign_test(positive, negative)
+    base = statistics.median([b_values[r] for r in shared])
+    relative = f"{median / base * 100:+.1f}% of median(B)" if base else "n/a"
+    print(f"  A={a['label']}")
+    print(f"  B={b['label']}")
+    print(f"    n_pairs={len(deltas)} dropped_pairs={dropped} "
+          f"delta median={median:+.2f} {spread} "
+          f"min={min(deltas):+.2f} max={max(deltas):+.2f}")
+    print(f"    relative={relative}; sign: {positive} slower / {zero} tie / "
+          f"{negative} faster; exact sign test p={p_value:.3g}")
+    print("    class: C1 (same operation, same implementation, paired) - "
+          "the only valid A-vs-B claim here")
+    printed_pair = True
+if not printed_pair:
+    print("  no comparable pair was measured")
+print()
 
 
+# --- Comparison table ----------------------------------------------------
 def median_for(key):
     case = by_key.get(key)
-    if not case or not case["samples"]:
+    if not case:
         return None
-    return statistics.median(case["samples"])
+    values = [s["value"] for s in case["samples"] if s["ok"]]
+    return statistics.median(values) if values else None
 
 
 def cell(value):
     return "not measured" if value is None else f"{value:.2f}"
 
 
-print("== Comparison (median; ms unless noted) ==")
+print("== Comparison (median; ms unless noted; NOT a ranking) ==")
 print(f"  {'metric':<26} {'OrbStack':>12} {'Kiln/Apple':>12} {'Kiln/Docker':>12}")
 for label, orb, apple, docker in [
-    ("CLI list", "orb_list", "apple_list", "docker_list"),
+    ("CLI list (ps -a)", "orb_list", "apple_list", "docker_list"),
+    ("Docker ps (running)", None, None, "docker_ps"),
     ("Kiln engine list", None, "kiln_containers", None),
     ("Cold start alpine", "orb_cold", "apple_cold", "docker_cold"),
     ("Exec (warm container)", None, None, "docker_exec"),
@@ -636,20 +921,155 @@ for label, orb, apple, docker in [
 ]:
     print(f"  {label:<26} {cell(median_for(orb)):>12} "
           f"{cell(median_for(apple)):>12} {cell(median_for(docker)):>12}")
-print(f"  {'Bind-mount write (MB/s)':<26} {'not measured':>12} "
-      f"{cell(mount_medians.get('apple_write')):>12} "
-      f"{cell(mount_medians.get('docker_write')):>12}")
-print(f"  {'Bind-mount read (MB/s)':<26} {'not measured':>12} "
-      f"{cell(mount_medians.get('apple_read')):>12} "
-      f"{cell(mount_medians.get('docker_read')):>12}")
 print()
-print("Not comparable: OrbStack ran no workloads (read-only), so its workload")
-print("cells are absent, not zero. Kiln/Apple and Kiln/Docker use different")
-print("runtime and mount mechanisms; treat columns as separate measurements.")
+print("Every row above crosses a runtime or a mechanism (C2), or is absent (C4):")
+print("not comparable. OrbStack ran no workloads (read-only), so its workload")
+print("cells are absent, not zero. Only the paired delta above is a valid A-vs-B")
+print("claim. The Kiln/Docker column is Docker in a VM reached over SSH.")
 print()
 
-load = os.getloadavg()
-print(f"== Host load at end: {load[0]:.2f} {load[1]:.2f} {load[2]:.2f} ==")
+# --- Bind-mount throughput ----------------------------------------------
+print(f"== Bind-mount throughput ({MOUNT_MB} MiB dd; warmups discarded; MB/s) ==")
+dd_script = (
+    f"dd if=/dev/zero of=/mnt/write.bin bs=1M count={MOUNT_MB} 2>&1; "
+    "sync; "
+    "dd if=/mnt/write.bin of=/dev/null bs=1M 2>&1"
+)
+mount_medians = {}
+
+
+def mount_summary(values, attempts):
+    if not values:
+        return f"n=0/{attempts} fail={attempts}"
+    failures = attempts - len(values)
+    median = statistics.median(values)
+    if len(values) >= 2:
+        q1, q3 = quantile_pair(sorted(values))
+        spread = f"IQR={q3 - q1:.2f} [{q1:.2f}-{q3:.2f}]"
+    else:
+        spread = "IQR=n/a"
+    return (f"n={len(values)}/{attempts} fail={failures} median={median:.2f} "
+            f"{spread} min={min(values):.2f} max={max(values):.2f}")
+
+
+if has_image(ALPINE):
+    writes, reads = [], []
+    for index in range(2 + MOUNT_RUNS):
+        name = new_name()
+        register("apple", name)
+        try:
+            result = subprocess.run(
+                [CONTAINER, "run", "--rm", "--name", name,
+                 "-v", f"{MOUNT_DIR}:/mnt", ALPINE, "sh", "-c", dd_script],
+                capture_output=True, text=True, timeout=300,
+            )
+            rates = parse_dd_rates(result.stdout)
+        except Exception:
+            rates = []
+        if index < 2:  # discarded warmup
+            continue
+        if len(rates) >= 2:
+            writes.append(rates[0])
+            reads.append(rates[1])
+    print(f"  {'container -v host dir, write':<58} "
+          f"{mount_summary(writes, MOUNT_RUNS)}")
+    print(f"  {'container -v host dir, read':<58} "
+          f"{mount_summary(reads, MOUNT_RUNS)}")
+    if writes:
+        mount_medians["apple_write"] = statistics.median(writes)
+    if reads:
+        mount_medians["apple_read"] = statistics.median(reads)
+else:
+    print(f"  {'container -v host dir':<58} skipped: {ALPINE} not present")
+
+
+def docker_host_share():
+    if not DOCKER_VM:
+        return None, DOCKER_VM_REASON
+    try:
+        mounted = guest("findmnt -rn -o TARGET,FSTYPE", timeout=15)
+    except Exception as exc:
+        return None, f"could not list guest mounts: {exc!r}"
+    for line in mounted.stdout.splitlines():
+        parts = line.split()
+        if len(parts) < 2:
+            continue
+        target, fstype = parts[0], parts[1]
+        if target == "/":
+            continue
+        if fstype in ("virtiofs", "9p", "9p,virtiofs"):
+            return target, ""
+    return None, "no host share (virtiofs/9p) is mounted in the Kiln Docker VM"
+
+
+share, share_reason = docker_host_share()
+if not docker_ok:
+    print(f"  {'docker -v host share':<58} skipped: {docker_reason}")
+elif not share:
+    print(f"  {'docker -v host share':<58} skipped: {share_reason}")
+elif not docker_has_image(ALPINE):
+    print(f"  {'docker -v host share':<58} skipped: {ALPINE} not present")
+else:
+    share_dir = f"{share.rstrip('/')}/{PREFIX}-mount"
+    try:
+        made = guest(f"mkdir -p {shlex.quote(share_dir)}", timeout=30)
+    except Exception:
+        made = None
+    if made is None or made.returncode != 0:
+        print(f"  {'docker -v host share':<58} skipped: host share {share} "
+              "is not writable from the guest")
+    else:
+        with open(DOCKER_MOUNT_REGISTRY, "a", encoding="utf-8") as fh:
+            fh.write(share_dir + "\n")
+        writes, reads = [], []
+        for index in range(2 + DOCKER_MOUNT_RUNS):
+            name = new_name()
+            register("docker", name)
+            try:
+                result = docker_cmd(
+                    ["run", "--rm", "--name", name,
+                     "-v", f"{share_dir}:/mnt", ALPINE, "sh", "-c", dd_script],
+                    timeout=300)
+                rates = parse_dd_rates(result.stdout)
+            except Exception:
+                rates = []
+            if index < 2:  # discarded warmup
+                continue
+            if len(rates) >= 2:
+                writes.append(rates[0])
+                reads.append(rates[1])
+        print(f"  {'docker -v host share, write':<58} "
+              f"{mount_summary(writes, DOCKER_MOUNT_RUNS)}")
+        print(f"  {'docker -v host share, read':<58} "
+              f"{mount_summary(reads, DOCKER_MOUNT_RUNS)}")
+        if writes:
+            mount_medians["docker_write"] = statistics.median(writes)
+        if reads:
+            mount_medians["docker_read"] = statistics.median(reads)
+        try:
+            guest(f"rm -rf -- {shlex.quote(share_dir)}", timeout=30)
+        except Exception:
+            pass
+
+print(f"  {'docker -v shared dir (OrbStack)':<58} skipped: OrbStack is read-only in this harness")
+print()
+
+print("== Bind-mount comparison (median MB/s; NOT a ranking) ==")
+print(f"  {'metric':<26} {'OrbStack':>12} {'Kiln/Apple':>12} {'Kiln/Docker':>12}")
+for label, apple_key, docker_key in [
+    ("write", "apple_write", "docker_write"),
+    ("read", "apple_read", "docker_read"),
+]:
+    print(f"  {label:<26} {'not measured':>12} "
+          f"{cell(mount_medians.get(apple_key)):>12} "
+          f"{cell(mount_medians.get(docker_key)):>12}")
+print("  Different mount mechanisms (Apple shared dir vs Docker host share vs")
+print("  OrbStack virtiofs): not comparable. dd read may be page cache and the")
+print("  write rate excludes durability.")
+print()
+
+print_snapshot("after", host_snapshot())
+print(f"== Randomisation seed: {SEED} ==")
 PY
 
 echo
