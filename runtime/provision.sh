@@ -96,6 +96,10 @@ runcmd:
     fi
     sysctl -q -p /etc/sysctl.d/99-kiln.conf >/dev/null 2>&1 || true
   # Write daemon config only if absent, so guest data and a user's edits survive.
+  # Log growth is bounded by the json-file max-size/max-file cap below. The
+  # housekeeping stops there on purpose: no `docker system prune`, no volume or
+  # builder cleanup, because images, containers, volumes and build cache are
+  # user data.
   - |
     set -eu
     install -d -m 0755 /etc/docker
@@ -137,6 +141,64 @@ runcmd:
           mv /etc/docker/daemon.json.kiln /etc/docker/daemon.json
           systemctl restart docker || true
         fi
+      fi
+    fi
+  # Reclaim qcow2 clusters freed by deleted files. fstrim only discards blocks
+  # the filesystem already reports free, so it never touches live data. The
+  # weekly timer batches discards; a oneshot at boot catches space freed while
+  # the guest was up. Both steps are idempotent: enabling an enabled unit and
+  # starting an active timer are no-ops.
+  - |
+    set -eu
+    unit=/etc/systemd/system/kiln-fstrim.service
+    if [ ! -e "$unit" ]; then
+      cat >"$unit" <<'UNIT'
+    [Unit]
+    Description=Trim free blocks once at boot (Kiln)
+    Documentation=man:fstrim(8)
+    # Only the real read-write root, never a rescue shell, read-only root or
+    # container view where trimming would be pointless or surprising.
+    ConditionPathIsMountPoint=/
+    ConditionPathIsReadWrite=/
+    After=local-fs.target
+    RequiresMountsFor=/
+    [Service]
+    Type=oneshot
+    ExecStart=/usr/sbin/fstrim -av
+    Nice=19
+    IOSchedulingClass=idle
+    [Install]
+    WantedBy=multi-user.target
+    UNIT
+    fi
+    systemctl daemon-reload
+    systemctl enable fstrim.timer 2>/dev/null || true
+    systemctl start fstrim.timer 2>/dev/null || true
+    systemctl enable kiln-fstrim.service 2>/dev/null || true
+  # Online discard is a tradeoff, not a replacement for the timer: it frees
+  # clusters at unlink time but turns every delete into a discard that can
+  # stall a busy virtual disk, so fstrim.timer stays the primary mechanism.
+  # Only remount with discard when root is ext4 and the backing device
+  # advertises support; a failed remount leaves the mount untouched. Nothing is
+  # written to /etc/fstab, so an option the device stops accepting can never
+  # break the next boot.
+  - |
+    set -eu
+    root_src=$(findmnt -n -o SOURCE / || true)
+    root_fs=$(findmnt -n -o FSTYPE / || true)
+    root_dev=$(readlink -f "${root_src:-}" 2>/dev/null || true)
+    root_disk=
+    discard_max=0
+    if [ -n "$root_dev" ]; then
+      root_disk=$(lsblk -no PKNAME "$root_dev" 2>/dev/null | head -n1 || true)
+      [ -n "$root_disk" ] || root_disk=$(basename "$root_dev")
+    fi
+    if [ -n "$root_disk" ] && [ -r "/sys/block/$root_disk/queue/discard_max_bytes" ]; then
+      discard_max=$(cat "/sys/block/$root_disk/queue/discard_max_bytes")
+    fi
+    if [ "$root_fs" = ext4 ] && [ "$discard_max" -gt 0 ] 2>/dev/null; then
+      if ! findmnt -n -o OPTIONS / | grep -qw discard; then
+        mount -o remount,discard / 2>/dev/null || true
       fi
     fi
   # Shrink the initramfs to the modules the root disk actually needs. Most of
