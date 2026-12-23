@@ -19,6 +19,9 @@ final class Counter: @unchecked Sendable {
     }
 }
 
+/// Captured only by a fetch closure, to prove a cached entry does not keep it.
+final class Payload {}
+
 @main struct InventoryTests {
     @MainActor static func main() async {
         let cache = Inventory()
@@ -288,6 +291,108 @@ final class Counter: @unchecked Sendable {
             return Reply(items: [])
         }
         precondition(abandonedCalls.count == 2, "cancelled entry must not be reused")
+
+        // A cancelled caller returns promptly even when the fetch ignores
+        // cancellation: the waiter is released synchronously, not via a hop.
+        let prompt = Inventory()
+        let promptStarted = Counter()
+        let promptCaller = Task {
+            await prompt.load(.apple, .containers) {
+                promptStarted.increment()
+                await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                    DispatchQueue.global().asyncAfter(deadline: .now() + 0.3) {
+                        continuation.resume()
+                    }
+                }
+                return Reply(items: [])
+            }
+        }
+        while promptStarted.count == 0 { await Task.yield() }
+        let promptStart = ContinuousClock.now
+        promptCaller.cancel()
+        _ = await promptCaller.value
+        precondition(promptStart.duration(to: .now) < .milliseconds(100),
+                     "cancellation must not await uncooperative work")
+
+        // A load right after that cancellation starts fresh work instead of
+        // joining the flight that is being abandoned.
+        let notJoined = Inventory()
+        let notJoinedCalls = Counter()
+        let firstNotJoined = Task {
+            await notJoined.load(.apple, .images) {
+                notJoinedCalls.increment()
+                await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                    DispatchQueue.global().asyncAfter(deadline: .now() + 0.2) {
+                        continuation.resume()
+                    }
+                }
+                return Reply(items: [])
+            }
+        }
+        while notJoinedCalls.count == 0 { await Task.yield() }
+        firstNotJoined.cancel()
+        _ = await notJoined.load(.apple, .images) {
+            notJoinedCalls.increment()
+            return Reply(items: [])
+        }
+        precondition(notJoinedCalls.count == 2, "must not coalesce onto work being abandoned")
+        _ = await firstNotJoined.value
+
+        // Invalidation releases in-flight waiters instead of leaving them
+        // blocked on work that was cancelled.
+        let invalidating = Inventory()
+        let invalidatingStarted = Counter()
+        let invalidatingCaller = Task {
+            await invalidating.load(.apple, .volumes) {
+                invalidatingStarted.increment()
+                await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                    DispatchQueue.global().asyncAfter(deadline: .now() + 0.2) {
+                        continuation.resume()
+                    }
+                }
+                return Reply(items: [])
+            }
+        }
+        while invalidatingStarted.count == 0 { await Task.yield() }
+        invalidating.invalidate(.apple)
+        let invalidatedReply = await invalidatingCaller.value
+        precondition(invalidatedReply.items == nil, "invalidated waiter should be released")
+
+        // Capacity is enforced when flights settle, not only when inserting.
+        let settledCap = Inventory(lifetime: .seconds(60), capacity: 1)
+        async let cappedFirst: Reply = settledCap.load(.apple, .containers) {
+            try? await Task.sleep(for: .milliseconds(50))
+            return Reply(items: [])
+        }
+        async let cappedSecond: Reply = settledCap.load(.apple, .images) {
+            try? await Task.sleep(for: .milliseconds(50))
+            return Reply(items: [])
+        }
+        _ = await (cappedFirst, cappedSecond)
+        precondition(settledCap.metrics.cacheSize <= 1,
+                     "cap must hold once flights settle")
+
+        // Expired entries are not reported by metrics even before a sweep.
+        let expiredMetrics = Inventory(lifetime: .milliseconds(1))
+        _ = await expiredMetrics.load(.apple, .networks) { Reply(items: []) }
+        try? await Task.sleep(for: .milliseconds(20))
+        precondition(expiredMetrics.metrics.cacheSize == 0,
+                     "expired entries must not be reported")
+
+        // A cached entry must not retain the fetch closure's captured context.
+        let retention = Inventory(lifetime: .seconds(60))
+        weak var weakPayload: Payload?
+        do {
+            let payload = Payload()
+            weakPayload = payload
+            _ = await retention.load(.apple, .containers) {
+                _ = payload
+                return Reply(items: [])
+            }
+        }
+        await Task.yield()
+        precondition(weakPayload == nil,
+                     "a cached entry must not retain the fetch context")
 
         // Stress: many concurrent callers over the same and different keys.
         // Each key fetches once, the cache stays under its cap, and every

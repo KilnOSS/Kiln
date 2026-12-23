@@ -1,4 +1,6 @@
+import Darwin
 import Foundation
+import os
 
 @MainActor
 final class Inventory {
@@ -10,7 +12,8 @@ final class Inventory {
         var coalescedWaits = 0
         var timeouts = 0
         var failures = 0
-        /// Entries currently retained: in-flight plus cached replies.
+        /// Live cached replies. In-flight requests and expired entries are not
+        /// counted, so this matches what the cache actually retains.
         var cacheSize = 0
         /// Completed entries dropped to stay under the entry cap.
         var evictions = 0
@@ -20,20 +23,122 @@ final class Inventory {
         let runtime: Runtime
         let resource: Resource
     }
-    private struct Entry {
-        let id = UUID()
-        let task: Task<Reply, Never>
-        var expiry: ContinuousClock.Instant?
-        /// Kept so a warm cache hit can return without awaiting the task again.
-        var result: Reply?
-        /// Callers currently awaiting this entry. Shared work is cancelled only
-        /// when the last of them goes away, so one cancelled page cannot kill a
-        /// request another view still needs.
-        var waiters = 0
-        /// Monotonic access stamp for least-recently-used eviction.
-        var stamp: UInt64 = 0
+
+    /// A settled reply. Deliberately holds no Task and no fetch closure, so a
+    /// warm entry cannot retain the work (or its captured context) that made it.
+    private struct Cached {
+        let reply: Reply
+        let expiry: ContinuousClock.Instant
+        var stamp: UInt64
     }
-    private var entries: [Key: Entry] = [:]
+
+    /// Shared in-flight work for one key. The continuation table lives behind a
+    /// lock because the synchronous cancellation handler must be able to
+    /// release a waiter without hopping to the main actor first.
+    private final class Flight: Sendable {
+        struct State: Sendable {
+            var waiters: [UUID: CheckedContinuation<Reply, Never>] = [:]
+            /// A cancellation can run before `join` installs its continuation.
+            var cancelledBeforeJoin: Set<UUID> = []
+            var result: Reply?
+            var task: Task<Reply, Never>?
+            var abandoned = false
+        }
+
+        private let state = OSAllocatedUnfairLock(initialState: State())
+
+        var isJoinable: Bool { state.withLock { $0.result == nil && !$0.abandoned } }
+        var isAbandoned: Bool { state.withLock { $0.abandoned } }
+        var result: Reply? { state.withLock { $0.result } }
+
+        func start(_ operation: @escaping @MainActor () async -> Reply) {
+            let task = Task { @MainActor [weak self] in
+                let reply = await operation()
+                self?.complete(reply)
+                return reply
+            }
+            let alreadyFinished = state.withLock { state -> Bool in
+                if state.result != nil { return true }
+                state.task = task
+                return false
+            }
+            if alreadyFinished { task.cancel() }
+        }
+
+        enum Join { case pending, immediate(Reply) }
+
+        func join(_ id: UUID, _ continuation: CheckedContinuation<Reply, Never>) -> Join {
+            state.withLock { state in
+                if let result = state.result { return .immediate(result) }
+                if state.abandoned || state.cancelledBeforeJoin.contains(id) {
+                    state.cancelledBeforeJoin.remove(id)
+                    return .immediate(Reply(error: Reply.cancelledMessage))
+                }
+                state.waiters[id] = continuation
+                return .pending
+            }
+        }
+
+        /// Runs inside `onCancel`: synchronous, lock-only, no actor hop and no
+        /// new task. The last waiter leaving abandons the shared work.
+        func leave(_ id: UUID) {
+            let (resume, cancel) = state.withLock {
+                state -> (CheckedContinuation<Reply, Never>?, Task<Reply, Never>?) in
+                if let continuation = state.waiters.removeValue(forKey: id) {
+                    if state.waiters.isEmpty {
+                        state.abandoned = true
+                        let task = state.task
+                        state.task = nil
+                        return (continuation, task)
+                    }
+                    return (continuation, nil)
+                }
+                if state.result == nil { state.cancelledBeforeJoin.insert(id) }
+                return (nil, nil)
+            }
+            // Resume and cancel outside the lock; the cancellation handler may
+            // run while the runtime holds its own locks.
+            resume?.resume(returning: Reply(error: Reply.cancelledMessage))
+            cancel?.cancel()
+        }
+
+        /// Releases every waiter and cancels the work, e.g. on invalidation.
+        func abandon() {
+            let (waiters, cancel) = state.withLock {
+                state -> ([CheckedContinuation<Reply, Never>], Task<Reply, Never>?) in
+                let waiters = Array(state.waiters.values)
+                state.waiters.removeAll()
+                let task = state.task
+                state.task = nil
+                state.abandoned = true
+                state.cancelledBeforeJoin.removeAll()
+                return (waiters, task)
+            }
+            for waiter in waiters {
+                waiter.resume(returning: Reply(error: Reply.cancelledMessage))
+            }
+            cancel?.cancel()
+        }
+
+        private func complete(_ reply: Reply) {
+            let waiters = state.withLock {
+                state -> [CheckedContinuation<Reply, Never>] in
+                guard state.result == nil else { return [] }
+                state.result = reply
+                let waiters = Array(state.waiters.values)
+                state.waiters.removeAll()
+                // Drop the completed task so it (and its closure) can go away
+                // while the reply stays cached.
+                state.task = nil
+                state.cancelledBeforeJoin.removeAll()
+                return waiters
+            }
+            for waiter in waiters { waiter.resume(returning: reply) }
+        }
+    }
+
+    private var cached: [Key: Cached] = [:]
+    private var flights: [Key: Flight] = [:]
     private var counters = Metrics()
     private let lifetime: Duration
     /// Upper bound on retained keys. There are only 2 runtimes x 4 resources,
@@ -48,19 +153,19 @@ final class Inventory {
     /// A copy of the counters, safe to hand to the UI or another task.
     var metrics: Metrics {
         var snapshot = counters
-        snapshot.cacheSize = entries.count
+        let now = ContinuousClock.now
+        snapshot.cacheSize = cached.values.lazy.filter { $0.expiry > now }.count
         return snapshot
     }
 
     func invalidate(_ runtime: Runtime) {
-        // Cancel and drop in one pass instead of cancelling, then copying the
-        // whole dictionary through `filter`.
-        var removed: [Key] = []
-        for (key, entry) in entries where key.runtime == runtime {
-            entry.task.cancel()
-            removed.append(key)
+        for key in cached.keys.filter({ $0.runtime == runtime }) {
+            cached[key] = nil
         }
-        for key in removed { entries[key] = nil }
+        for key in flights.keys.filter({ $0.runtime == runtime }) {
+            let flight = flights.removeValue(forKey: key)
+            flight?.abandon()
+        }
     }
 
     func load(_ runtime: Runtime, _ resource: Resource,
@@ -68,58 +173,68 @@ final class Inventory {
         let key = Key(runtime: runtime, resource: resource)
         let now = ContinuousClock.now
         sweep(expiredBefore: now)
-        if let entry = entries[key] {
-            if let expiry = entry.expiry {
-                if expiry > now, let result = entry.result {
-                    touch(key)
-                    counters.cacheHits += 1
-                    return result
-                }
-                // Expired: drop it now instead of keeping its rows alive
-                // until this key happens to be requested again.
-                entries[key] = nil
-            } else {
-                // Somebody else is already fetching this key; share its work.
-                counters.coalescedWaits += 1
-                touch(key)
-                entries[key]?.waiters += 1
-                let result = await wait(for: key, entry: entry)
-                return finish(key, entry, result)
-            }
+        if let hit = cached[key], hit.expiry > now {
+            cached[key]?.stamp = nextStamp()
+            counters.cacheHits += 1
+            return hit.reply
         }
-        // A cancelled caller must not start new engine work or leave an
-        // in-flight entry behind that later callers would wait on forever.
+        // Expired: drop it now instead of keeping its rows alive until this key
+        // happens to be requested again.
+        cached[key] = nil
+
+        // A cancelled caller must not start new work or join a flight that is
+        // already being abandoned.
         if Task.isCancelled { return Reply(error: Reply.cancelledMessage) }
-        counters.requests += 1
-        let entry = Entry(task: Task { await fetch() }, waiters: 1, stamp: nextStamp())
-        entries[key] = entry
-        enforceCapacity(keeping: key)
-        let result = await wait(for: key, entry: entry)
-        return finish(key, entry, result)
-    }
 
-    /// Settles a completed entry exactly once, no matter which waiter resumes
-    /// first. Successful replies become cache (or are dropped with a zero
-    /// lifetime); failed and timed-out replies are never retained. A caller
-    /// that was cancelled does not drop an entry other waiters still need.
-    @discardableResult
-    private func finish(_ key: Key, _ entry: Entry, _ result: Reply) -> Reply {
-        guard var current = entries[key], current.id == entry.id,
-              current.expiry == nil else { return result }
-        if result.items != nil, lifetime > .zero {
-            current.expiry = .now + lifetime
-            current.result = result
-            current.stamp = nextStamp()
-            entries[key] = current
-        } else {
-            entries[key] = nil
+        if let flight = flights[key], flight.isJoinable {
+            // Somebody else is already fetching this key; share its work.
+            counters.coalescedWaits += 1
+            let reply = await wait(flight)
+            let settled = settle(key, flight, reply)
+            return Task.isCancelled ? Reply(error: Reply.cancelledMessage) : settled
         }
-        record(result)
-        return result
+
+        counters.requests += 1
+        let flight = Flight()
+        flights[key] = flight
+        flight.start(fetch)
+        let reply = await wait(flight)
+        let settled = settle(key, flight, reply)
+        return Task.isCancelled ? Reply(error: Reply.cancelledMessage) : settled
     }
 
-    private func touch(_ key: Key) {
-        entries[key]?.stamp = nextStamp()
+    private func wait(_ flight: Flight) async -> Reply {
+        let id = UUID()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                switch flight.join(id, continuation) {
+                case .pending: break
+                case .immediate(let reply): continuation.resume(returning: reply)
+                }
+            }
+        } onCancel: {
+            flight.leave(id)
+        }
+    }
+
+    /// Publishes a finished flight exactly once. Capacity is enforced here,
+    /// after settlement, so a cache filled by in-flight work cannot stay over
+    /// its bound until the next insert.
+    @discardableResult
+    private func settle(_ key: Key, _ flight: Flight, _ reply: Reply) -> Reply {
+        guard flights[key] === flight else { return reply }
+        if let finished = flight.result {
+            flights[key] = nil
+            if finished.items != nil, lifetime > .zero {
+                cached[key] = Cached(reply: finished, expiry: .now + lifetime,
+                                     stamp: nextStamp())
+                enforceCapacity()
+            }
+            record(finished)
+            return finished
+        }
+        if flight.isAbandoned { flights[key] = nil }
+        return reply
     }
 
     private func nextStamp() -> UInt64 {
@@ -127,60 +242,29 @@ final class Inventory {
         return tick
     }
 
-    /// Drops completed entries whose lifetime has elapsed. Only cached
-    /// entries have an expiry, so no running task is discarded here.
+    /// Drops cached entries whose lifetime has elapsed.
     private func sweep(expiredBefore now: ContinuousClock.Instant) {
-        // Removing in place avoids reallocating the dictionary on the common
-        // path, where nothing has expired.
         var expired: [Key] = []
-        for (key, entry) in entries {
-            if let expiry = entry.expiry, expiry <= now { expired.append(key) }
+        for (key, entry) in cached {
+            if entry.expiry <= now { expired.append(key) }
         }
-        for key in expired { entries[key] = nil }
+        for key in expired { cached[key] = nil }
     }
 
-    /// Keeps the cache under its entry cap by dropping the least recently
-    /// used completed entry. In-flight entries are never evicted, because
-    /// their waiters still need the shared task and its waiter count.
-    private func enforceCapacity(keeping key: Key) {
-        while entries.count > capacity {
-            // Single scan for the oldest completed entry; the previous
-            // filter-then-min allocated two dictionaries per eviction.
+    /// Drops expired entries first (they must not count against the cap), then
+    /// the least recently used cached entry until the cache fits.
+    private func enforceCapacity() {
+        sweep(expiredBefore: .now)
+        while cached.count > capacity {
             var victim: Key?
             var oldest = UInt64.max
-            for (candidate, entry) in entries where candidate != key {
-                guard entry.expiry != nil, entry.stamp < oldest else { continue }
+            for (candidate, entry) in cached where entry.stamp < oldest {
                 oldest = entry.stamp
                 victim = candidate
             }
             guard let victim else { break }
-            entries[victim] = nil
+            cached[victim] = nil
             counters.evictions += 1
-        }
-    }
-
-    /// Awaits an entry and releases this caller's interest if it is cancelled.
-    /// The release is hopped back to the main actor because the cancellation
-    /// handler runs outside it; the entry id guards against a replacement.
-    private func wait(for key: Key, entry: Entry) async -> Reply {
-        await withTaskCancellationHandler {
-            await entry.task.value
-        } onCancel: {
-            Task { @MainActor [weak self] in
-                self?.release(key, entryID: entry.id)
-            }
-        }
-    }
-
-    private func release(_ key: Key, entryID: UUID) {
-        // Only in-flight entries are ref-counted; a completed entry is cache.
-        guard var entry = entries[key], entry.id == entryID, entry.expiry == nil else { return }
-        entry.waiters -= 1
-        if entry.waiters <= 0 {
-            entries[key] = nil
-            entry.task.cancel()
-        } else {
-            entries[key] = entry
         }
     }
 
@@ -271,21 +355,112 @@ private final class ProcessGate: @unchecked Sendable {
     private let lock = NSLock()
     private var cancelled = false
     private var process: Process?
+    private var stopReading: (@Sendable () -> Void)?
+    private var escalation: Task<Void, Never>?
 
     func register(_ process: Process) {
         lock.lock()
         self.process = process
         let cancelled = self.cancelled
         lock.unlock()
-        if cancelled { process.terminate() }
+        if cancelled { terminate(process) }
+    }
+
+    /// Registers the pipe reader's stop hook so cancellation can unblock the
+    /// read even when a descendant still holds the write end.
+    func register(stopReading: @escaping @Sendable () -> Void) {
+        lock.lock()
+        self.stopReading = stopReading
+        let cancelled = self.cancelled
+        lock.unlock()
+        if cancelled { stopReading() }
     }
 
     func cancel() {
         lock.lock()
         cancelled = true
         let process = self.process
+        let stop = stopReading
+        stopReading = nil
         lock.unlock()
-        process?.terminate()
+        // Unblock the read first, then terminate the child.
+        stop?()
+        if let process { terminate(process) }
+    }
+
+    private func terminate(_ process: Process) {
+        // Ask politely, then escalate: a child that ignores SIGTERM must not
+        // keep the request alive. There is a PID-reuse window between the
+        // `isRunning` check and `kill`; it is bounded by the short grace period.
+        process.terminate()
+        let pid = process.processIdentifier
+        let escalation = Task.detached(priority: .userInitiated) {
+            try? await Task.sleep(for: .seconds(2))
+            if process.isRunning { kill(pid, SIGKILL) }
+        }
+        lock.lock()
+        self.escalation?.cancel()
+        self.escalation = escalation
+        lock.unlock()
+    }
+}
+
+/// Bridges a pipe's readability callback to an AsyncStream. Cancellation can
+/// finish the stream instead of leaving `readDataToEndOfFile` blocked forever
+/// on a descendant that inherited the write end.
+private final class PipeReader: @unchecked Sendable {
+    private let lock = NSLock()
+    private let handle: FileHandle
+    private let stream: AsyncStream<Data>
+    private var continuation: AsyncStream<Data>.Continuation?
+    private var finished = false
+
+    init(_ handle: FileHandle) {
+        self.handle = handle
+        let (stream, continuation) = AsyncStream<Data>.makeStream(
+            bufferingPolicy: .unbounded)
+        self.stream = stream
+        self.continuation = continuation
+        handle.readabilityHandler = { [weak self] handle in
+            self?.receive(handle.availableData, from: handle)
+        }
+    }
+
+    func chunks() -> AsyncStream<Data> { stream }
+
+    private func receive(_ data: Data, from handle: FileHandle) {
+        lock.lock()
+        if finished {
+            lock.unlock()
+            return
+        }
+        let continuation = self.continuation
+        if data.isEmpty {
+            finished = true
+            self.continuation = nil
+        }
+        lock.unlock()
+        if data.isEmpty {
+            handle.readabilityHandler = nil
+            continuation?.finish()
+        } else {
+            continuation?.yield(data)
+        }
+    }
+
+    /// Idempotent: finishes the stream and clears the handler.
+    func stop() {
+        lock.lock()
+        if finished {
+            lock.unlock()
+            return
+        }
+        finished = true
+        let continuation = self.continuation
+        self.continuation = nil
+        lock.unlock()
+        handle.readabilityHandler = nil
+        continuation?.finish()
     }
 }
 
@@ -367,21 +542,39 @@ struct Reply: Decodable, Sendable {
                 let pipe = Pipe()
                 process.standardOutput = pipe
                 process.standardInput = FileHandle.nullDevice
+                let reader = PipeReader(pipe.fileHandleForReading)
+                gate.register(stopReading: { reader.stop() })
                 do {
                     try process.run()
                     gate.register(process)
-                    let data = pipe.fileHandleForReading.readDataToEndOfFile()
+                    // Read through the observer instead of a blocking
+                    // `readDataToEndOfFile`, so a cancelled request can stop
+                    // waiting even if a grandchild keeps stdout open.
+                    var data = Data()
+                    for await chunk in reader.chunks() {
+                        data.append(chunk)
+                    }
                     process.waitUntilExit()
                     return try JSONDecoder().decode(Reply.self, from: data)
-                } catch { return Reply(error: error.localizedDescription) }
+                } catch {
+                    reader.stop()
+                    return Reply(error: error.localizedDescription)
+                }
             }.value
         } onCancel: {
             gate.cancel()
         }
     }
 
-    /// Races `operation` against a sleep and cancels the loser. The operation
-    /// is expected to observe cancellation so the group can finish promptly.
+    /// Races `operation` against a sleep and cancels the loser.
+    ///
+    /// This is a cooperative deadline, not a hard one: `withTaskGroup` always
+    /// awaits all of its children before returning (structured concurrency),
+    /// so the race can only return promptly when `operation` reacts to
+    /// cancellation. Engine requests do: `ProcessGate` terminates the child
+    /// (with SIGKILL escalation) and the observable pipe read stops. A caller
+    /// that cannot observe cancellation would need an unstructured task plus a
+    /// one-shot continuation instead, which trades structure for a hard bound.
     static func withTimeout(_ timeout: Duration,
                             operation: @escaping @Sendable () async -> Reply) async -> Reply {
         await withTaskGroup(of: Reply.self) { group in
