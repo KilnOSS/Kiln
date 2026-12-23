@@ -318,6 +318,71 @@ fn hmp(command_line: &str) -> Result<()> {
     hmp_output(&reply).map(|_| ())
 }
 
+/// Send HMP commands over one QMP session, one outcome per command. Opening
+/// the monitor costs a socket, a greeting and a capabilities exchange, so a
+/// container with several forwards must not pay that once per port.
+///
+/// The outer error means no command could be attempted (connect, greeting or
+/// capabilities failed); an inner error is that command's own HMP failure.
+/// `stop_on_error` ends the session at the first failure, so no later command
+/// changes the guest when a caller needs all-or-nothing ordering.
+fn hmp_session(commands: &[String], stop_on_error: bool) -> Result<Vec<Result<()>>> {
+    if commands.is_empty() {
+        return Ok(Vec::new());
+    }
+    let home = vm::root()?;
+    let stream = connect(&home)?;
+    stream.set_read_timeout(Some(QMP_TIMEOUT))?;
+    stream.set_write_timeout(Some(QMP_TIMEOUT))?;
+    let mut writer = stream.try_clone().context("Could not open QMP")?;
+    let mut reader = BufReader::new(stream);
+    let greeting = read_reply(&mut reader)?;
+    ensure!(parse_reply(&greeting)?.is_none(), "Unexpected QMP greeting");
+    exchange(&mut reader, &mut writer, &capabilities_request())?;
+    let mut results = Vec::with_capacity(commands.len());
+    for command in commands {
+        let result = exchange(&mut reader, &mut writer, &hmp_request(command))
+            .and_then(|reply| hmp_output(&reply).map(|_| ()));
+        let failed = result.is_err();
+        results.push(result);
+        if failed && stop_on_error {
+            break;
+        }
+    }
+    Ok(results)
+}
+
+/// Run several HMP commands over one session. `strict` stops at the first
+/// failure; otherwise every command is attempted and the first error is
+/// returned at the end (the caller may ignore it for best-effort teardown).
+fn hmp_many(commands: &[String], strict: bool) -> Result<()> {
+    let mut first_error = None;
+    for result in hmp_session(commands, strict)? {
+        match result {
+            Ok(()) => {}
+            Err(error) if strict => return Err(error),
+            Err(error) => {
+                first_error.get_or_insert(error);
+            }
+        }
+    }
+    first_error.map_or(Ok(()), Err)
+}
+
+/// One HMP line per forward, adding when `add` and removing otherwise.
+fn forward_commands(entries: &[Forward], add: bool) -> Vec<String> {
+    entries
+        .iter()
+        .map(|entry| {
+            if add {
+                hmp_add(vm::NETDEV, entry.host_port, entry.guest_port)
+            } else {
+                hmp_remove(vm::NETDEV, entry.host_port)
+            }
+        })
+        .collect()
+}
+
 pub(crate) fn add_forward(host: u16, guest: u16) -> Result<()> {
     validate_ports(host, guest)?;
     hmp(&hmp_add(vm::NETDEV, host, guest))
@@ -335,14 +400,16 @@ pub(crate) fn remove_forward(host: u16) -> Result<()> {
 /// same port.
 pub(crate) fn deactivate(container: &str) -> Result<()> {
     let home = vm::root()?;
-    if vm::is_running() {
-        for entry in load(&home)
-            .iter()
-            .filter(|entry| owned_by(entry, container))
-        {
-            let _ = remove_forward(entry.host_port);
-        }
+    let owned: Vec<Forward> = load(&home)
+        .into_iter()
+        .filter(|entry| owned_by(entry, container))
+        .collect();
+    // Nothing to tear down is the common case, and it must not pay for a QMP
+    // probe (a socket connect plus a liveness check) just to learn that.
+    if owned.is_empty() || !vm::is_running() {
+        return Ok(());
     }
+    let _ = hmp_many(&forward_commands(&owned, false), false);
     Ok(())
 }
 
@@ -353,10 +420,11 @@ pub(crate) fn forget(container: &str) -> Result<()> {
     let (owned, kept): (Vec<_>, Vec<_>) = entries
         .into_iter()
         .partition(|entry| owned_by(entry, container));
+    if owned.is_empty() {
+        return Ok(());
+    }
     if vm::is_running() {
-        for entry in &owned {
-            let _ = remove_forward(entry.host_port);
-        }
+        let _ = hmp_many(&forward_commands(&owned, false), false);
     }
     save(&home, &kept)
 }
@@ -364,16 +432,14 @@ pub(crate) fn forget(container: &str) -> Result<()> {
 /// Re-add the listeners a stopped container still owns in the ledger.
 pub(crate) fn activate(container: &str) -> Result<()> {
     let home = vm::root()?;
-    if !vm::is_running() {
+    let owned: Vec<Forward> = load(&home)
+        .into_iter()
+        .filter(|entry| owned_by(entry, container))
+        .collect();
+    if owned.is_empty() || !vm::is_running() {
         return Ok(());
     }
-    for entry in load(&home)
-        .iter()
-        .filter(|entry| owned_by(entry, container))
-    {
-        add_forward(entry.host_port, entry.guest_port)?;
-    }
-    Ok(())
+    hmp_many(&forward_commands(&owned, true), true)
 }
 
 /// Replay the ledger onto a freshly booted QEMU. A forward that can no longer
@@ -383,13 +449,24 @@ pub(crate) fn restore(home: &Path) -> Result<()> {
     if entries.is_empty() || !vm::is_running() {
         return Ok(());
     }
-    let mut kept = Vec::with_capacity(entries.len());
-    for entry in entries {
-        if add_forward(entry.host_port, entry.guest_port).is_ok() {
-            kept.push(entry);
-        }
-    }
+    // One monitor session for the whole ledger. A row whose add fails (the
+    // port no longer binds) is dropped; a dead session drops all of them,
+    // matching the old per-row best-effort behaviour.
+    let kept = match hmp_session(&forward_commands(&entries, true), false) {
+        Ok(results) => keep_restored(entries, results),
+        Err(_) => Vec::new(),
+    };
     save(home, &kept)
+}
+
+/// Pair ledger rows with one HMP outcome each and keep the rows that were
+/// re-added. Split out so the pairing is testable without a live monitor.
+fn keep_restored(entries: Vec<Forward>, results: Vec<Result<()>>) -> Vec<Forward> {
+    entries
+        .into_iter()
+        .zip(results)
+        .filter_map(|(entry, result)| result.ok().map(|()| entry))
+        .collect()
 }
 
 /// Container names and Compose project names currently known to the guest.
@@ -429,9 +506,8 @@ pub(crate) fn reconcile(home: &Path) -> Result<()> {
     if stale.is_empty() {
         return Ok(());
     }
-    for entry in &stale {
-        let _ = remove_forward(entry.host_port);
-    }
+    // Best effort: a failed removal is ignored, as it was per row before.
+    let _ = hmp_session(&forward_commands(&stale, false), false);
     save(home, &kept)
 }
 
@@ -517,20 +593,26 @@ pub(crate) fn sync_project(home: &Path, project: &str, published: &[u16]) -> Res
         |port| ensure_host_port(port).is_ok(),
         ephemeral_host_port,
     )?;
+    let missing: Vec<&Forward> = planned
+        .iter()
+        .filter(|entry| {
+            !entries.iter().any(|old| {
+                old.container == project
+                    && old.host_port == entry.host_port
+                    && old.guest_port == entry.guest_port
+            })
+        })
+        .collect();
+    let commands: Vec<String> = missing
+        .iter()
+        .map(|entry| hmp_add(vm::NETDEV, entry.host_port, entry.guest_port))
+        .collect();
+    // Stop at the first failed add and roll back only the listeners this call
+    // added, exactly as the per-port loop did.
     let mut added: Vec<Forward> = Vec::new();
-    for entry in &planned {
-        let exists = entries.iter().any(|old| {
-            old.container == project
-                && old.host_port == entry.host_port
-                && old.guest_port == entry.guest_port
-        });
-        if exists {
-            continue;
-        }
-        if let Err(error) = add_forward(entry.host_port, entry.guest_port) {
-            for entry in &added {
-                let _ = remove_forward(entry.host_port);
-            }
+    for (entry, result) in missing.into_iter().zip(hmp_session(&commands, true)?) {
+        if let Err(error) = result {
+            let _ = hmp_session(&forward_commands(&added, false), false);
             return Err(error);
         }
         added.push(entry.clone());
@@ -538,11 +620,11 @@ pub(crate) fn sync_project(home: &Path, project: &str, published: &[u16]) -> Res
     // Only after every new listener exists: tear down ports the project no
     // longer publishes. A stale row whose host port was just reused is kept
     // out of this so the new forward is not removed by mistake.
-    for entry in &stale {
-        if !planned.iter().any(|new| new.host_port == entry.host_port) {
-            let _ = remove_forward(entry.host_port);
-        }
-    }
+    let stale: Vec<Forward> = stale
+        .into_iter()
+        .filter(|entry| !planned.iter().any(|new| new.host_port == entry.host_port))
+        .collect();
+    let _ = hmp_session(&forward_commands(&stale, false), false);
     let mut ledger: Vec<Forward> = entries
         .into_iter()
         .filter(|entry| entry.container != project)
@@ -699,6 +781,45 @@ mod tests {
         ] {
             assert!(hmp_output(&value).is_err(), "{value}");
         }
+    }
+
+    #[test]
+    fn forward_batches_build_one_line_per_port() {
+        let entries = [entry("web", 18080, 8080), entry("web", 18081, 8081)];
+        assert_eq!(
+            forward_commands(&entries, true),
+            [
+                "hostfwd_add net0 tcp:127.0.0.1:18080-:8080",
+                "hostfwd_add net0 tcp:127.0.0.1:18081-:8081",
+            ]
+        );
+        assert_eq!(
+            forward_commands(&entries, false),
+            [
+                "hostfwd_remove net0 tcp:127.0.0.1:18080",
+                "hostfwd_remove net0 tcp:127.0.0.1:18081",
+            ]
+        );
+        assert!(forward_commands(&[], true).is_empty());
+    }
+
+    #[test]
+    fn restored_rows_keep_only_successful_adds() {
+        let entries = vec![
+            entry("web", 18080, 8080),
+            entry("db", 18081, 5432),
+            entry("api", 18082, 9090),
+        ];
+        let kept = keep_restored(
+            entries,
+            vec![
+                Ok(()),
+                Err(anyhow::anyhow!("host port 18081 is taken")),
+                Ok(()),
+            ],
+        );
+        assert_eq!(kept, [entry("web", 18080, 8080), entry("api", 18082, 9090)]);
+        assert!(keep_restored(Vec::new(), Vec::new()).is_empty());
     }
 
     #[test]

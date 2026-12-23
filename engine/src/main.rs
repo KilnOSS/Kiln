@@ -82,22 +82,44 @@ fn run(args: &[String]) -> Result<Outcome> {
             let raw = call(label, &cmd)?;
             // Docker prints one JSON object per line, so map each line to a row
             // as it is parsed instead of holding every parsed object at once.
-            let items = if d {
-                raw.lines()
-                    .filter(|s| !s.is_empty())
-                    .map(|s| {
-                        serde_json::from_str(s)
-                            .with_context(|| "Unexpected runtime format")
-                            .and_then(|v| crate::engine::model::row(&v, action, d))
-                    })
-                    .collect::<Result<Vec<_>>>()?
+            // Both paths stop projecting at MAX_ITEMS: a listing at the 512 KiB
+            // cap can otherwise cost ~8 MiB of parsed rows.
+            let mut items = Vec::new();
+            let mut truncated = false;
+            if d {
+                for line in raw.lines().filter(|s| !s.is_empty()) {
+                    let value: Value = serde_json::from_str(line)
+                        .with_context(|| "Unexpected runtime format")?;
+                    let row = crate::engine::model::row(&value, action, d)?;
+                    if !crate::engine::model::push_capped(
+                        &mut items,
+                        row,
+                        crate::engine::model::MAX_ITEMS,
+                    ) {
+                        truncated = true;
+                        break;
+                    }
+                }
             } else {
                 let data: Vec<Value> = serde_json::from_str(&raw)?;
-                data.iter()
-                    .map(|v| crate::engine::model::row(v, action, d))
-                    .collect::<Result<Vec<_>>>()?
-            };
-            return Ok(Outcome::Reply(json!({"items": items})));
+                for value in &data {
+                    let row = crate::engine::model::row(value, action, d)?;
+                    if !crate::engine::model::push_capped(
+                        &mut items,
+                        row,
+                        crate::engine::model::MAX_ITEMS,
+                    ) {
+                        truncated = true;
+                        break;
+                    }
+                }
+            }
+            let shown = items.len();
+            let mut reply = json!({"items": items});
+            if let Some(note) = crate::engine::model::truncation_note(shown, truncated) {
+                reply["output"] = json!(note);
+            }
+            return Ok(Outcome::Reply(reply));
         }
         "boot" if d => vm::start()?,
         "boot" => {
@@ -317,15 +339,19 @@ fn run(args: &[String]) -> Result<Outcome> {
         }
         "restart" => {
             let id = arg(0)?;
-            call("stop", &["stop", id])?;
             if d {
+                // One SSH round trip: `docker restart` stops and starts the
+                // container in the guest. The forwards are host-side (QMP),
+                // so they still bracket it: drop the listener, restart,
+                // restore it.
                 forward::deactivate(id)?;
-            }
-            let text = call("start", &["start", id])?;
-            if d {
+                let text = call("restart", &["restart", id])?;
                 forward::activate(id)?;
+                text
+            } else {
+                call("stop", &["stop", id])?;
+                call("start", &["start", id])?
             }
-            text
         }
         "logs" => {
             let cmd = log_command(d, rest)?;

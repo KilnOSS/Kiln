@@ -2,6 +2,27 @@ use anyhow::{bail, ensure, Context, Result};
 use serde_json::{json, Value};
 use std::fmt::Write as _;
 
+/// A pathological runtime can return thousands of rows inside the 512 KiB
+/// output cap, and every parsed row costs far more than its raw bytes. Bound
+/// inventories by rows as well as bytes so the engine stays under ~10 MiB.
+pub(crate) const MAX_ITEMS: usize = 5_000;
+
+/// Keep at most `cap` items. Returns false when `item` was dropped, so the
+/// caller can stop mapping and report truncation instead of growing unbounded.
+pub(crate) fn push_capped<T>(items: &mut Vec<T>, item: T, cap: usize) -> bool {
+    if items.len() >= cap {
+        return false;
+    }
+    items.push(item);
+    true
+}
+
+/// The one-line note shown when a listing was shortened. `None` keeps the
+/// reply's normal shape when nothing was dropped.
+pub(crate) fn truncation_note(shown: usize, truncated: bool) -> Option<String> {
+    truncated.then(|| format!("Showing the first {shown} items; output truncated by Kiln"))
+}
+
 fn field<'a>(v: &'a Value, path: &str) -> &'a str {
     v.pointer(path).and_then(Value::as_str).unwrap_or("")
 }
@@ -45,13 +66,15 @@ pub(crate) fn row(v: &Value, k: &str, d: bool) -> Result<Value> {
     };
     ensure!(!id.is_empty(), "Unexpected runtime format");
     let mut local_ports = Vec::new();
-    let mut detail = detail.to_owned();
+    // Keep `detail` borrowed: the published-ports string replaces it for Apple
+    // containers, so owning it first would only throw that copy away.
+    let mut published = None;
     if !d && k == "containers" {
         if let Some(ports) = v
             .pointer("/configuration/publishedPorts")
             .and_then(Value::as_array)
         {
-            let mut published = String::new();
+            let mut rendered = String::new();
             for p in ports {
                 if p["hostAddress"] == "127.0.0.1" && p["proto"] == "tcp" {
                     if let Some(port) = p["hostPort"].as_u64().and_then(|p| u16::try_from(p).ok()) {
@@ -65,19 +88,20 @@ pub(crate) fn row(v: &Value, k: &str, d: bool) -> Result<Value> {
                     p["hostPort"].as_u64(),
                     p["containerPort"].as_u64(),
                 ) {
-                    if !published.is_empty() {
-                        published.push_str(", ");
+                    if !rendered.is_empty() {
+                        rendered.push_str(", ");
                     }
-                    let _ = write!(published, "{host}:{host_port} → {port}");
+                    let _ = write!(rendered, "{host}:{host_port} → {port}");
                 }
             }
-            if !published.is_empty() {
-                detail = published;
+            if !rendered.is_empty() {
+                published = Some(rendered);
             }
         }
     } else if d && k == "containers" {
-        local_ports = docker_local_ports(&detail);
+        local_ports = docker_local_ports(detail);
     }
+    let detail = published.unwrap_or_else(|| detail.to_owned());
     Ok(
         json!({"key":id,"name":name,"source":source,"state":status,"detail":detail,"limits":limits(v),"localPorts":local_ports}),
     )
@@ -286,6 +310,20 @@ mod tests {
         let r = row(&json!({"id":"web","configuration":{"resources":{"cpus":4,"memoryInBytes":1073741824},"publishedPorts":[{"hostAddress":"127.0.0.1","hostPort":8080,"containerPort":80}]}}),"containers",false).unwrap();
         assert_eq!(r["detail"], "127.0.0.1:8080 → 80");
         assert_eq!(r["limits"], "4 CPU · 1 GiB");
+    }
+
+    #[test]
+    fn rows_are_capped_and_truncation_is_reported() {
+        let mut items = Vec::new();
+        assert!(push_capped(&mut items, 1, 2));
+        assert!(push_capped(&mut items, 2, 2));
+        assert!(!push_capped(&mut items, 3, 2));
+        assert_eq!(items, [1, 2]);
+        assert_eq!(truncation_note(2, false), None);
+        assert_eq!(
+            truncation_note(2, true).unwrap(),
+            "Showing the first 2 items; output truncated by Kiln"
+        );
     }
 
     #[test]
