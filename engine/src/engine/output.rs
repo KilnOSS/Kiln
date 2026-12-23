@@ -15,6 +15,16 @@ const OUTPUT_CAP: usize = 512 * 1024;
 /// slow, but nothing should hang the UI forever.
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(600);
 
+/// Spawn a short-lived worker with a small stack. These threads only move pipe
+/// bytes through a fixed 16 KiB buffer, so the default 2 MiB reservation is
+/// pure address-space waste; 128 KiB leaves ample headroom.
+fn worker<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> thread::JoinHandle<T> {
+    thread::Builder::new()
+        .stack_size(128 * 1024)
+        .spawn(f)
+        .expect("spawn worker thread")
+}
+
 pub(crate) fn drain<R: Read>(mut r: R, cap: usize) -> Vec<u8> {
     // Most replies are a few KiB; grow only when a chatty command needs it.
     let mut kept = Vec::with_capacity(cap.min(4 * 1024));
@@ -118,7 +128,7 @@ fn wait_watched(
     let guard = Arc::new((Mutex::new(Guard::default()), Condvar::new()));
     let watchdog = {
         let guard = Arc::clone(&guard);
-        thread::spawn(move || {
+        worker(move || {
             let (lock, cvar) = &*guard;
             let deadline = Instant::now() + timeout;
             let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -173,8 +183,8 @@ pub(crate) fn capture(cmd: &mut Command, timeout: Duration) -> Result<Captured> 
         .with_context(|| format!("Could not launch {:?}", cmd.get_program()))?;
     let out = child.stdout.take().context("Missing runtime output")?;
     let err = child.stderr.take().context("Missing runtime errors")?;
-    let out = thread::spawn(move || drain_tail(out, PROBE_CAP));
-    let err = thread::spawn(move || drain_tail(err, PROBE_CAP));
+    let out = worker(move || drain_tail(out, PROBE_CAP));
+    let err = worker(move || drain_tail(err, PROBE_CAP));
     let (status, timed_out) = wait_watched(&mut child, timeout)?;
     let stdout = text(out.join().unwrap_or_default());
     let stderr = text(err.join().unwrap_or_default());
@@ -211,13 +221,13 @@ fn checked_input_with_timeout(
         .with_context(|| format!("Could not launch {:?}", cmd.get_program()))?;
     let mut stdin = child.stdin.take().context("Missing runtime input")?;
     let input = input.to_vec();
-    let writer = thread::spawn(move || {
+    let writer = worker(move || {
         let _ = stdin.write_all(&input);
     });
     let out = child.stdout.take().context("Missing runtime output")?;
     let err = child.stderr.take().context("Missing runtime errors")?;
-    let out = thread::spawn(move || drain(out, OUTPUT_CAP));
-    let err = thread::spawn(move || drain(err, OUTPUT_CAP));
+    let out = worker(move || drain(out, OUTPUT_CAP));
+    let err = worker(move || drain(err, OUTPUT_CAP));
     let status = wait_with_timeout(&mut child, timeout);
     let _ = writer.join();
     let stdout = out.join().unwrap_or_default();
@@ -249,8 +259,8 @@ fn checked_with(cmd: &mut Command, timeout: Duration, keep_tail: bool) -> Result
         .with_context(|| format!("Could not launch {:?}", cmd.get_program()))?;
     let out = child.stdout.take().context("Missing runtime output")?;
     let err = child.stderr.take().context("Missing runtime errors")?;
-    let out = thread::spawn(move || drain(out, OUTPUT_CAP));
-    let err = thread::spawn(move || {
+    let out = worker(move || drain(out, OUTPUT_CAP));
+    let err = worker(move || {
         if keep_tail {
             drain_tail(err, OUTPUT_CAP)
         } else {

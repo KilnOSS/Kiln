@@ -139,7 +139,7 @@ fn set_mode(path: &Path, mode: u32) -> Result<()> {
 /// Hashing the copy, not the source metadata, means a source edited in place
 /// (even with the size and mtime restored) still gets a new id: the id always
 /// describes the staged bytes.
-fn copy_file(from: &Path, to: &Path, digest: &mut Digest) -> Result<()> {
+fn copy_file(from: &Path, to: &Path, digest: &mut Digest, buffer: &mut Vec<u8>) -> Result<()> {
     let mut reader =
         File::open(from).with_context(|| format!("Could not open {}", from.display()))?;
     let mut writer = OpenOptions::new()
@@ -148,10 +148,14 @@ fn copy_file(from: &Path, to: &Path, digest: &mut Digest) -> Result<()> {
         .mode(0o600)
         .open(to)
         .with_context(|| format!("Could not create {}", to.display()))?;
-    let mut buffer = vec![0u8; 1024 * 1024];
+    // One buffer per staged tree, not per file: a many-file tree would
+    // otherwise allocate and zero a fresh MiB for every entry.
+    if buffer.is_empty() {
+        buffer.resize(1024 * 1024, 0);
+    }
     loop {
         let read = reader
-            .read(&mut buffer)
+            .read(buffer)
             .with_context(|| format!("Could not read {}", from.display()))?;
         if read == 0 {
             break;
@@ -163,7 +167,8 @@ fn copy_file(from: &Path, to: &Path, digest: &mut Digest) -> Result<()> {
     }
     writer.flush()?;
     drop(writer);
-    set_mode(to, 0o600)
+    // `create_new` already applied 0o600; umask can only clear bits.
+    Ok(())
 }
 
 /// Recursively stage `from` into `to`, never following a link out of `root`.
@@ -185,6 +190,8 @@ fn copy_tree(
         .with_context(|| format!("Could not read {}", from.display()))?;
     // read_dir order is arbitrary; a stable id needs a stable order.
     entries.sort_by_key(|entry| entry.file_name());
+    // Shared across every file in this tree; filled on the first one.
+    let mut buffer: Vec<u8> = Vec::new();
     for entry in entries {
         let name = entry.file_name();
         let path = entry.path();
@@ -220,7 +227,7 @@ fn copy_tree(
         } else if kind.is_file() {
             tag(digest, b'f', &rel);
             digest.write(&metadata.len().to_le_bytes());
-            copy_file(&path, &dest, digest)?;
+            copy_file(&path, &dest, digest, &mut buffer)?;
         } else {
             bail!("Unsupported file type in shared folder: {}", path.display());
         }
@@ -282,7 +289,7 @@ fn stage_into(canonical: &Path, root: &Path, temp: &Path) -> Result<PathBuf> {
     if is_dir {
         copy_tree(canonical, temp, canonical, Path::new(""), &mut digest)?;
     } else {
-        copy_file(canonical, &temp.join("file"), &mut digest)?;
+        copy_file(canonical, &temp.join("file"), &mut digest, &mut Vec::new())?;
     }
     let dest = root.join(stage_id(canonical, digest.finish()));
     if fs::symlink_metadata(&dest).is_ok() {

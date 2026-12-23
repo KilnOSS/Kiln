@@ -36,8 +36,11 @@ final class LogStream: ObservableObject {
     @Published private(set) var status: Status = .idle
     @Published private(set) var paused = false
     @Published private(set) var droppedFrames = 0
-    @Published private(set) var bytesReceived = 0
-    @Published private(set) var totalLines = 0
+    // These two counters are read by the UI but deliberately not @Published:
+    // mutating them per line would invalidate the sheet on every line and
+    // defeat the 33 ms coalescer. They ride along with the coalesced publish.
+    private(set) var bytesReceived = 0
+    private(set) var totalLines = 0
     @Published private(set) var evictedLines = 0
     @Published private(set) var errorMessage: String?
     @Published private(set) var errorCode: String?

@@ -6,7 +6,8 @@ struct Workspace: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.accessibilityDifferentiateWithoutColor) private var differentiateWithoutColor
-    @State private var inventory = Inventory()
+    /// Shared with the menu bar; owned by the app scene.
+    let inventory: Inventory
     @State private var profile = "small"
     @State private var folder = ""
     @State private var network = ""
@@ -109,16 +110,26 @@ struct Workspace: View {
     @State private var forwardBusy: UInt16?
     @State private var logTarget: PodLogTarget?
 
-    /// The single place that derives rows. Every mutation of its inputs must call
-    /// this: snapshot assignment, query, sortColumn and sortAscending.
+    /// Rows derived from the snapshot plus optimistic overlays, before the
+    /// query and Compose filter. Rebuilt only when those inputs change.
+    @State private var baseRows: [Row] = []
+
+    /// Recompute the base rows, then filter. Every mutation of the snapshot or
+    /// the pending overlays calls this.
     private func rebuildRows() {
-        let all = (snapshot?.items ?? []).map { Row($0, pending: pending[$0.key]) }
-        var filtered = query.isEmpty ? all : all.filter { $0.matches(query) }
+        baseRows = (snapshot?.items ?? []).map { Row($0, pending: pending[$0.key]) }
+        applyFilter()
+    }
+
+    /// The cheap path: filter and sort the cached base rows. A keystroke only
+    /// changes the query, so it must not reconstruct every Row.
+    private func applyFilter() {
+        var filtered = query.isEmpty ? baseRows : baseRows.filter { $0.matches(query) }
         // Filter by Compose project only when this engine actually labels
         // container rows with one; otherwise the sheet's last `ps` output is
         // the honest source and rows are left untouched.
         if resource == .containers, let composeFilter,
-           all.contains(where: { $0.item.project != nil }) {
+           baseRows.contains(where: { $0.item.project != nil }) {
             filtered = filtered.filter { $0.item.project == composeFilter }
         }
         rows = filtered.sorted(using: sortOrder)
@@ -349,9 +360,9 @@ struct Workspace: View {
             }
         }
         .focusedSceneValue(\.workspaceActions, workspaceActions)
-        .onChange(of: query) { rebuildRows() }
-        .onChange(of: sortColumn) { rebuildRows() }
-        .onChange(of: sortAscending) { rebuildRows() }
+        .onChange(of: query) { applyFilter() }
+        .onChange(of: sortColumn) { applyFilter() }
+        .onChange(of: sortAscending) { applyFilter() }
         .onChange(of: resource) { resetForResource() }
         .onChange(of: runtime) { old, new in resetForRuntime(old, new) }
         .onChange(of: k8sNamespace) {
@@ -627,7 +638,7 @@ struct Workspace: View {
                             Spacer()
                             Button("Show All Containers") {
                                 self.composeFilter = nil
-                                rebuildRows()
+                                applyFilter()
                             }
                             .accessibilityHint("Clears the Compose project filter")
                         }
@@ -838,6 +849,7 @@ struct Workspace: View {
     private func resetForResource() {
         query = ""
         snapshot = nil
+        baseRows = []
         rows = []
         pending = [:]
         settled = []

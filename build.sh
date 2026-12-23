@@ -15,6 +15,9 @@ if [ -f "$engine_bin" ]; then
 else
   echo "Engine before: not built (target $target, -j 2)"
 fi
+# `panic = abort` never unwinds, so the unwind tables are dead weight that
+# every spawned engine process would page in. Keep any caller-supplied flags.
+export RUSTFLAGS="${RUSTFLAGS:-} -C force-unwind-tables=no"
 (cd engine && cargo build --locked --release -j 2)
 echo "Engine after:  $(stat -f%z "$engine_bin") bytes (target $target)"
 cp "$engine_bin" "$bin/kiln-engine"

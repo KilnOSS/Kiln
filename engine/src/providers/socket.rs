@@ -38,6 +38,10 @@ const O_NOFOLLOW: i32 = 0x0100;
 const READY_TIMEOUT: Duration = Duration::from_secs(10);
 const STOP_TIMEOUT: Duration = Duration::from_secs(5);
 const STEP: Duration = Duration::from_millis(100);
+/// Back off after the first probes: once the socket exists but the tunnel is
+/// still warming up, each attempt costs a full HTTP round trip, so polling it
+/// ten times a second is wasted work.
+const MAX_STEP: Duration = Duration::from_millis(500);
 
 extern "C" {
     fn geteuid() -> u32;
@@ -258,6 +262,7 @@ fn spawn_tunnel(home: &Path, socket: &Path) -> Result<Child> {
 
 fn wait_ready(child: &mut Child, socket: &Path) -> Result<()> {
     let deadline = Instant::now() + READY_TIMEOUT;
+    let mut step = STEP;
     loop {
         if let Ok(Some(status)) = child.try_wait() {
             bail!("The Docker API tunnel exited ({status})");
@@ -274,7 +279,8 @@ fn wait_ready(child: &mut Child, socket: &Path) -> Result<()> {
                 READY_TIMEOUT.as_secs()
             );
         }
-        std::thread::sleep(STEP);
+        std::thread::sleep(step);
+        step = (step * 2).min(MAX_STEP);
     }
 }
 

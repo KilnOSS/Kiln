@@ -809,6 +809,148 @@ final class Payload {}
             precondition(DomainHost.parse(invalid) == nil, "must reject \(invalid)")
         }
 
+        // DNS wire codec: exact answers, bounded parsing, no crash on junk.
+        func dnsQuery(_ name: String, type: UInt16 = 1, qclass: UInt16 = 1,
+                      id: UInt16 = 0x4B4E, flags: UInt16 = 0x0100,
+                      qdcount: UInt16 = 1, opt: Bool = false,
+                      nameBytes: [UInt8]? = nil) -> [UInt8] {
+            var bytes: [UInt8] = []
+            func u16(_ value: UInt16) {
+                bytes.append(UInt8(value >> 8))
+                bytes.append(UInt8(value & 0xFF))
+            }
+            u16(id); u16(flags); u16(qdcount); u16(0); u16(0); u16(opt ? 1 : 0)
+            if let nameBytes {
+                bytes.append(contentsOf: nameBytes)
+            } else {
+                for label in name.split(separator: ".", omittingEmptySubsequences: true) {
+                    let part = Array(label.utf8)
+                    bytes.append(UInt8(part.count))
+                    bytes.append(contentsOf: part)
+                }
+                bytes.append(0)
+            }
+            u16(type); u16(qclass)
+            if opt {
+                bytes.append(0); u16(41); u16(1232); u16(0); u16(0); u16(0)
+            }
+            return bytes
+        }
+        func header(_ bytes: [UInt8], _ offset: Int) -> UInt16 {
+            UInt16(bytes[offset]) << 8 | UInt16(bytes[offset + 1])
+        }
+
+        let known: Set<String> = ["web.kiln.local", "kiln.local"]
+        let parsed = DNSMessage(bytes: dnsQuery("Web.Kiln.Local"))
+        precondition(parsed != nil, "a well-formed query must parse")
+        precondition(parsed?.id == 0x4B4E)
+        precondition(parsed?.question.name == "web.kiln.local")
+        precondition(parsed?.question.type == 1)
+        precondition(parsed?.question.validName == true)
+        precondition(parsed?.hasOPT == false)
+
+        guard let parsed else { return }
+        precondition(DNSMessage.answer(for: parsed.question, known: known) == .address)
+        let addressReply = parsed.response(.address)
+        precondition(header(addressReply, 0) == 0x4B4E, "the id is echoed")
+        precondition(header(addressReply, 2) & 0x8000 != 0, "QR is set")
+        precondition(header(addressReply, 2) & 0x0100 != 0, "RD is echoed")
+        precondition(header(addressReply, 2) & 0x000F == 0, "NOERROR")
+        precondition(header(addressReply, 4) == 1 && header(addressReply, 6) == 1)
+        precondition(Array(addressReply[12...15]) == [3] + Array("Web".utf8),
+                     "the question name keeps its case")
+        let answerOffset = 12 + 16 + 4
+        precondition(header(addressReply, answerOffset) == 0xC00C)
+        precondition(header(addressReply, answerOffset + 2) == 1)
+        precondition(header(addressReply, answerOffset + 4) == 1)
+        precondition(header(addressReply, answerOffset + 6) == 0
+            && header(addressReply, answerOffset + 8) == 1, "TTL is 1")
+        precondition(header(addressReply, answerOffset + 10) == 4)
+        precondition(Array(addressReply[(answerOffset + 12)...(answerOffset + 15)]) == [127, 0, 0, 1])
+
+        // AAAA is NODATA for every name under the base, never ::1.
+        guard let aaaa = DNSMessage(bytes: dnsQuery("web.kiln.local", type: 28)) else {
+            preconditionFailure("AAAA query must parse")
+        }
+        precondition(DNSMessage.answer(for: aaaa.question, known: known) == .noData)
+        let aaaaReply = aaaa.response(.noData)
+        precondition(header(aaaaReply, 2) & 0x000F == 0, "AAAA is NOERROR")
+        precondition(header(aaaaReply, 6) == 0, "AAAA has no answer")
+        precondition(header(aaaaReply, 8) == 1, "NODATA carries the SOA")
+        precondition(Array(aaaaReply.suffix(4)) == [0, 0, 0, 1], "negative TTL is 1")
+
+        // Unknown names under the base are NXDOMAIN; names outside it REFUSED.
+        guard let unknown = DNSMessage(bytes: dnsQuery("nope.kiln.local")),
+              let outside = DNSMessage(bytes: dnsQuery("example.com"))
+        else { preconditionFailure("queries must parse") }
+        precondition(DNSMessage.answer(for: unknown.question, known: known) == .notFound)
+        precondition(header(unknown.response(.notFound), 2) & 0x000F == 3)
+        precondition(DNSMessage.answer(for: outside.question, known: known) == .refused)
+        precondition(header(outside.response(.refused), 2) & 0x000F == 5)
+        // The suffix test is on a label boundary.
+        guard let lookalike = DNSMessage(bytes: dnsQuery("evilkiln.local")),
+              let nested = DNSMessage(bytes: dnsQuery("kiln.local.evil.com"))
+        else { preconditionFailure("queries must parse") }
+        precondition(DNSMessage.answer(for: lookalike.question, known: known) == .refused)
+        precondition(DNSMessage.answer(for: nested.question, known: known) == .refused)
+
+        // The apex resolves to the proxy only, never to a container target.
+        guard let apex = DNSMessage(bytes: dnsQuery("kiln.local")) else {
+            preconditionFailure("apex query must parse")
+        }
+        precondition(DNSMessage.answer(for: apex.question, known: []) == .address)
+        precondition(DNSMessage.answer(for: apex.question, known: [], serveIndex: false) == .notFound)
+
+        // Non-A types: NODATA for a known name, NXDOMAIN for an unknown one.
+        guard let txtKnown = DNSMessage(bytes: dnsQuery("web.kiln.local", type: 16)),
+              let txtUnknown = DNSMessage(bytes: dnsQuery("nope.kiln.local", type: 16)),
+              let axfr = DNSMessage(bytes: dnsQuery("kiln.local", type: 252)),
+              let chaos = DNSMessage(bytes: dnsQuery("version.bind", type: 16, qclass: 3))
+        else { preconditionFailure("queries must parse") }
+        precondition(DNSMessage.answer(for: txtKnown.question, known: known) == .noData)
+        precondition(DNSMessage.answer(for: txtUnknown.question, known: known) == .notFound)
+        precondition(DNSMessage.answer(for: axfr.question, known: known) == .refused)
+        precondition(DNSMessage.answer(for: chaos.question, known: known) == .refused)
+
+        // EDNS: an OPT query gets exactly one OPT back, payload 1232.
+        guard let edns = DNSMessage(bytes: dnsQuery("web.kiln.local", opt: true)) else {
+            preconditionFailure("EDNS query must parse")
+        }
+        precondition(edns.hasOPT)
+        let ednsReply = edns.response(.address)
+        precondition(header(ednsReply, 10) == 1, "one additional record")
+        let opt = Array(ednsReply.suffix(11))
+        precondition(opt.count == 11 && opt[0] == 0 && header(opt, 1) == 41)
+        precondition(header(opt, 3) == 1232)
+
+        // Malformed input is dropped, never trapped: short, wrong counts,
+        // responses, self/forward pointers, oversized labels and packets.
+        precondition(DNSMessage(bytes: []) == nil)
+        precondition(DNSMessage(bytes: Array(repeating: 0, count: 5000)) == nil)
+        precondition(DNSMessage(bytes: dnsQuery("web.kiln.local", qdcount: 0)) == nil)
+        precondition(DNSMessage(bytes: dnsQuery("web.kiln.local", qdcount: 2)) == nil)
+        precondition(DNSMessage(bytes: dnsQuery("web.kiln.local", flags: 0x8100)) == nil)
+        precondition(DNSMessage(bytes: dnsQuery("web.kiln.local").dropLast(4).map { $0 }) == nil)
+        var loop: [UInt8] = [0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0]
+        loop += [0xC0, 0x0C, 0, 1, 0, 1]
+        precondition(DNSMessage(bytes: loop) == nil, "a self pointer is rejected")
+        var forward: [UInt8] = [0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0]
+        forward += [0xC0, 0xFF, 0, 1, 0, 1]
+        precondition(DNSMessage(bytes: forward) == nil, "a forward pointer is rejected")
+        precondition(DNSMessage(bytes: dnsQuery("", nameBytes: [64] + Array(repeating: 0x61, count: 64) + [0])) == nil)
+        let repeatedLabel: [UInt8] = [63] + Array(repeating: UInt8(0x61), count: 63)
+        let longName: [UInt8] = Array(repeating: repeatedLabel, count: 5).flatMap { $0 } + [0]
+        precondition(DNSMessage(bytes: dnsQuery("", nameBytes: longName)) == nil)
+        var invalidBytes: [UInt8] = [3]
+        invalidBytes += Array("a b".utf8)
+        invalidBytes += [4] + Array("kiln".utf8)
+        invalidBytes += [5] + Array("local".utf8)
+        invalidBytes += [0]
+        guard let invalidName = DNSMessage(bytes: dnsQuery("", nameBytes: invalidBytes))
+        else { preconditionFailure("the parser keeps a structurally valid name") }
+        precondition(invalidName.question.validName == false)
+        precondition(DNSMessage.answer(for: invalidName.question, known: known) == .notFound)
+
         guard CommandLine.arguments.contains("--apple") else { return }
         for cached in [false, true] {
             cache.invalidate(.apple)

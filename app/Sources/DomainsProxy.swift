@@ -1,16 +1,37 @@
 import Combine
+import Darwin
 import Foundation
 import Network
+import Security
 
-/// Loopback HTTP/1.1 proxy for `<container>.kiln.local` host names.
+/// Loopback HTTP/HTTPS proxy and DNS responder for `<container>.kiln.local`.
 ///
-/// Phase 1: no DNS changes, no administrator rights and no privileged port.
-/// It listens on 127.0.0.1 only and routes a request to the host port that the
-/// matching container already published, taken from the current inventory
-/// snapshot. The request never chooses its own upstream.
+/// Everything listens on 127.0.0.1 only. The HTTP proxy routes a request to the
+/// host port that the matching container already published, taken from the
+/// current inventory snapshot; the request never chooses its own upstream. The
+/// DNS responder answers A 127.0.0.1 only for names Kiln knows. HTTPS is offered
+/// only after the user installed the local CA.
 @MainActor
 final class DomainsProxy: ObservableObject {
     enum Status: Equatable {
+        case stopped
+        case starting
+        case running(port: UInt16)
+        case failed(String)
+        case unavailable(String)
+
+        var text: String {
+            switch self {
+            case .stopped: "Stopped"
+            case .starting: "Starting…"
+            case .running(let port): "Running on 127.0.0.1:\(port)"
+            case .failed(let message): "Failed: \(message)"
+            case .unavailable(let message): message
+            }
+        }
+    }
+
+    enum DNSStatus: Equatable {
         case stopped
         case starting
         case running(port: UInt16)
@@ -28,10 +49,18 @@ final class DomainsProxy: ObservableObject {
 
     static let shared = DomainsProxy()
     nonisolated static let defaultPort: UInt16 = 18080
+    nonisolated static let httpsPort: UInt16 = 18443
+    nonisolated static let dnsPort: UInt16 = 15353
 
     @Published private(set) var status: Status = .stopped
+    @Published private(set) var httpsStatus: Status = .stopped
+    @Published private(set) var dnsStatus: DNSStatus = .stopped
+    /// Names the proxy can currently route, for copyable URLs in Settings.
+    @Published private(set) var domainNames: [String] = []
 
     private var server: ProxyServer?
+    private var httpsServer: ProxyServer?
+    private var dnsServer: DNSServer?
     private var containers: [Item] = []
 
     private init() {}
@@ -40,10 +69,27 @@ final class DomainsProxy: ObservableObject {
     /// whenever the container inventory changes; there is no polling.
     func update(containers: [Item]) {
         self.containers = containers
-        server?.updateHosts(Self.hostMap(containers))
+        let hosts = Self.hostMap(containers)
+        server?.updateHosts(hosts)
+        httpsServer?.updateHosts(hosts)
+        domainNames = hosts.keys.sorted()
+        dnsServer?.update(names: Self.dnsNames(containers))
     }
 
     func start(port: UInt16 = DomainsProxy.defaultPort) {
+        startHTTP(port: port)
+        startDNS()
+        startHTTPS()
+    }
+
+    /// Stops every listener. Used after install/uninstall so a new certificate
+    /// or resolver state is picked up without a relaunch.
+    func restart(port: UInt16 = DomainsProxy.defaultPort) {
+        stop()
+        start(port: port)
+    }
+
+    private func startHTTP(port: UInt16) {
         guard server == nil else { return }
         status = .starting
         let server = ProxyServer(port: port, hosts: Self.hostMap(containers)) { [weak self] event in
@@ -57,10 +103,50 @@ final class DomainsProxy: ObservableObject {
         }
     }
 
+    private func startHTTPS() {
+        guard httpsServer == nil else { return }
+        guard let identity = DomainCertificates.loadIdentity() else {
+            httpsStatus = .unavailable("Install the local CA to enable HTTPS")
+            return
+        }
+        httpsStatus = .starting
+        let server = ProxyServer(
+            port: Self.httpsPort, hosts: Self.hostMap(containers), identity: identity
+        ) { [weak self] event in
+            Task { @MainActor in self?.handleHTTPS(event) }
+        }
+        do {
+            try server.start()
+            httpsServer = server
+        } catch {
+            httpsStatus = .failed(error.localizedDescription)
+        }
+    }
+
+    private func startDNS() {
+        guard dnsServer == nil else { return }
+        dnsStatus = .starting
+        let dns = DNSServer(port: Self.dnsPort, names: Self.dnsNames(containers)) { [weak self] event in
+            Task { @MainActor in self?.handleDNS(event) }
+        }
+        do {
+            try dns.start()
+            dnsServer = dns
+        } catch {
+            dnsStatus = .failed(error.localizedDescription)
+        }
+    }
+
     func stop() {
         server?.stop()
         server = nil
         status = .stopped
+        httpsServer?.stop()
+        httpsServer = nil
+        httpsStatus = .stopped
+        dnsServer?.stop()
+        dnsServer = nil
+        dnsStatus = .stopped
     }
 
     private func handle(_ event: ProxyServer.Event) {
@@ -72,6 +158,30 @@ final class DomainsProxy: ObservableObject {
             status = .failed(message)
             server?.stop()
             server = nil
+        }
+    }
+
+    private func handleHTTPS(_ event: ProxyServer.Event) {
+        guard httpsServer != nil else { return }
+        switch event {
+        case .ready(let port):
+            httpsStatus = .running(port: port)
+        case .failed(let message):
+            httpsStatus = .failed(message)
+            httpsServer?.stop()
+            httpsServer = nil
+        }
+    }
+
+    private func handleDNS(_ event: DNSServer.Event) {
+        guard dnsServer != nil else { return }
+        switch event {
+        case .ready(let port):
+            dnsStatus = .running(port: port)
+        case .failed(let message):
+            dnsStatus = .failed(message)
+            dnsServer?.stop()
+            dnsServer = nil
         }
     }
 
@@ -87,7 +197,21 @@ final class DomainsProxy: ObservableObject {
         }
         return map
     }
+
+    /// Names the DNS responder answers. Every known container is included,
+    /// even a stopped one: a bookmark should reach the proxy's 503 page rather
+    /// than time out. The apex is resolved only to reach the proxy index.
+    nonisolated static func dnsNames(_ containers: [Item]) -> Set<String> {
+        var names: Set<String> = [DomainHost.base]
+        for item in containers {
+            let label = item.name.lowercased()
+            guard !label.isEmpty else { continue }
+            names.insert(label + "." + DomainHost.base)
+        }
+        return names
+    }
 }
+
 
 /// Networking half of the proxy. All mutable state is confined to one serial
 /// queue, which is why it can be marked `@unchecked Sendable` while the UI
@@ -100,8 +224,14 @@ final class ProxyServer: @unchecked Sendable {
 
     enum ProxyError: LocalizedError {
         case invalidPort
+        case invalidIdentity
 
-        var errorDescription: String? { "The proxy port is invalid." }
+        var errorDescription: String? {
+            switch self {
+            case .invalidPort: "The proxy port is invalid."
+            case .invalidIdentity: "The local certificate could not be loaded."
+            }
+        }
     }
 
     private final class Bridge {
@@ -134,14 +264,16 @@ final class ProxyServer: @unchecked Sendable {
 
     private let queue = DispatchQueue(label: "com.kiln.domains-proxy")
     private let port: UInt16
+    private let identity: SecIdentity?
     private let onEvent: @Sendable (Event) -> Void
     private var listener: NWListener?
     private var hosts: [String: [UInt16]]
     private var bridges: [ObjectIdentifier: Bridge] = [:]
 
-    init(port: UInt16, hosts: [String: [UInt16]],
+    init(port: UInt16, hosts: [String: [UInt16]], identity: SecIdentity? = nil,
          onEvent: @escaping @Sendable (Event) -> Void) {
         self.port = port
+        self.identity = identity
         self.hosts = hosts
         self.onEvent = onEvent
     }
@@ -156,8 +288,19 @@ final class ProxyServer: @unchecked Sendable {
         }
         // A fresh parameters object, not the shared `NWParameters.tcp`
         // default: setting the local endpoint must not leak into outgoing
-        // connections.
-        let parameters = NWParameters(tls: nil, tcp: NWProtocolTCP.Options())
+        // connections. With an identity the listener terminates TLS and the
+        // upstream connection below stays plaintext.
+        let parameters: NWParameters
+        if let identity {
+            guard let secIdentity = sec_identity_create(identity) else {
+                throw ProxyError.invalidIdentity
+            }
+            let tls = NWProtocolTLS.Options()
+            sec_protocol_options_set_local_identity(tls.securityProtocolOptions, secIdentity)
+            parameters = NWParameters(tls: tls, tcp: NWProtocolTCP.Options())
+        } else {
+            parameters = NWParameters(tls: nil, tcp: NWProtocolTCP.Options())
+        }
         parameters.allowLocalEndpointReuse = true
         // Bind the loopback address itself. Without this the listener would
         // accept connections from every interface.
@@ -436,5 +579,260 @@ final class ProxyServer: @unchecked Sendable {
         bridge.upstream?.cancel()
         bridge.upstream = nil
         bridges[ObjectIdentifier(bridge.client)] = nil
+    }
+}
+
+/// Loopback DNS responder for `kiln.local` on 127.0.0.1:15353.
+///
+/// UDP and TCP share one answer path built on the pure `DNSMessage` codec in
+/// Inventory.swift. All mutable state stays on one serial queue, and every
+/// packet is bounded, so malformed input is dropped instead of crashing.
+final class DNSServer: @unchecked Sendable {
+    enum Event: Sendable {
+        case ready(UInt16)
+        case failed(String)
+    }
+
+    enum DNSError: LocalizedError {
+        case invalidPort
+        case socket(String)
+
+        var errorDescription: String? {
+            switch self {
+            case .invalidPort: "The DNS port is invalid."
+            case .socket(let message): message
+            }
+        }
+    }
+
+    private final class TCPClient {
+        let connection: NWConnection
+        var buffer = Data()
+        var queries = 0
+        var closed = false
+
+        init(_ connection: NWConnection) {
+            self.connection = connection
+        }
+    }
+
+    private static let maxTCPClients = 32
+    private static let maxTCPQueries = 8
+
+    private let queue = DispatchQueue(label: "com.kiln.domains-dns")
+    private let port: UInt16
+    private let onEvent: @Sendable (Event) -> Void
+    private var udpSource: DispatchSourceRead?
+    private var tcp: NWListener?
+    private var names: Set<String>
+    private var clients: [ObjectIdentifier: TCPClient] = [:]
+    private var udpReady = false
+    private var tcpReady = false
+    private var reported = false
+
+    init(port: UInt16, names: Set<String>,
+         onEvent: @escaping @Sendable (Event) -> Void) {
+        self.port = port
+        self.names = names
+        self.onEvent = onEvent
+    }
+
+    func update(names: Set<String>) {
+        queue.async { self.names = names }
+    }
+
+    func start() throws {
+        guard let nwPort = NWEndpoint.Port(rawValue: port) else {
+            throw DNSError.invalidPort
+        }
+        try startUDP()
+
+        let tcpParameters = NWParameters(tls: nil, tcp: NWProtocolTCP.Options())
+        tcpParameters.allowLocalEndpointReuse = true
+        tcpParameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: nwPort)
+        let tcp = try NWListener(using: tcpParameters)
+        self.tcp = tcp
+        tcp.stateUpdateHandler = { [weak self] state in self?.listener(state) }
+        tcp.newConnectionHandler = { [weak self] connection in self?.acceptTCP(connection) }
+        tcp.start(queue: queue)
+    }
+
+    func stop() {
+        queue.async {
+            self.udpSource?.cancel()
+            self.udpSource = nil
+            self.tcp?.cancel()
+            self.tcp = nil
+            for client in self.clients.values {
+                client.connection.cancel()
+            }
+            self.clients.removeAll()
+        }
+    }
+
+    private func listener(_ state: NWListener.State) {
+        switch state {
+        case .ready:
+            tcpReady = true
+            reportIfReady()
+        case .failed(let error):
+            if !reported {
+                reported = true
+                onEvent(.failed(error.localizedDescription))
+            }
+        default:
+            break
+        }
+    }
+
+    private func reportIfReady() {
+        guard udpReady, tcpReady, !reported else { return }
+        reported = true
+        onEvent(.ready(port))
+    }
+
+    // MARK: - UDP
+
+    /// A plain BSD datagram socket bound to loopback. It gives one datagram per
+    /// read and an exact source address for the reply, without a connection
+    /// object per client.
+    private func startUDP() throws {
+        let fd = socket(AF_INET, SOCK_DGRAM, 0)
+        guard fd >= 0 else { throw DNSError.socket("Could not open the DNS socket.") }
+        var yes: Int32 = 1
+        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
+        setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &yes, socklen_t(MemoryLayout<Int32>.size))
+
+        var address = sockaddr_in()
+        address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        address.sin_family = sa_family_t(AF_INET)
+        address.sin_port = port.bigEndian
+        guard inet_pton(AF_INET, "127.0.0.1", &address.sin_addr) == 1 else {
+            close(fd)
+            throw DNSError.socket("Could not parse the loopback address.")
+        }
+        let bound = withUnsafePointer(to: &address) { pointer in
+            pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        guard bound == 0 else {
+            close(fd)
+            throw DNSError.socket("Could not bind 127.0.0.1:\(port).")
+        }
+
+        let source = DispatchSource.makeReadSource(fileDescriptor: fd, queue: queue)
+        source.setEventHandler { [weak self] in self?.readUDP(fd) }
+        source.setCancelHandler { close(fd) }
+        source.resume()
+        udpSource = source
+        udpReady = true
+        reportIfReady()
+    }
+
+    private func readUDP(_ fd: Int32) {
+        var buffer = [UInt8](repeating: 0, count: DNSMessage.maxPacket)
+        var storage = sockaddr_storage()
+        var length = socklen_t(MemoryLayout<sockaddr_storage>.size)
+        let count = buffer.withUnsafeMutableBytes { bytes in
+            withUnsafeMutablePointer(to: &storage) { pointer in
+                pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { address in
+                    recvfrom(fd, bytes.baseAddress, bytes.count, 0, address, &length)
+                }
+            }
+        }
+        guard count > 0, count <= DNSMessage.maxPacket,
+              let reply = reply(Array(buffer[0..<count]))
+        else { return }
+        withUnsafePointer(to: &storage) { pointer in
+            pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { address in
+                _ = reply.withUnsafeBytes { bytes in
+                    sendto(fd, bytes.baseAddress, bytes.count, 0, address, length)
+                }
+            }
+        }
+    }
+
+    // MARK: - TCP
+
+    private func acceptTCP(_ connection: NWConnection) {
+        guard clients.count < Self.maxTCPClients else {
+            connection.cancel()
+            return
+        }
+        let client = TCPClient(connection)
+        clients[ObjectIdentifier(connection)] = client
+        connection.stateUpdateHandler = { [weak self, weak client] state in
+            guard let self, let client else { return }
+            switch state {
+            case .failed, .cancelled:
+                self.closeTCP(client)
+            default:
+                break
+            }
+        }
+        connection.start(queue: queue)
+        readTCP(client)
+    }
+
+    private func readTCP(_ client: TCPClient) {
+        guard !client.closed else { return }
+        client.connection.receive(minimumIncompleteLength: 1, maximumLength: DNSMessage.maxPacket) {
+            [weak self, weak client] data, _, isComplete, error in
+            guard let self, let client, !client.closed else { return }
+            if let data { client.buffer.append(data) }
+            // Two-byte length prefix plus one bounded message.
+            if client.buffer.count > DNSMessage.maxPacket + 2 {
+                self.closeTCP(client)
+                return
+            }
+            while client.buffer.count >= 2 {
+                let length = Int(client.buffer[client.buffer.startIndex]) << 8
+                    | Int(client.buffer[client.buffer.index(after: client.buffer.startIndex)])
+                guard length > 0, length <= DNSMessage.maxPacket else {
+                    self.closeTCP(client)
+                    return
+                }
+                guard client.buffer.count >= 2 + length else { break }
+                let start = client.buffer.index(client.buffer.startIndex, offsetBy: 2)
+                let end = client.buffer.index(start, offsetBy: length)
+                let message = Array(client.buffer[start..<end])
+                client.buffer.removeFirst(2 + length)
+                client.queries += 1
+                if let reply = self.reply(message) {
+                    var framed = Data([
+                        UInt8((reply.count >> 8) & 0xFF), UInt8(reply.count & 0xFF),
+                    ])
+                    framed.append(contentsOf: reply)
+                    client.connection.send(content: framed, completion: .contentProcessed { _ in })
+                }
+                if client.queries >= Self.maxTCPQueries {
+                    self.closeTCP(client)
+                    return
+                }
+            }
+            if isComplete || error != nil {
+                self.closeTCP(client)
+                return
+            }
+            self.readTCP(client)
+        }
+    }
+
+    private func closeTCP(_ client: TCPClient) {
+        guard !client.closed else { return }
+        client.closed = true
+        client.connection.stateUpdateHandler = nil
+        client.connection.cancel()
+        clients[ObjectIdentifier(client.connection)] = nil
+    }
+
+    // MARK: - Answering
+
+    private func reply(_ bytes: [UInt8]) -> [UInt8]? {
+        guard let message = DNSMessage(bytes: bytes) else { return nil }
+        let answer = DNSMessage.answer(for: message.question, known: names)
+        let response = message.response(answer)
+        return response.isEmpty ? nil : response
     }
 }

@@ -101,18 +101,9 @@ fn run(args: &[String]) -> Result<Outcome> {
                     }
                 }
             } else {
-                let data: Vec<Value> = serde_json::from_str(&raw)?;
-                for value in &data {
-                    let row = crate::engine::model::row(value, action, d)?;
-                    if !crate::engine::model::push_capped(
-                        &mut items,
-                        row,
-                        crate::engine::model::MAX_ITEMS,
-                    ) {
-                        truncated = true;
-                        break;
-                    }
-                }
+                // Stream the array instead of materializing a full Value tree:
+                // the raw text is capped, but its parsed form is ~10x larger.
+                (items, truncated) = crate::engine::model::project_rows(&raw, action, d)?;
             }
             let shown = items.len();
             let mut reply = json!({"items": items});
@@ -408,10 +399,22 @@ fn run(args: &[String]) -> Result<Outcome> {
     Ok(Outcome::Reply(json!({"output":text})))
 }
 
+/// Write one JSON reply without first formatting it into a second buffer.
+/// `Display` and `to_writer` produce identical bytes, but the writer path
+/// avoids a full-size String copy of every reply.
+fn print_json(value: &Value) {
+    use std::io::Write;
+    let stdout = std::io::stdout();
+    let mut out = stdout.lock();
+    if serde_json::to_writer(&mut out, value).is_ok() {
+        let _ = out.write_all(b"\n");
+    }
+}
+
 fn main() {
     let args = env::args().skip(1).collect::<Vec<_>>();
     match run(&args) {
-        Ok(Outcome::Reply(v)) => println!("{v}"),
+        Ok(Outcome::Reply(v)) => print_json(&v),
         Ok(Outcome::Streamed) => {}
         Ok(Outcome::Session(code)) => std::process::exit(code),
         Err(e) => {
@@ -421,7 +424,7 @@ fn main() {
             } else {
                 crate::providers::error_code(&message)
             };
-            println!("{}", json!({"error": message, "code": code}));
+            print_json(&json!({"error": message, "code": code}));
             std::process::exit(1)
         }
     }

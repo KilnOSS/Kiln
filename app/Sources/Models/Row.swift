@@ -97,7 +97,21 @@ struct Row: Identifiable {
     }
 }
 
-struct PortLink: Identifiable {
+extension Row: Equatable {
+    /// Compares only what the table renders or searches. `Item` is not
+    /// Equatable and carries fields no view reads, so it is compared through
+    /// the derived values instead.
+    static func == (lhs: Row, rhs: Row) -> Bool {
+        lhs.id == rhs.id
+            && lhs.running == rhs.running
+            && lhs.pendingLabel == rhs.pendingLabel
+            && lhs.portLinks == rhs.portLinks
+            && lhs.searchFields == rhs.searchFields
+            && lhs.item.limits == rhs.item.limits
+    }
+}
+
+struct PortLink: Identifiable, Equatable {
     let port: UInt16
     let url: URL
     var id: UInt16 { port }

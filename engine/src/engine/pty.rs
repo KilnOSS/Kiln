@@ -424,6 +424,10 @@ fn relay(pid: libc::pid_t, primary: &Fd, signal: &SignalPipe) -> i32 {
     let mut child: Option<i32> = None;
     let mut teardown: Option<Teardown> = None;
     let mut buffer = [0u8; READ_CHUNK];
+    // Both vectors are fixed-capacity scratch: reuse them every pass instead
+    // of allocating on each poll iteration.
+    let mut fds: Vec<libc::pollfd> = Vec::with_capacity(4);
+    let mut kinds: Vec<u8> = Vec::with_capacity(4);
 
     loop {
         if let Some(teardown) = teardown.as_mut() {
@@ -449,8 +453,8 @@ fn relay(pid: libc::pid_t, primary: &Fd, signal: &SignalPipe) -> i32 {
         // `poll` needs a real array of `pollfd`; the parallel `kinds` vector
         // carries which source each entry belongs to. Casting a vector of
         // tuples would hand poll garbage layout and spin on POLLNVAL.
-        let mut fds: Vec<libc::pollfd> = Vec::with_capacity(4);
-        let mut kinds: Vec<u8> = Vec::with_capacity(4);
+        fds.clear();
+        kinds.clear();
         if stdin_open && input.len() < INPUT_HIGH {
             kinds.push(0);
             fds.push(libc::pollfd {

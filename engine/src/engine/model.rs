@@ -1,6 +1,7 @@
 use anyhow::{bail, ensure, Context, Result};
+use serde::de::{DeserializeSeed, SeqAccess, Visitor};
 use serde_json::{json, Value};
-use std::fmt::Write as _;
+use std::{fmt, fmt::Write as _};
 
 /// A pathological runtime can return thousands of rows inside the 512 KiB
 /// output cap, and every parsed row costs far more than its raw bytes. Bound
@@ -15,6 +16,71 @@ pub(crate) fn push_capped<T>(items: &mut Vec<T>, item: T, cap: usize) -> bool {
     }
     items.push(item);
     true
+}
+
+/// Project a runtime's JSON array one element at a time.
+///
+/// Parsing the whole array into a `Vec<Value>` first costs roughly ten times
+/// the raw text in peak memory, and the raw text is already capped at 512 KiB.
+/// A seed walks the sequence instead, so only the current element and the
+/// projected rows are alive. Returns the rows and whether the row cap was hit.
+pub(crate) fn project_rows(raw: &str, action: &str, docker: bool) -> Result<(Vec<Value>, bool)> {
+    struct Sink<'a> {
+        action: &'a str,
+        docker: bool,
+        items: Vec<Value>,
+        truncated: bool,
+    }
+
+    impl<'de> DeserializeSeed<'de> for &mut Sink<'_> {
+        type Value = ();
+
+        fn deserialize<D>(self, deserializer: D) -> std::result::Result<(), D::Error>
+        where
+            D: serde::Deserializer<'de>,
+        {
+            deserializer.deserialize_seq(self)
+        }
+    }
+
+    impl<'de> Visitor<'de> for &mut Sink<'_> {
+        type Value = ();
+
+        fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+            f.write_str("an array of runtime rows")
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> std::result::Result<(), A::Error> {
+            while let Some(value) = seq.next_element::<Value>()? {
+                // Keep draining after the cap: serde_json requires the
+                // sequence to be consumed to its closing bracket, and only
+                // the mapping (not the parse) is what we can skip.
+                if self.truncated {
+                    continue;
+                }
+                let row =
+                    row(&value, self.action, self.docker).map_err(serde::de::Error::custom)?;
+                if !push_capped(&mut self.items, row, MAX_ITEMS) {
+                    self.truncated = true;
+                }
+            }
+            Ok(())
+        }
+    }
+
+    let mut sink = Sink {
+        action,
+        docker,
+        items: Vec::new(),
+        truncated: false,
+    };
+    let mut deserializer = serde_json::Deserializer::from_str(raw);
+    (&mut sink).deserialize(&mut deserializer)?;
+    if !sink.truncated {
+        // Reject trailing garbage exactly like `from_str` did.
+        deserializer.end()?;
+    }
+    Ok((sink.items, sink.truncated))
 }
 
 /// The one-line note shown when a listing was shortened. `None` keeps the
@@ -324,6 +390,34 @@ mod tests {
             truncation_note(2, true).unwrap(),
             "Showing the first 2 items; output truncated by Kiln"
         );
+    }
+
+    #[test]
+    fn project_rows_streams_and_reports_the_cap() {
+        let raw = r#"[
+          {"id":"a","status":{"state":"running"}},
+          {"id":"b","status":{"state":"exited"}}
+        ]"#;
+        let (items, truncated) = project_rows(raw, "containers", false).unwrap();
+        assert_eq!(items.len(), 2);
+        assert!(!truncated);
+        assert_eq!(items[0]["name"], "a");
+
+        // Trailing garbage and malformed elements still fail, as before.
+        assert!(project_rows(r#"[{"id":"a"}] x"#, "containers", false).is_err());
+        assert!(project_rows(r#"[{"nope":1}]"#, "containers", false).is_err());
+
+        // The row cap stops parsing early instead of growing without bound.
+        let many = format!(
+            "[{}]",
+            (0..MAX_ITEMS + 3)
+                .map(|i| format!(r#"{{"id":"c{i}"}}"#))
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        let (items, truncated) = project_rows(&many, "containers", false).unwrap();
+        assert_eq!(items.len(), MAX_ITEMS);
+        assert!(truncated);
     }
 
     #[test]

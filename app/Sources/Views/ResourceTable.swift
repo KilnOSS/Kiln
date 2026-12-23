@@ -21,59 +21,12 @@ struct ResourceTable<RowMenu: View, ContextMenu: View>: View {
         let actionsHint = "Start, stop, inspect or view logs for this \(resource.rawValue.dropLast())"
         Table(rows, selection: $selection, sortOrder: sortOrder) {
             TableColumn("Name", value: \.name) { row in
-                HStack {
-                    if !row.state.isEmpty {
-                        StatusIndicator(running: row.running, state: row.state, useSymbol: differentiateWithoutColor)
-                    }
-                    VStack(alignment: .leading, spacing: 1) {
-                        Text(row.name).fontWeight(.medium).lineLimit(1).help(row.name)
-                            .accessibilityLabel(row.name)
-                            .accessibilityValue(row.state.isEmpty ? "Unknown state" : row.state)
-                        if let project = row.item.project, !project.isEmpty, !row.isPending {
-                            Text("Compose · \(project)")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                                .accessibilityLabel("Compose project \(project)")
-                        }
-                        if let limits = row.limits, !limits.isEmpty, !row.isPending {
-                            Text(limits).font(.caption).foregroundStyle(.secondary)
-                        }
-                        if row.isPending {
-                            Text(row.state).font(.caption).foregroundStyle(.secondary)
-                        }
-                    }
-                }
+                NameCell(row: row, differentiateWithoutColor: differentiateWithoutColor)
+                    .equatable()
             }
             TableColumn(sourceTitle, value: \.source)
             TableColumn(detailTitle, value: \.detail) { row in
-                if isContainers {
-                    // Both providers fill `detail` with their published-port
-                    // text. Apple also reports loopback host ports, which
-                    // become clickable; Docker rows keep the plain text.
-                    VStack(alignment: .leading, spacing: 2) {
-                        if !row.detail.isEmpty {
-                            Text(row.detail)
-                                .lineLimit(1)
-                                .truncationMode(.middle)
-                                .help(row.detail)
-                                .accessibilityLabel("Address or published ports: \(row.detail)")
-                        }
-                        if !row.portLinks.isEmpty {
-                            HStack(spacing: 8) {
-                                ForEach(row.portLinks) { link in
-                                    Link(destination: link.url) {
-                                        Label("localhost:\(link.port)", systemImage: "arrow.up.forward.square")
-                                            .font(.caption)
-                                    }
-                                    .help("Open http://127.0.0.1:\(link.port)")
-                                    .accessibilityLabel("Open localhost port \(link.port)")
-                                }
-                            }
-                        }
-                    }
-                } else {
-                    Text(row.detail)
-                }
+                DetailCell(row: row, isContainers: isContainers).equatable()
             }
             TableColumn("Actions") { row in
                 if row.isPending {
@@ -114,6 +67,78 @@ struct ResourceTable<RowMenu: View, ContextMenu: View>: View {
         } primaryAction: { ids in
             guard let row = rows.first(where: { ids.contains($0.id) }) else { return }
             onPrimary(row)
+        }
+    }
+}
+
+// MARK: - Equatable cells
+
+/// The name cell is the most expensive one (status indicator, project and
+/// limits). Equatable lets SwiftUI skip its body when the row is unchanged.
+private struct NameCell: View, Equatable {
+    let row: Row
+    let differentiateWithoutColor: Bool
+
+    var body: some View {
+        HStack {
+            if !row.state.isEmpty {
+                StatusIndicator(running: row.running, state: row.state, useSymbol: differentiateWithoutColor)
+            }
+            VStack(alignment: .leading, spacing: 1) {
+                Text(row.name).fontWeight(.medium).lineLimit(1).help(row.name)
+                    .accessibilityLabel(row.name)
+                    .accessibilityValue(row.state.isEmpty ? "Unknown state" : row.state)
+                if let project = row.item.project, !project.isEmpty, !row.isPending {
+                    Text("Compose · \(project)")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .accessibilityLabel("Compose project \(project)")
+                }
+                if let limits = row.limits, !limits.isEmpty, !row.isPending {
+                    Text(limits).font(.caption).foregroundStyle(.secondary)
+                }
+                if row.isPending {
+                    Text(row.state).font(.caption).foregroundStyle(.secondary)
+                }
+            }
+        }
+    }
+}
+
+/// Address/ports cell: plain text for most resources, clickable loopback
+/// links for containers. Equatable for the same reason as `NameCell`.
+private struct DetailCell: View, Equatable {
+    let row: Row
+    let isContainers: Bool
+
+    var body: some View {
+        if isContainers {
+            // Both providers fill `detail` with their published-port text.
+            // Apple also reports loopback host ports, which become clickable;
+            // Docker rows keep the plain text.
+            VStack(alignment: .leading, spacing: 2) {
+                if !row.detail.isEmpty {
+                    Text(row.detail)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .help(row.detail)
+                        .accessibilityLabel("Address or published ports: \(row.detail)")
+                }
+                if !row.portLinks.isEmpty {
+                    HStack(spacing: 8) {
+                        ForEach(row.portLinks) { link in
+                            Link(destination: link.url) {
+                                Label("localhost:\(link.port)", systemImage: "arrow.up.forward.square")
+                                    .font(.caption)
+                            }
+                            .help("Open http://127.0.0.1:\(link.port)")
+                            .accessibilityLabel("Open localhost port \(link.port)")
+                        }
+                    }
+                }
+            }
+        } else {
+            Text(row.detail)
         }
     }
 }

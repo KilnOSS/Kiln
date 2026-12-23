@@ -25,7 +25,8 @@ struct MenuBarView: View {
 
     @Environment(\.openWindow) private var openWindow
     @State private var runtime = Runtime.apple
-    @State private var inventory = Inventory()
+    /// Shared with the main window; owned by the app scene.
+    let inventory: Inventory
     @State private var snapshot: Reply?
     @State private var summaries: [Runtime: ProviderSummary] = [:]
     @State private var busy = false
@@ -189,7 +190,9 @@ struct MenuBarView: View {
         let provider = runtime
         if force { inventory.invalidate(provider) }
         busy = true
-        defer { if provider == runtime { busy = false } }
+        // Always clear: a runtime switch cancels this task and starts a new
+        // one, so a conditional clear could leave the spinner running forever.
+        defer { busy = false }
         let reply = await inventory.load(provider, .containers) {
             await Reply.request(provider, ["containers"])
         }

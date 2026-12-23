@@ -22,6 +22,8 @@ struct SettingsView: View {
     @AppStorage("kiln.domainsProxy.enabled") private var domainsProxyEnabled = false
     @AppStorage("kiln.domainsProxy.port") private var domainsProxyPort = Int(DomainsProxy.defaultPort)
     @ObservedObject private var domainsProxy = DomainsProxy.shared
+    @ObservedObject private var domainsInstaller = LocalDomainsInstaller.shared
+    @State private var showDomainCommands = false
 
     /// The stored port is user-editable text, so clamp it before it reaches the
     /// listener instead of trusting the defaults database.
@@ -106,8 +108,103 @@ struct SettingsView: View {
                     .textSelection(.enabled)
                     .accessibilityLabel("Test command for local domains")
                     .accessibilityValue("curl with a Host header for web dot kiln dot local")
-                Text("The proxy listens on 127.0.0.1 only and forwards only to ports a running container already publishes. No DNS change or administrator rights are needed; replace web with the container name.")
+                Text("The proxy listens on 127.0.0.1 only and forwards only to ports a running container already publishes. Replace web with the container name.")
                     .font(.caption).foregroundStyle(.secondary)
+            }
+
+            Section("kiln.local") {
+                LabeledContent("HTTP proxy") {
+                    Text(domainsProxy.status.text)
+                        .accessibilityLabel("HTTP proxy status")
+                        .accessibilityValue(domainsProxy.status.text)
+                }
+                LabeledContent("HTTPS proxy") {
+                    Text(domainsProxy.httpsStatus.text)
+                        .accessibilityLabel("HTTPS proxy status")
+                        .accessibilityValue(domainsProxy.httpsStatus.text)
+                }
+                LabeledContent("DNS responder") {
+                    Text(domainsProxy.dnsStatus.text)
+                        .accessibilityLabel("DNS responder status")
+                        .accessibilityValue(domainsProxy.dnsStatus.text)
+                }
+                LabeledContent("Resolver file") {
+                    Text(domainsInstaller.status.resolverInstalled ? "Installed" : "Not installed")
+                        .accessibilityLabel("Resolver file state")
+                        .accessibilityValue(domainsInstaller.status.resolverInstalled ? "Installed" : "Not installed")
+                }
+                LabeledContent("Local CA") {
+                    Text(domainsInstaller.status.caCreated
+                        ? (domainsInstaller.status.caTrusted ? "Created and trusted" : "Created, not trusted")
+                        : "Not created")
+                        .accessibilityLabel("Local certificate authority state")
+                }
+
+                Label("This only affects this Mac. Other devices on your network cannot use these names.",
+                      systemImage: "exclamationmark.triangle")
+                    .font(.caption).foregroundStyle(.secondary)
+
+                ForEach(domainsProxy.domainNames.filter {
+                    DomainHost.parse($0.lowercased() + ".kiln.local") != nil
+                }.prefix(20), id: \.self) { name in
+                    let label = name.lowercased()
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("\(label).kiln.local")
+                            .font(.caption.monospaced())
+                            .accessibilityLabel("Domain for container \(name)")
+                        HStack(spacing: 6) {
+                            Text("http://\(label).kiln.local:18080")
+                                .font(.caption2.monospaced())
+                                .textSelection(.enabled)
+                            Button("Copy") { copyToPasteboard("http://\(label).kiln.local:18080") }
+                                .accessibilityLabel("Copy HTTP URL for \(label)")
+                            Text("https://\(label).kiln.local:18443")
+                                .font(.caption2.monospaced())
+                                .textSelection(.enabled)
+                            Button("Copy") { copyToPasteboard("https://\(label).kiln.local:18443") }
+                                .accessibilityLabel("Copy HTTPS URL for \(label)")
+                        }
+                        .buttonStyle(.borderless)
+                    }
+                }
+
+                HStack {
+                    Button("Install kiln.local…") {
+                        domainsInstaller.install()
+                        if domainsProxyEnabled { domainsProxy.restart(port: proxyPort) }
+                    }
+                    .disabled(domainsInstaller.isWorking)
+                    .accessibilityLabel("Install kiln.local")
+                    .accessibilityHint("Asks for an administrator password once, writes the resolver file and trusts the local CA")
+
+                    Button("Uninstall", role: .destructive) {
+                        domainsInstaller.uninstall()
+                        if domainsProxyEnabled { domainsProxy.restart(port: proxyPort) }
+                    }
+                    .disabled(domainsInstaller.isWorking)
+                    .accessibilityLabel("Uninstall kiln.local")
+                    .accessibilityHint("Removes only Kiln's resolver file and local CA")
+
+                    Spacer()
+                }
+
+                if !domainsInstaller.outcome.text.isEmpty {
+                    Text(domainsInstaller.outcome.text)
+                        .font(.callout)
+                        .foregroundStyle(installerFailed ? .red : .secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .accessibilityLabel("Local domains result")
+                        .accessibilityValue(domainsInstaller.outcome.text)
+                }
+
+                DisclosureGroup("Commands that will run", isExpanded: $showDomainCommands) {
+                    Text(installCommands)
+                        .font(.caption.monospaced())
+                        .textSelection(.enabled)
+                        .accessibilityLabel("Administrator commands for local domains")
+                    Button("Copy Commands") { copyToPasteboard(installCommands) }
+                        .accessibilityLabel("Copy administrator commands")
+                }
             }
 
             Section("Updates") {
@@ -132,7 +229,7 @@ struct SettingsView: View {
             }
         }
         .formStyle(.grouped)
-        .frame(width: 520, height: 580)
+        .frame(width: 540, height: 700)
         .onChange(of: domainsProxyEnabled) { _, enabled in
             if enabled {
                 domainsProxy.start(port: proxyPort)
@@ -147,10 +244,35 @@ struct SettingsView: View {
         }
         .onAppear {
             load()
+            domainsInstaller.refresh()
             if domainsProxyEnabled, domainsProxy.status == .stopped {
                 domainsProxy.start(port: proxyPort)
             }
         }
+    }
+
+    private var installerFailed: Bool {
+        if case .failed = domainsInstaller.outcome { return true }
+        return false
+    }
+
+    private var installCommands: String {
+        """
+        # Install (one administrator prompt)
+        sudo mkdir -p /etc/resolver
+        printf 'nameserver 127.0.0.1\\nport 15353\\nsearch_order 1\\ntimeout 1\\n' | sudo tee /etc/resolver/kiln.local
+        security add-trusted-cert -r trustRoot -k ~/Library/Keychains/login.keychain-db ~/.kiln/domains/ca.pem
+
+        # Uninstall (removes only Kiln's own resolver file and CA)
+        sudo rm /etc/resolver/kiln.local
+        security remove-trusted-cert -k ~/Library/Keychains/login.keychain-db ~/.kiln/domains/ca.pem
+        rm -rf ~/.kiln/domains
+        """
+    }
+
+    private func copyToPasteboard(_ value: String) {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(value, forType: .string)
     }
 
     @ViewBuilder

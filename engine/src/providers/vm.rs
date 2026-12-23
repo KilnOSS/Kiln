@@ -52,11 +52,13 @@ pub(crate) fn root() -> Result<PathBuf> {
 /// socket lives under `~/.kiln/ssh` with owner-only permissions and `%C` keeps
 /// its name to a short hash, well under the ~104-byte Unix socket limit. The
 /// tradeoff is a small on-disk resource: `ControlPersist` makes the master
-/// exit (and remove the socket) after an idle minute, and a stale socket is
-/// harmless because `ControlMaster=auto` falls back to a fresh connection.
+/// exit (and remove the socket) after a few idle minutes, and a stale socket
+/// is harmless because `ControlMaster=auto` falls back to a fresh connection.
+/// Five minutes covers a normal burst of UI actions, each of which would
+/// otherwise pay the ~30 ms handshake again.
 const CONTROL_DIR: &str = "ssh";
 const CONTROL_PATH: &str = "ssh/%C";
-const CONTROL_PERSIST: &str = "60";
+const CONTROL_PERSIST: &str = "300";
 const SERVER_ALIVE_INTERVAL: &str = "15";
 
 /// SSH options shared by every guest call, without the destination. A caller
@@ -393,12 +395,15 @@ fn pid_alive(pid: u32, exists: impl Fn(u32) -> bool) -> bool {
 }
 
 pub(crate) fn process_exists(pid: u32) -> bool {
-    // A missing pid is the normal answer, not an error to print.
-    Command::new("/bin/kill")
-        .args(["-0", &pid.to_string()])
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|status| status.success())
+    // `kill(pid, 0)` only checks reachability, so it answers in-process instead
+    // of paying the fork/exec floor of spawning `/bin/kill` on every query.
+    // EPERM still means the process exists; ESRCH is the normal "gone" answer.
+    if pid == 0 || pid > i32::MAX as u32 {
+        return false;
+    }
+    // SAFETY: signal 0 performs no delivery; it only validates the pid.
+    let result = unsafe { libc::kill(pid as libc::pid_t, 0) };
+    result == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
 }
 
 fn alive(pidfile: &Path) -> bool {
@@ -506,6 +511,10 @@ pub(crate) fn start() -> Result<String> {
             .args(network_args())
             .args(share_args(&shares)?)
             .args([
+                // Skip edk2's boot menu and its PXE attempts on the slirp NIC:
+                // the virtio disk is the only bootable device Kiln wants.
+                "-boot",
+                "order=c,menu=off",
                 "-bios",
                 "/opt/homebrew/share/qemu/edk2-aarch64-code.fd",
                 "-device",
@@ -593,6 +602,11 @@ mod tests {
         assert!(pid_alive(7, |pid| pid == 7));
         assert!(!pid_alive(7, |_| false));
         assert!(!pid_alive(0, |_| true));
+        // The in-process probe agrees with reality: we exist, pid 0 and a
+        // certainly-dead pid do not.
+        assert!(process_exists(std::process::id()));
+        assert!(!process_exists(0));
+        assert!(!process_exists(u32::MAX));
     }
 
     #[test]
@@ -705,7 +719,7 @@ mod tests {
             for option in [
                 "ControlMaster=auto",
                 "ControlPath=ssh/%C",
-                "ControlPersist=60",
+                "ControlPersist=300",
                 "ServerAliveInterval=15",
             ] {
                 assert!(

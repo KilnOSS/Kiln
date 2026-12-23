@@ -74,11 +74,18 @@ pub(crate) fn decode_input(line: &[u8]) -> Result<Input> {
 }
 
 pub(crate) fn out_frame(data: &[u8]) -> String {
-    serde_json::json!({ "out": base64::encode(data) }).to_string()
+    // The payload is base64, which is JSON-safe ASCII, so the frame can be
+    // written directly instead of building a Value map per chunk.
+    let encoded = base64::encode(data);
+    let mut frame = String::with_capacity(encoded.len() + 10);
+    frame.push_str("{\"out\":\"");
+    frame.push_str(&encoded);
+    frame.push_str("\"}");
+    frame
 }
 
 pub(crate) fn exit_frame(code: i32) -> String {
-    serde_json::json!({ "exit": code }).to_string()
+    format!("{{\"exit\":{code}}}")
 }
 
 pub(crate) fn error_frame(message: &str) -> String {

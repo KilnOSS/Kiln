@@ -115,14 +115,18 @@ struct WorkspaceCommands: Commands {
 // MARK: - Glass modifiers
 
 @main struct Kiln: App {
+    /// One cache for the window and the menu bar: both list the same runtime,
+    /// and separate instances could never coalesce or share a flight.
+    @State private var inventory = Inventory()
+
     var body: some Scene {
         Window("Kiln", id: "kiln") {
-            Workspace().frame(minWidth: 840, minHeight: 480)
+            Workspace(inventory: inventory).frame(minWidth: 840, minHeight: 480)
         }.defaultSize(width: 1040, height: 650)
             .windowResizability(.contentMinSize)
             .commands { WorkspaceCommands() }
         MenuBarExtra("Kiln", systemImage: "shippingbox") {
-            MenuBarView()
+            MenuBarView(inventory: inventory)
         }
         .menuBarExtraStyle(.window)
         Settings {
