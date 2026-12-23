@@ -7,10 +7,10 @@ use crate::providers::apple::{
     copy_paths, disk_rows, disk_summary, launch, log_command, rejects_json_format, stats_line,
     stop_time,
 };
-use crate::providers::{command, forward, remove_command, share, socket, vm};
+use crate::providers::{command, compose, forward, remove_command, share, socket, vm};
 use anyhow::{bail, ensure, Context, Result};
 use serde_json::{json, Value};
-use std::{env, fs::File};
+use std::env;
 
 /// True only when Apple's runtime reports that its services are running.
 fn runtime_running(status: &str) -> bool {
@@ -293,18 +293,8 @@ fn run(args: &[String]) -> Result<Value> {
             call("exec", &["exec", arg(0)?, "sh", "-c", rest[1].as_str()])?
         }
         "compose" if d => {
-            let file = File::open(rest.first().context("Select a Compose file")?)?;
-            let project = arg(1)?;
-            let verb = arg(2)?;
-            ensure!(
-                matches!(verb, "up" | "stop" | "ps" | "config"),
-                "Unsupported Compose action"
-            );
-            let mut cmd = vec!["compose", "-p", project, "-f", "-", verb];
-            if verb == "up" {
-                cmd.push("-d")
-            }
-            checked(command(true, &cmd)?.stdin(file)).with_context(|| "docker compose")?
+            let file = rest.first().context("Select a Compose file")?;
+            compose::run(file, arg(1)?, arg(2)?)?
         }
         _ => bail!("Unsupported action"),
     };

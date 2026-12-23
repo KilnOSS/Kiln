@@ -2,6 +2,7 @@ use anyhow::{bail, Result};
 use std::process::Command;
 
 pub(crate) mod apple;
+pub(crate) mod compose;
 pub(crate) mod forward;
 pub(crate) mod share;
 pub(crate) mod socket;
