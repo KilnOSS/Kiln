@@ -8,7 +8,7 @@ use crate::providers::apple::{
     stats_line, stop_time,
 };
 use crate::providers::{
-    apple_compose, build, command, compose, forward, remove_command, share, socket, vm,
+    apple_compose, build, command, compose, forward, k8s, remove_command, share, socket, vm,
 };
 use anyhow::{bail, ensure, Context, Result};
 use serde_json::{json, Value};
@@ -110,10 +110,26 @@ fn run(args: &[String]) -> Result<Outcome> {
         "socket" if d => socket::start()?,
         "socket-stop" if d => socket::stop()?,
         "socket" | "socket-stop" => bail!("The Docker API socket is only available with Docker"),
+        // Kubernetes is opt-in and Docker-only. The Apple runtime has no guest
+        // to install k3s into, so it says so instead of pretending.
+        "k8s-status" | "k8s-enable" | "k8s-start" | "k8s-stop" | "k8s-disable"
+        | "k8s-kubeconfig" | "k8s-forward-start" | "k8s-forward-stop" | "pods" | "services"
+        | "pod-logs"
+            if d =>
+        {
+            return k8s::run(action, rest).map(Outcome::Reply);
+        }
+        "k8s-status" | "k8s-enable" | "k8s-start" | "k8s-stop" | "k8s-disable"
+        | "k8s-kubeconfig" | "k8s-forward-start" | "k8s-forward-stop" | "pods" | "services"
+        | "pod-logs" => bail!(
+            "unsupported: Kubernetes is not available with Apple Container yet. Use the Kiln Docker VM."
+        ),
         "shutdown" if d => {
-            // Remove the tunnel before the guest goes away, so no socket is
-            // left pointing at a dead VM. A socket problem never blocks poweroff.
+            // Remove the tunnels before the guest goes away, so no socket or
+            // listener is left pointing at a dead VM. Tunnel problems never
+            // block the poweroff.
             socket::stop_quietly();
+            k8s::stop_quietly();
             checked(vm::ssh()?.arg("sudo -n systemctl poweroff"))
                 .with_context(|| format!("{runtime} systemctl poweroff"))?
         }

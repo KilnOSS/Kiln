@@ -1,6 +1,6 @@
 use anyhow::{bail, ensure, Context, Result};
 use std::{
-    io::{ErrorKind, Read},
+    io::{ErrorKind, Read, Write},
     process::{Command, Stdio},
     sync::{Arc, Condvar, Mutex},
     thread,
@@ -147,6 +147,48 @@ pub(crate) fn checked(cmd: &mut Command) -> Result<String> {
     checked_with_timeout(cmd, COMMAND_TIMEOUT)
 }
 
+/// [`checked`] with bytes written to the child's stdin. The writer runs on its
+/// own thread so a child that never reads stdin cannot deadlock against the
+/// output drains; a broken pipe (the child exited early) is not an error here,
+/// the exit status still reports the real failure.
+pub(crate) fn checked_with_input(cmd: &mut Command, input: &[u8]) -> Result<String> {
+    checked_input_with_timeout(cmd, input, COMMAND_TIMEOUT)
+}
+
+fn checked_input_with_timeout(
+    cmd: &mut Command,
+    input: &[u8],
+    timeout: Duration,
+) -> Result<String> {
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd
+        .spawn()
+        .with_context(|| format!("Could not launch {:?}", cmd.get_program()))?;
+    let mut stdin = child.stdin.take().context("Missing runtime input")?;
+    let input = input.to_vec();
+    let writer = thread::spawn(move || {
+        let _ = stdin.write_all(&input);
+    });
+    let out = child.stdout.take().context("Missing runtime output")?;
+    let err = child.stderr.take().context("Missing runtime errors")?;
+    let out = thread::spawn(move || drain(out, OUTPUT_CAP));
+    let err = thread::spawn(move || drain(err, OUTPUT_CAP));
+    let status = wait_with_timeout(&mut child, timeout);
+    let _ = writer.join();
+    let stdout = out.join().unwrap_or_default();
+    let stderr = err.join().unwrap_or_default();
+    let status = status?;
+    ensure!(
+        status.success(),
+        "{} {}",
+        status,
+        String::from_utf8_lossy(&stderr).trim()
+    );
+    Ok(text(stdout))
+}
+
 /// [`checked`] with the stderr tail preserved. Use it when the failure reason
 /// arrives after a long stream of progress output, such as an image pull.
 pub(crate) fn checked_tail(cmd: &mut Command) -> Result<String> {
@@ -241,6 +283,23 @@ mod tests {
         let message = format!("{error:#}");
         assert!(message.contains("manifest unknown"), "{message}");
         assert!(message.contains("truncated"), "{message}");
+    }
+
+    #[test]
+    fn input_reaches_the_child_and_output_is_drained() {
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", "cat; printf ' done'"]);
+        assert_eq!(
+            checked_with_input(&mut cmd, b"hello stdin").unwrap(),
+            "hello stdin done"
+        );
+
+        // A child that exits without reading all of stdin must not deadlock.
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", "exit 3"]);
+        let big = vec![b'x'; 1024 * 1024];
+        let error = checked_with_input(&mut cmd, &big).unwrap_err();
+        assert!(format!("{error:#}").contains("exit status"), "{error:#}");
     }
 
     #[test]

@@ -293,6 +293,15 @@ fn load_config(home: &Path) -> VmConfig {
         .unwrap_or_default()
 }
 
+/// The CPU and memory the next VM boot would use. Kubernetes warns from this
+/// instead of editing `vm.json`, which is only read at boot anyway.
+pub(crate) fn configured_resources() -> (u32, u32) {
+    root()
+        .map(|home| load_config(&home))
+        .map(|config| (config.cpus, config.memory_mib))
+        .unwrap_or((DEFAULT_CPUS, DEFAULT_MEMORY_MIB))
+}
+
 /// QEMU resource flags, always as separate arguments.
 fn resource_args(config: VmConfig) -> Vec<String> {
     vec![

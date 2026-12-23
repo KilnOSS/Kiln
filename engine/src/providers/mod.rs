@@ -6,6 +6,7 @@ pub(crate) mod apple_compose;
 pub(crate) mod build;
 pub(crate) mod compose;
 pub(crate) mod forward;
+pub(crate) mod k8s;
 pub(crate) mod share;
 pub(crate) mod socket;
 pub(crate) mod vm;
@@ -103,6 +104,14 @@ pub(crate) fn interactive_command(
 /// parsing provider text. Pure: the result depends only on the message.
 pub(crate) fn error_code(message: &str) -> &'static str {
     let m = message.to_ascii_lowercase();
+    // Kubernetes errors carry a stable prefix that is also their code. These
+    // four win over the generic word matching below; `conflict:` is checked at
+    // the end so an existing Docker "conflict: ... is in use" stays in-use.
+    for prefix in ["not-running", "unsupported", "unauthorized", "timeout"] {
+        if m.starts_with(prefix) && m.as_bytes().get(prefix.len()) == Some(&b':') {
+            return prefix;
+        }
+    }
     let any = |needles: &[&str]| needles.iter().any(|n| m.contains(n));
     if m.contains("timed out") {
         return "timeout";
@@ -169,6 +178,9 @@ pub(crate) fn error_code(message: &str) -> &'static str {
         "unrecognized",
     ]) {
         return "invalid";
+    }
+    if m.starts_with("conflict:") {
+        return "conflict";
     }
     "runtime"
 }
@@ -295,6 +307,16 @@ mod tests {
             ("manifest unknown: manifest tagged by \"latest\" is not found", "pull-failed"),
             ("invalid reference format", "invalid"),
             ("something odd happened", "runtime"),
+            ("not-running: Start the Docker VM first", "not-running"),
+            (
+                "unsupported: Kubernetes is not available with Apple Container yet.",
+                "unsupported"
+            ),
+            ("conflict: the datastore is busy", "conflict"),
+            ("timeout: node did not become Ready within 180s", "timeout"),
+            ("unauthorized: kubeconfig was rejected", "unauthorized"),
+            // Only a prefix followed by a colon counts.
+            ("not-running without a colon", "runtime"),
         ] {
             assert_eq!(error_code(message), code, "{message}");
         }
