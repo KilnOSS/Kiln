@@ -18,6 +18,8 @@ const DEFAULT_MEMORY_MIB: u32 = 2048;
 /// The slirp netdev is addressed by name from the QMP monitor, so it needs an
 /// explicit id instead of the `-nic` shorthand.
 pub(crate) const NETDEV: &str = "net0";
+/// Block I/O is serviced on this thread instead of the vCPU threads.
+const IO_THREAD: &str = "io0";
 /// Host port reserved for SSH into the guest. It is never a publish target.
 pub(crate) const SSH_PORT: u16 = 55229;
 
@@ -186,9 +188,48 @@ fn resource_args(config: VmConfig) -> Vec<String> {
     ]
 }
 
+/// Disk flags.
+///
+/// - `cache=writeback` (the QEMU default, now explicit) lets the guest see
+///   writes acknowledged from the host page cache instead of paying an fsync
+///   per request; the qcow2 image is not expected to survive a host crash.
+/// - `aio=threads` is the only usable async engine here: this macOS build has
+///   neither `aio=io_uring` nor working `aio=native`, so neither may be added.
+/// - `discard=unmap` and `detect-zeroes=unmap` pass the guest's TRIM and
+///   zero-writes through as sparse holes, which keeps the qcow2 image from only
+///   growing and lets `fstrim` reclaim space.
+/// - A dedicated iothread keeps block completion off the HVF vCPU threads.
+/// - `cache=unsafe` is never an option: it ignores guest flushes and can
+///   corrupt qcow2 even on a guest crash.
+///
+/// Both drives go through `if=none` + an explicit `virtio-blk-pci` device
+/// because `-drive if=virtio` cannot be given an iothread.
+fn disk_args() -> Vec<String> {
+    vec![
+        "-object".to_owned(),
+        format!("iothread,id={IO_THREAD}"),
+        "-drive".to_owned(),
+        "file=disk.qcow2,if=none,id=disk0,format=qcow2,\
+         cache=writeback,aio=threads,discard=unmap,detect-zeroes=unmap"
+            .to_owned(),
+        "-device".to_owned(),
+        format!("virtio-blk-pci,drive=disk0,iothread={IO_THREAD},discard=on"),
+        "-drive".to_owned(),
+        "file=seed.iso,if=none,id=seed0,format=raw,readonly=on".to_owned(),
+        "-device".to_owned(),
+        "virtio-blk-pci,drive=seed0".to_owned(),
+    ]
+}
+
 /// The explicit netdev/device pair replaces the `-nic` shorthand so the QMP
 /// monitor can add and remove host forwards on the named netdev `net0`.
 /// SSH stays on loopback only.
+///
+/// Multiqueue is deliberately absent. `mq=on` is accepted by the device, but
+/// the slirp (`user`) backend has no `queues` option, so QEMU can only ever
+/// give the guest one queue pair; enabling it would just consume MSI-X
+/// vectors. Matching the vCPU count would need a tap/vhost backend, which
+/// requires root and changes the networking model.
 fn network_args() -> Vec<String> {
     vec![
         "-netdev".to_owned(),
@@ -297,6 +338,10 @@ pub(crate) fn start() -> Result<String> {
         );
     }
     let resources = resource_args(load_config(&home));
+    // Follow-up, not enabled: `-nodefaults` and direct kernel boot
+    // (`-kernel`/`-initrd`/`-append` instead of `-bios` + edk2) are the largest
+    // realistic boot-time wins, but a wrong device set or `root=` leaves the
+    // guest unbootable. Prove either on a disposable guest before shipping.
     checked(
         Command::new(bin)
             .current_dir(&home)
@@ -309,14 +354,11 @@ pub(crate) fn start() -> Result<String> {
                 "host",
             ])
             .args(&resources)
+            .args(disk_args())
             .args(network_args())
             .args([
                 "-bios",
                 "/opt/homebrew/share/qemu/edk2-aarch64-code.fd",
-                "-drive",
-                "file=disk.qcow2,if=virtio,format=qcow2",
-                "-drive",
-                "file=seed.iso,if=virtio,format=raw,readonly=on",
                 "-device",
                 "virtio-rng-pci",
                 "-display",
@@ -428,6 +470,43 @@ mod tests {
             ]
         );
         assert!(!args.iter().any(|arg| arg == "-nic"));
+        // Slirp cannot provide more than one queue, so no multiqueue flags.
+        assert!(!args.iter().any(|arg| arg.contains("mq=on")));
+        assert!(!args.iter().any(|arg| arg.contains("queues=")));
+    }
+
+    #[test]
+    fn disks_use_an_iothread_and_safe_io_options() {
+        let args = disk_args();
+        assert!(args
+            .windows(2)
+            .any(|pair| pair == ["-object", "iothread,id=io0"]));
+        let disk = args
+            .iter()
+            .find(|arg| arg.starts_with("file=disk.qcow2"))
+            .expect("the main disk is present");
+        for option in [
+            "if=none",
+            "format=qcow2",
+            "cache=writeback",
+            "aio=threads",
+            "discard=unmap",
+            "detect-zeroes=unmap",
+        ] {
+            assert!(disk.contains(option), "{option} missing from {disk}");
+        }
+        // This QEMU build rejects aio=native on macOS.
+        assert!(!disk.contains("aio=native"));
+        let seed = args
+            .iter()
+            .find(|arg| arg.starts_with("file=seed.iso"))
+            .expect("the seed ISO is present");
+        assert!(seed.contains("readonly=on"));
+        assert!(args
+            .iter()
+            .any(|arg| arg == "virtio-blk-pci,drive=disk0,iothread=io0,discard=on"));
+        // Each option stays its own argument: none carries whitespace.
+        assert!(args.iter().all(|arg| !arg.contains(char::is_whitespace)));
     }
 
     #[test]
