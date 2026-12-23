@@ -18,6 +18,7 @@ struct WorkspaceToolbar: View {
         let newHelp: String = switch resource {
         case .networks, .volumes: "Create a \(resource.rawValue.dropLast())"
         case .pods, .services: "Kubernetes resources are created with kubectl"
+        case .machines: "Create a Linux machine (⌘N)"
         default: "Create a container (⌘N)"
         }
         if busy {
@@ -44,9 +45,12 @@ struct WorkspaceToolbar: View {
             .disabled(busy)
             .help("Reload this list (⌘R)")
         if !resource.isKubernetes {
-            Button("Compose", systemImage: "square.stack.3d.up") { onCompose() }
-                .disabled(busy || !hasSnapshot)
-                .help(runtime == .docker ? "Run a Compose file in the Docker VM" : "Run a Compose project with Apple Container")
+            // Machines have their own create sheet and no Compose concept.
+            if resource != .machines {
+                Button("Compose", systemImage: "square.stack.3d.up") { onCompose() }
+                    .disabled(busy || !hasSnapshot)
+                    .help(runtime == .docker ? "Run a Compose file in the Docker VM" : "Run a Compose project with Apple Container")
+            }
             Button("New", systemImage: "plus") { onNew() }
                 .disabled(busy || !hasSnapshot)
                 .help(newHelp)

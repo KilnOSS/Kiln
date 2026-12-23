@@ -63,7 +63,17 @@ struct Row: Identifiable {
     init(_ item: Item, pending: PendingAction? = nil) {
         self.item = item
         self.id = item.id
-        self.searchFields = [item.name, item.source, item.key, item.detail, item.state, item.project ?? ""]
+        var fields = [item.name, item.source, item.key, item.detail, item.state, item.project ?? ""]
+        // Machine rows carry their distro, backend and SSH endpoint in the
+        // nested object; include them so search matches what the table shows.
+        if let machine = item.machine {
+            fields.append(contentsOf: [
+                machine.distro ?? "", machine.version ?? "", machine.backend ?? "",
+                machine.sshUser ?? "", machine.sshHost ?? "",
+                machine.sshPort.map { String($0) } ?? "",
+            ])
+        }
+        self.searchFields = fields
         self.portLinks = (item.localPorts ?? []).compactMap { port in
             URL(string: "http://127.0.0.1:\(port)").map { PortLink(port: port, url: $0) }
         }
@@ -97,6 +107,7 @@ struct RemovalRequest: Identifiable {
         case .volumes: "volume"
         case .pods: "pod"
         case .services: "service"
+        case .machines: "machine"
         }
     }
 
@@ -116,6 +127,8 @@ struct RemovalRequest: Identifiable {
             "This permanently deletes the volume \(item.name) and all data stored in it. This cannot be undone."
         case .pods, .services:
             "Kubernetes resources are managed with kubectl; Kiln does not delete them."
+        case .machines:
+            "This permanently deletes the machine \(item.name) and its disk. This cannot be undone."
         }
     }
 }

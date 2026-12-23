@@ -556,6 +556,81 @@ final class Payload {}
         let composeRowReply = try? JSONDecoder().decode(Reply.self, from: composeRowJSON)
         precondition(composeRowReply?.items?.first?.project == "supabase")
 
+        // A machine row carries one nested machine object. Inventory fields
+        // decode, and a row without `machine` keeps decoding as before.
+        precondition(Resource.machines.symbol == "desktopcomputer")
+        precondition(Resource.machines.source == "Distro / State")
+        let machineJSON = Data(#"""
+        {"items":[{
+          "key":"dev","name":"dev","source":"Ubuntu 24.04","state":"running",
+          "detail":"ubuntu@127.0.0.1:55230","limits":"2 CPU · 2 GB · 3.8/32 GB",
+          "machine":{
+            "backend":"qemu","distro":"ubuntu","version":"24.04","arch":"arm64",
+            "cpus":2,"memoryMiB":2048,"diskVirtualGiB":32,"diskUsedGiB":3.8,
+            "sshUser":"ubuntu","sshHost":"127.0.0.1","sshPort":55230,
+            "sshAvailable":true,"shellAvailable":true,"isolated":true,
+            "homeMount":"none","createdAt":"2026-12-23T10:00:00Z",
+            "configPath":"/Users/me/.kiln/machines/dev/machine.json"
+          }
+        }]}
+        """#.utf8)
+        do {
+            let reply = try JSONDecoder().decode(Reply.self, from: machineJSON)
+            let item = reply.items?.first
+            precondition(item?.key == "dev")
+            precondition(item?.source == "Ubuntu 24.04")
+            precondition(item?.state == "running")
+            precondition(item?.detail == "ubuntu@127.0.0.1:55230")
+            precondition(item?.limits == "2 CPU · 2 GB · 3.8/32 GB")
+            let machine = item?.machine
+            precondition(machine?.backend == "qemu")
+            precondition(machine?.distro == "ubuntu")
+            precondition(machine?.version == "24.04")
+            precondition(machine?.arch == "arm64")
+            precondition(machine?.cpus == 2)
+            precondition(machine?.memoryMiB == 2048)
+            precondition(machine?.diskVirtualGiB == 32)
+            precondition(machine?.diskUsedGiB == 3.8)
+            precondition(machine?.sshUser == "ubuntu")
+            precondition(machine?.sshHost == "127.0.0.1")
+            precondition(machine?.sshPort == 55230)
+            precondition(machine?.sshAvailable == true)
+            precondition(machine?.isolated == true)
+            precondition(machine?.configPath == "/Users/me/.kiln/machines/dev/machine.json")
+            // Catalog-only fields are nil on an inventory row.
+            precondition(machine?.tier == nil)
+            precondition(machine?.backends == nil)
+            precondition(machine?.isDefault == nil)
+        } catch {
+            preconditionFailure("machine rows should decode: \(error)")
+        }
+
+        // A failed disk query is null, not a guessed size, and an ordinary row
+        // without the nested object still decodes to nil.
+        let machineNullDiskJSON = Data(#"""
+        {"items":[{"key":"build","name":"build","state":"stopped",
+          "machine":{"cpus":1,"memoryMiB":1024,"diskVirtualGiB":16,
+                     "diskUsedGiB":null}}]}
+        """#.utf8)
+        let nullDiskReply = try? JSONDecoder().decode(Reply.self, from: machineNullDiskJSON)
+        precondition(nullDiskReply?.items?.first?.machine?.diskUsedGiB == nil)
+        precondition(nullDiskReply?.items?.first?.machine?.diskVirtualGiB == 16)
+        precondition(nullDiskReply?.items?.first?.machine?.sshPort == nil)
+
+        // Catalog rows reuse the same shape: inventory fields are absent and
+        // the catalog fields decode, including the `default` key.
+        let catalogJSON = Data(#"""
+        {"items":[{"key":"ubuntu:24.04","name":"Ubuntu","source":"24.04 LTS",
+          "state":"tier-1","detail":"arm64 · ~577 MB download",
+          "machine":{"distro":"ubuntu","version":"24.04","arch":"arm64",
+                     "tier":1,"backends":["qemu"],"downloadMiB":577,"default":true}}]}
+        """#.utf8)
+        let catalogReply = try? JSONDecoder().decode(Reply.self, from: catalogJSON)
+        precondition(catalogReply?.items?.first?.machine?.tier == 1)
+        precondition(catalogReply?.items?.first?.machine?.backends == ["qemu"])
+        precondition(catalogReply?.items?.first?.machine?.downloadMiB == 577)
+        precondition(catalogReply?.items?.first?.machine?.isDefault == true)
+
         // Recent Compose projects round-trip through Application Support JSON,
         // stay most-recent-first without duplicates, are bounded, and a corrupt
         // file degrades to an empty list instead of crashing.

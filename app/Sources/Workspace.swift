@@ -12,7 +12,12 @@ struct Workspace: View {
     @State private var network = ""
     @State private var volume = ""
     private func reload() {
-        inventory.invalidate(runtime)
+        // Machines are shared by both runtimes, so refresh every cached copy.
+        if resource == .machines {
+            inventory.invalidate(.machines)
+        } else {
+            inventory.invalidate(runtime)
+        }
         refresh = UUID()
     }
     @SceneStorage("kiln.runtime") private var runtime = Runtime.apple
@@ -55,6 +60,13 @@ struct Workspace: View {
     @State private var port = ""
     @State private var showCreate = false
     @State private var showCompose = false
+    /// Machines have their own create form; the run sheet never opens for them.
+    @State private var showMachineCreate = false
+    @State private var machineName = ""
+    @State private var machineCPUs = 2
+    @State private var machineMemory = 2048
+    @State private var machineLogs: Item?
+    @State private var machineDelete: Item?
     @State private var confirmStop = false
     @State private var confirmDelete = false
     @State private var removal: RemovalRequest?
@@ -163,7 +175,7 @@ struct Workspace: View {
             content
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .navigationTitle(resource.rawValue.capitalized)
-                .navigationSubtitle(runtime.title)
+                .navigationSubtitle(resource == .machines ? "Linux machines" : runtime.title)
                 .searchable(text: $query, prompt: "Filter " + resource.rawValue)
                 .toolbar {
                     WorkspaceToolbar(
@@ -278,6 +290,24 @@ struct Workspace: View {
                 onDismissError: { composeError = nil }
             )
         }
+        .sheet(isPresented: $showMachineCreate) {
+            MachineCreateSheet(
+                name: $machineName,
+                cpus: $machineCPUs,
+                memoryMiB: $machineMemory,
+                isPresented: $showMachineCreate,
+                existing: (snapshot?.items ?? []).map(\.name),
+                onCreate: { createMachine() }
+            )
+        }
+        .sheet(item: $machineLogs) { item in
+            MachineLogsSheet(item: item)
+        }
+        .sheet(item: $machineDelete) { item in
+            MachineDeleteSheet(item: item) { stopFirst in
+                deleteMachine(item, stopFirst: stopFirst)
+            }
+        }
         .sheet(item: $statsTarget) { item in
             LiveStats(runtime: runtime, item: item)
         }
@@ -318,7 +348,12 @@ struct Workspace: View {
     private func loadSection() async {
         let provider = runtime, section = resource
         let reply = await inventory.load(provider, section) {
-            await Reply.request(provider, [section.rawValue])
+            if section == .machines {
+                // Machines dispatch under their own provider token; the
+                // runtime picker only decides which cached copy is shown.
+                return await Reply.request(provider: "machine", ["list"])
+            }
+            return await Reply.request(provider, [section.rawValue])
         }
         guard !Task.isCancelled else { return }
         snapshot = reply
@@ -371,7 +406,8 @@ struct Workspace: View {
             sidebarVisible: sidebarVisible,
             subject: commandSubject,
             blockingSheetPresented: showResult || showRun || showCreate
-                || showCompose || showUpdate || showStorage
+                || showCompose || showUpdate || showStorage || showMachineCreate
+                || machineLogs != nil || machineDelete != nil
                 || statsTarget != nil || logsTarget != nil || shellTarget != nil,
             paletteVisible: showPalette
         )
@@ -421,7 +457,7 @@ struct Workspace: View {
         case .openConsole(let item):
             console(item)
         case .openLogs(let item):
-            logsTarget = item
+            if resource == .machines { machineLogs = item } else { logsTarget = item }
         case .liveStats(let item):
             statsTarget = item
         case .copy(let value):
@@ -440,31 +476,64 @@ struct Workspace: View {
         case .confirmStopRuntime:
             actions.stopRuntime()
         case .confirmRemoval(let request):
-            removal = request
-            confirmDelete = true
+            if request.resource == .machines {
+                machineDelete = request.item
+            } else {
+                removal = request
+                confirmDelete = true
+            }
         case .engine(let caption, let arguments):
-            act(caption, arguments)
+            if resource == .machines {
+                machineEngine(caption, arguments)
+            } else {
+                act(caption, arguments)
+            }
         }
     }
 
     @ViewBuilder private var content: some View {
         if let snapshot {
             if let error = snapshot.error {
-                RuntimeErrorView(
-                    runtime: runtime,
-                    error: error,
-                    busy: busy,
-                    reduceTransparency: reduceTransparency,
-                    onRetry: { reload() },
-                    onStart: { act("Start", ["boot"]) }
-                )
+                if resource == .machines {
+                    MachineErrorView(error: error, onRetry: { reload() })
+                } else {
+                    RuntimeErrorView(
+                        runtime: runtime,
+                        error: error,
+                        busy: busy,
+                        reduceTransparency: reduceTransparency,
+                        onRetry: { reload() },
+                        onStart: { act("Start", ["boot"]) }
+                    )
+                }
             } else if rows.isEmpty {
-                EmptyStateView(
-                    resource: resource,
-                    query: query,
-                    busy: busy,
-                    onNew: { newItem() },
-                    onClear: { query = "" }
+                if resource == .machines {
+                    MachineEmptyState(
+                        query: query,
+                        onNew: { newItem() },
+                        onClear: { query = "" }
+                    )
+                } else {
+                    EmptyStateView(
+                        resource: resource,
+                        query: query,
+                        busy: busy,
+                        onNew: { newItem() },
+                        onClear: { query = "" }
+                    )
+                }
+            } else if resource == .machines {
+                MachineTable(
+                    rows: rows,
+                    selection: $selection,
+                    sortOrder: sortBinding,
+                    busy: inFlight,
+                    onStart: { machineAct("start", $0) },
+                    onStop: { machineAct("stop", $0) },
+                    onDelete: { machineDelete = $0 },
+                    onSSHConfig: { copySSHConfig($0) },
+                    onLogs: { machineLogs = $0 },
+                    onPrimary: { machineLogs = $0.item }
                 )
             } else {
                 VStack(spacing: 0) {
@@ -597,7 +666,12 @@ struct Workspace: View {
 
     private func newItem() {
         guard !resource.isKubernetes else { return }
-        if resource == .networks || resource == .volumes {
+        if resource == .machines {
+            machineName = ""
+            machineCPUs = 2
+            machineMemory = 2048
+            showMachineCreate = true
+        } else if resource == .networks || resource == .volumes {
             name = ""
             showCreate = true
         } else { prepareRun() }
@@ -605,6 +679,10 @@ struct Workspace: View {
 
     private func deleteSelected() {
         guard let row = rows.first(where: { $0.id == selection }) else { return }
+        if resource == .machines {
+            machineDelete = row.item
+            return
+        }
         removal = RemovalRequest(item: row.item, resource: resource)
         confirmDelete = true
     }
@@ -856,6 +934,190 @@ struct Workspace: View {
                     rebuildRows()
                 }
             }
+        }
+    }
+
+    // MARK: Machines
+
+    /// Machine mutations always talk to the `machine` provider, never to the
+    /// container runtime selected in the sidebar.
+    private func machineAct(_ verb: String, _ item: Item) {
+        guard !inFlight.contains(item.key) else { return }
+        inFlight.insert(item.key)
+        let overlay = PendingAction.forAction(verb)
+        if let overlay {
+            pending[item.key] = overlay
+            rebuildRows()
+        }
+        AccessibilityNotification.Announcement(overlay?.label ?? "Working").post()
+        Task {
+            let reply = await Reply.request(
+                provider: "machine", [verb, item.key], timeout: Reply.actionTimeout)
+            if let error = reply.error {
+                pending[item.key] = nil
+                inFlight.remove(item.key)
+                settled.remove(item.key)
+                rebuildRows()
+                title = "Machine \(verb.capitalized)"
+                message = error
+                showResult = true
+                AccessibilityNotification.Announcement(
+                    "Machine \(verb) failed. \(error)").post()
+            } else {
+                // Hold the overlay until the refreshed list lands.
+                settled.insert(item.key)
+                AccessibilityNotification.Announcement(
+                    reply.output ?? "Machine \(verb) finished").post()
+            }
+            inventory.invalidate(.machines)
+            refresh = UUID()
+        }
+    }
+
+    private func createMachine() {
+        let name = machineName
+        let existing = (snapshot?.items ?? []).map(\.name)
+        guard MachinePresentation.nameProblem(name, existing: existing) == nil else { return }
+        showMachineCreate = false
+        guard !busy else { return }
+        busy = true
+        AccessibilityNotification.Announcement("Creating \(name)").post()
+        Task {
+            let reply = await Reply.request(
+                provider: "machine",
+                ["create", name, String(machineCPUs), String(machineMemory)],
+                timeout: Reply.actionTimeout)
+            busy = false
+            if let error = reply.error {
+                title = "Create Machine"
+                message = error
+                showResult = true
+                AccessibilityNotification.Announcement(
+                    "Creating \(name) failed. \(error)").post()
+            } else {
+                AccessibilityNotification.Announcement(
+                    reply.output ?? "Created \(name)").post()
+            }
+            inventory.invalidate(.machines)
+            refresh = UUID()
+        }
+    }
+
+    private func copySSHConfig(_ item: Item) {
+        guard !inFlight.contains(item.key) else { return }
+        inFlight.insert(item.key)
+        Task {
+            let reply = await Reply.request(
+                provider: "machine", ["ssh-config", item.key])
+            inFlight.remove(item.key)
+            if let error = reply.error {
+                title = "SSH Config"
+                message = error
+                showResult = true
+                AccessibilityNotification.Announcement(
+                    "SSH config failed. \(error)").post()
+            } else {
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(reply.output ?? "", forType: .string)
+                AccessibilityNotification.Announcement(
+                    "SSH config for \(item.name) copied").post()
+            }
+            rebuildRows()
+        }
+    }
+
+    /// Deletion is confirmed with the exact name in the sheet. A running
+    /// machine is stopped gracefully first; if that fails nothing is deleted.
+    private func deleteMachine(_ item: Item, stopFirst: Bool) {
+        machineDelete = nil
+        guard !inFlight.contains(item.key) else { return }
+        inFlight.insert(item.key)
+        pending[item.key] = .removing
+        rebuildRows()
+        Task {
+            if stopFirst {
+                let stop = await Reply.request(
+                    provider: "machine", ["stop", item.key], timeout: Reply.actionTimeout)
+                if let error = stop.error {
+                    finishMachineDelete(item, error: error)
+                    return
+                }
+            }
+            let reply = await Reply.request(
+                provider: "machine", ["delete", item.key], timeout: Reply.actionTimeout)
+            finishMachineDelete(item, error: reply.error, output: reply.output)
+        }
+    }
+
+    private func finishMachineDelete(_ item: Item, error: String?, output: String? = nil) {
+        if let error {
+            pending[item.key] = nil
+            inFlight.remove(item.key)
+            settled.remove(item.key)
+            rebuildRows()
+            title = "Delete Machine"
+            message = error
+            showResult = true
+            AccessibilityNotification.Announcement(
+                "Deleting \(item.name) failed. \(error)").post()
+        } else {
+            settled.insert(item.key)
+            AccessibilityNotification.Announcement(
+                output ?? "Deleted \(item.name)").post()
+        }
+        inventory.invalidate(.machines)
+        refresh = UUID()
+    }
+
+    /// Read-only summary built from the decoded row, so Inspect never spawns a
+    /// process that `machine.rs` does not implement.
+    private func machineDescription(_ item: Item) -> String {
+        let machine = item.machine
+        var lines = [
+            "Name: \(item.name)",
+            "State: \(MachineState(item.state).title)",
+            "Distro: \(item.source.isEmpty ? "Unknown" : item.source)",
+        ]
+        if let backend = machine?.backend { lines.append("Backend: \(backend)") }
+        if let arch = machine?.arch { lines.append("Architecture: \(arch)") }
+        if let cpus = machine?.cpus { lines.append("CPUs: \(cpus)") }
+        if let memory = MachinePresentation.memory(machine?.memoryMiB) {
+            lines.append("Memory: \(memory)")
+        }
+        if let disk = MachinePresentation.disk(
+            virtual: machine?.diskVirtualGiB, used: machine?.diskUsedGiB) {
+            lines.append("Disk: \(disk)")
+        }
+        if let user = machine?.sshUser, let host = machine?.sshHost,
+           let port = machine?.sshPort {
+            lines.append("SSH: \(user)@\(host):\(port)")
+        }
+        if let isolated = machine?.isolated {
+            lines.append("Isolated: \(isolated ? "yes" : "no")")
+        }
+        if let created = machine?.createdAt { lines.append("Created: \(created)") }
+        if let path = machine?.configPath { lines.append("Config: \(path)") }
+        return lines.joined(separator: "\n")
+    }
+
+    /// Routes the shared command palette's machine for machine.
+    private func machineEngine(_ caption: String, _ arguments: [String]) {
+        guard let item = rows.first(where: { $0.item.key == arguments.last })?.item
+        else { return }
+        switch arguments.first {
+        case "start": machineAct("start", item)
+        case "stop": machineAct("stop", item)
+        case "delete": machineDelete = item
+        case "logs": machineLogs = item
+        case "ssh-config": copySSHConfig(item)
+        case "inspect":
+            title = "Inspect \(item.name)"
+            message = machineDescription(item)
+            showResult = true
+        default:
+            title = caption
+            message = "\(caption) is not available for machines."
+            showResult = true
         }
     }
 }

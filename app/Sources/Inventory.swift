@@ -141,8 +141,9 @@ final class Inventory {
     private var flights: [Key: Flight] = [:]
     private var counters = Metrics()
     private let lifetime: Duration
-    /// Upper bound on retained keys. There are only 2 runtimes x 4 resources,
-    /// so 8 is the natural maximum; tests use a smaller value.
+    /// Upper bound on retained keys. Two runtimes share seven resources, so a
+    /// dozen entries cover a full page tour without keeping old work alive;
+    /// tests use a smaller value.
     private let capacity: Int
     private var tick: UInt64 = 0
     /// Inventory changes slowly between explicit actions, so a short-lived
@@ -150,7 +151,7 @@ final class Inventory {
     /// deliberate refresh, runtime switch or mutation calls `invalidate`
     /// first, so this lifetime never hides a change the user asked for.
     nonisolated static let defaultLifetime: Duration = .seconds(20)
-    init(lifetime: Duration = Inventory.defaultLifetime, capacity: Int = 8) {
+    init(lifetime: Duration = Inventory.defaultLifetime, capacity: Int = 12) {
         self.lifetime = lifetime
         self.capacity = max(1, capacity)
     }
@@ -168,6 +169,19 @@ final class Inventory {
             cached[key] = nil
         }
         for key in flights.keys.filter({ $0.runtime == runtime }) {
+            let flight = flights.removeValue(forKey: key)
+            flight?.abandon()
+        }
+    }
+
+    /// Invalidates one resource for every provider. The machine inventory is
+    /// shared by both runtimes, so a machine action must not leave the other
+    /// runtime's cached copy behind.
+    func invalidate(_ resource: Resource) {
+        for key in cached.keys.filter({ $0.resource == resource }) {
+            cached[key] = nil
+        }
+        for key in flights.keys.filter({ $0.resource == resource }) {
             let flight = flights.removeValue(forKey: key)
             flight?.abandon()
         }
@@ -335,7 +349,7 @@ enum ProviderStatus: Equatable {
 }
 
 enum Resource: String, CaseIterable, Identifiable {
-    case containers, images, volumes, networks, pods, services
+    case containers, images, volumes, networks, pods, services, machines
     var id: Self { self }
     var isKubernetes: Bool { self == .pods || self == .services }
     var symbol: String {
@@ -346,6 +360,7 @@ enum Resource: String, CaseIterable, Identifiable {
         case .networks: "network"
         case .pods: "cube.box"
         case .services: "point.3.connected.trianglepath.dotted"
+        case .machines: "desktopcomputer"
         }
     }
     var source: String {
@@ -356,6 +371,7 @@ enum Resource: String, CaseIterable, Identifiable {
         case .networks: "Driver"
         case .pods: "Image"
         case .services: "Type / Address"
+        case .machines: "Distro / State"
         }
     }
 }
@@ -518,6 +534,9 @@ struct Item: Decodable, Identifiable, Sendable {
     let reclaimable: UInt64?
     let sizeText: String?
     let reclaimableText: String?
+    /// Nested detail for a machine row. Optional so catalog rows, ordinary
+    /// container rows and older engines keep decoding.
+    let machine: MachineInfo?
     /// Stable identity computed once per decoded row. Joining the fields on
     /// every access allocated a fresh String each time SwiftUI asked for it.
     /// `id` is derived, not part of the JSON contract.
@@ -525,7 +544,7 @@ struct Item: Decodable, Identifiable, Sendable {
 
     enum CodingKeys: String, CodingKey {
         case key, name, source, state, detail, project, limits, localPorts
-        case total, active, size, reclaimable, sizeText, reclaimableText
+        case total, active, size, reclaimable, sizeText, reclaimableText, machine
     }
 
     init(key: String, name: String, source: String = "", state: String = "",
@@ -533,7 +552,7 @@ struct Item: Decodable, Identifiable, Sendable {
          localPorts: [UInt16]? = nil,
          total: UInt64? = nil, active: UInt64? = nil, size: UInt64? = nil,
          reclaimable: UInt64? = nil, sizeText: String? = nil,
-         reclaimableText: String? = nil) {
+         reclaimableText: String? = nil, machine: MachineInfo? = nil) {
         self.key = key
         self.name = name
         self.source = source
@@ -548,6 +567,7 @@ struct Item: Decodable, Identifiable, Sendable {
         self.reclaimable = reclaimable
         self.sizeText = sizeText
         self.reclaimableText = reclaimableText
+        self.machine = machine
         // Interpolation appends into one buffer; the array literal plus
         // `joined` allocated an array and a second string per row.
         self.id = "\(key):\(name):\(source)"
@@ -571,8 +591,46 @@ struct Item: Decodable, Identifiable, Sendable {
             size: try container.decodeIfPresent(UInt64.self, forKey: .size),
             reclaimable: try container.decodeIfPresent(UInt64.self, forKey: .reclaimable),
             sizeText: try container.decodeIfPresent(String.self, forKey: .sizeText),
-            reclaimableText: try container.decodeIfPresent(String.self, forKey: .reclaimableText)
+            reclaimableText: try container.decodeIfPresent(String.self, forKey: .reclaimableText),
+            machine: try container.decodeIfPresent(MachineInfo.self, forKey: .machine)
         )
+    }
+}
+
+/// The nested `machine` object of an inventory or catalog item. Every field is
+/// optional because the same shape carries inventory fields (SSH, disk, state
+/// resources) and catalog fields (tier, download size, backend list). A missing
+/// value stays nil instead of being guessed.
+struct MachineInfo: Decodable, Equatable, Sendable {
+    let backend: String?
+    let distro: String?
+    let version: String?
+    let arch: String?
+    let cpus: Int?
+    let memoryMiB: Int?
+    let diskVirtualGiB: Double?
+    let diskUsedGiB: Double?
+    let sshUser: String?
+    let sshHost: String?
+    let sshPort: Int?
+    let sshAvailable: Bool?
+    let shellAvailable: Bool?
+    let isolated: Bool?
+    let homeMount: String?
+    let createdAt: String?
+    let configPath: String?
+    // Catalog-only fields; nil on an inventory row.
+    let tier: Int?
+    let backends: [String]?
+    let downloadMiB: Int?
+    let isDefault: Bool?
+
+    enum CodingKeys: String, CodingKey {
+        case backend, distro, version, arch, cpus, memoryMiB
+        case diskVirtualGiB, diskUsedGiB, sshUser, sshHost, sshPort
+        case sshAvailable, shellAvailable, isolated, homeMount, createdAt
+        case configPath, tier, backends, downloadMiB
+        case isDefault = "default"
     }
 }
 
@@ -750,17 +808,24 @@ struct Reply: Decodable, Sendable {
 
     static func request(_ runtime: Runtime, _ arguments: [String],
                         timeout: Duration = listingTimeout) async -> Reply {
+        await request(provider: runtime.rawValue, arguments, timeout: timeout)
+    }
+
+    /// The same request with an explicit provider token. Machines are their own
+    /// backend (`machine`), independent of the container runtime picker.
+    static func request(provider: String, _ arguments: [String],
+                        timeout: Duration = listingTimeout) async -> Reply {
         let gate = ProcessGate()
         return await withTimeout(timeout) {
-            await run(runtime, arguments, gate: gate)
+            await run(provider, arguments, gate: gate)
         }
     }
 
-    private static func run(_ runtime: Runtime, _ arguments: [String],
+    private static func run(_ provider: String, _ arguments: [String],
                             gate: ProcessGate) async -> Reply {
         let process = Process()
         process.executableURL = Bundle.main.executableURL!.deletingLastPathComponent().appendingPathComponent("kiln-engine")
-        process.arguments = [runtime.rawValue] + arguments
+        process.arguments = [provider] + arguments
         var env = ProcessInfo.processInfo.environment
         env["PATH"] = "/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin"
         process.environment = env

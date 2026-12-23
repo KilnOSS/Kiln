@@ -83,6 +83,7 @@ struct Sidebar: View {
         case .networks: "Networks"
         case .pods: "Pods"
         case .services: "Services"
+        case .machines: "Machines"
         }
     }
 }
