@@ -76,6 +76,7 @@ struct Workspace: View {
     @State private var statsTarget: Item?
     @State private var logsTarget: Item?
     @State private var shellTarget: Item?
+    @State private var guestShellShown = false
     @FocusState private var focused: WorkspaceField?
     @State private var image = ""
     @State private var name = ""
@@ -190,6 +191,7 @@ struct Workspace: View {
                 onStorage: { showStorage = true },
                 onSocket: { act("Docker socket", ["socket"]) },
                 onSocketStop: { act("Stop Docker socket", ["socket-stop"]) },
+                onGuestShell: { guestShellShown = true },
                 onK8sStart: { act("Kubernetes", ["k8s-start"]) },
                 onK8sStop: { act("Kubernetes", ["k8s-stop"]) },
                 onStart: { act("Start", ["boot"]) },
@@ -342,6 +344,13 @@ struct Workspace: View {
         .sheet(item: $shellTarget) { item in
             TerminalSheet(runtime: runtime, item: item)
         }
+        .sheet(isPresented: $guestShellShown) {
+            TerminalSheet(
+                runtime: .docker,
+                item: Item(key: "", name: "Docker guest"),
+                action: "guest-shell"
+            )
+        }
         .sheet(item: $logTarget) { target in
             PodLogSheet(target: target, provider: runtime)
         }
@@ -477,6 +486,7 @@ struct Workspace: View {
                 || showCompose || showUpdate || showStorage || showMachineCreate
                 || machineLogs != nil || machineDelete != nil
                 || statsTarget != nil || logsTarget != nil || shellTarget != nil
+                || guestShellShown
                 || logTarget != nil || kubeconfig != nil || forwardRequest != nil,
             paletteVisible: showPalette
         )

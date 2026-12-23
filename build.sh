@@ -10,6 +10,12 @@ target="$(uname -m)-apple-macos14.0"
 engine_bin="engine/target/release/kiln-engine"
 mkdir -p "$bin"
 cp "$plist" "$app/Contents/"
+resources="$app/Contents/Resources"
+mkdir -p "$resources"
+xcrun actool app/Kiln.icon --compile "$resources" --app-icon Kiln \
+  --platform macosx --minimum-deployment-target 14.0 \
+  --output-partial-info-plist .build/icon.plist --output-format human-readable-text
+/usr/libexec/PlistBuddy -c "Merge .build/icon.plist" "$app/Contents/Info.plist"
 if [ -f "$engine_bin" ]; then
   echo "Engine before: $(stat -f%z "$engine_bin") bytes (target $target, -j 2)"
 else

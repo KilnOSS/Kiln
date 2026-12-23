@@ -478,6 +478,15 @@ fn run(args: &[String]) -> Result<Outcome> {
             ensure!(!rest[1].trim().is_empty(), "Missing command");
             call("exec", &["exec", arg(0)?, "sh", "-c", rest[1].as_str()])?
         }
+        // A shell into the Linux guest itself, for debugging Docker or the VM.
+        "guest-shell" => {
+            ensure!(
+                d,
+                "The guest shell is only available with the Kiln Docker VM"
+            );
+            let mut cmd = vm::ssh_tty()?;
+            return Ok(Outcome::Session(crate::engine::pty::run_command(&mut cmd)?));
+        }
         // Explicit alias for the interactive shell, so the UI does not have to
         // know that `exec` has a flag-shaped second form.
         "exec-shell" => {

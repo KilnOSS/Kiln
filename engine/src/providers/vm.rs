@@ -123,10 +123,27 @@ fn control_dir(home: &Path) -> Result<PathBuf> {
 }
 
 pub(crate) fn ssh() -> Result<Command> {
+    ssh_command(false)
+}
+
+/// Like [`ssh`], but asks the remote side for a TTY (needed for an interactive
+/// shell). `-t` must precede the destination, so it is inserted before the
+/// final host argument rather than appended.
+pub(crate) fn ssh_tty() -> Result<Command> {
+    ssh_command(true)
+}
+
+fn ssh_command(tty: bool) -> Result<Command> {
     let home = root()?;
     control_dir(&home)?;
+    let mut args = ssh_args("4");
+    if tty {
+        let host = args.pop().context("Missing SSH destination")?;
+        args.push("-t".to_owned());
+        args.push(host);
+    }
     let mut cmd = Command::new("/usr/bin/ssh");
-    cmd.current_dir(home).args(ssh_args("4"));
+    cmd.current_dir(home).args(args);
     Ok(cmd)
 }
 

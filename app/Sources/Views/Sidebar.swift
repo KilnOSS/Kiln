@@ -7,6 +7,7 @@ struct Sidebar: View {
     let onStorage: () -> Void
     let onSocket: () -> Void
     let onSocketStop: () -> Void
+    let onGuestShell: () -> Void
     let onK8sStart: () -> Void
     let onK8sStop: () -> Void
     let onStart: () -> Void
@@ -54,6 +55,7 @@ struct Sidebar: View {
                             Divider()
                             Button("Start Docker socket") { onSocket() }
                             Button("Stop Docker socket") { onSocketStop() }
+                            Button("Open guest shell") { onGuestShell() }
                             Divider()
                             Button("Start Kubernetes") { onK8sStart() }
                             Button("Stop Kubernetes") { onK8sStop() }

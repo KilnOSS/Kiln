@@ -237,6 +237,12 @@ fn spawn(cmd: &mut std::process::Command, cols: u16, rows: u16) -> Result<(libc:
     let mut actions: libc::posix_spawn_file_actions_t = std::ptr::null_mut();
     let mut attr: libc::posix_spawnattr_t = std::ptr::null_mut();
     let mut pid: libc::pid_t = 0;
+    // posix_spawn does not inherit Command's current_dir on its own; without
+    // this a relative path (ssh's key, known_hosts) resolves against the
+    // engine's directory instead of the one the caller set.
+    let cwd = cmd
+        .get_current_dir()
+        .and_then(|dir| std::ffi::CString::new(dir.as_os_str().as_bytes()).ok());
     unsafe {
         libc::posix_spawn_file_actions_init(&mut actions);
         for target in [0, 1, 2] {
@@ -244,6 +250,9 @@ fn spawn(cmd: &mut std::process::Command, cols: u16, rows: u16) -> Result<(libc:
         }
         libc::posix_spawn_file_actions_addclose(&mut actions, replica.0);
         libc::posix_spawn_file_actions_addclose(&mut actions, primary.0);
+        if let Some(cwd) = &cwd {
+            libc::posix_spawn_file_actions_addchdir_np(&mut actions, cwd.as_ptr());
+        }
 
         libc::posix_spawnattr_init(&mut attr);
         libc::posix_spawnattr_setflags(
@@ -593,6 +602,12 @@ fn session(cmd: &mut std::process::Command) -> Result<i32> {
 /// `Err`; anything that fails once the session exists is reported in-band as
 /// an `error` frame followed by `exit`, so the app always sees a terminal
 /// status instead of a silent EOF.
+/// Run an already-built command in a PTY. The guest debug shell uses it with
+/// an interactive `ssh -t`.
+pub(crate) fn run_command(cmd: &mut std::process::Command) -> Result<i32> {
+    session(cmd)
+}
+
 pub(crate) fn run(docker: bool, id: &str, command: Option<&str>) -> Result<i32> {
     let mut cmd = interactive_command(docker, id, command)?;
     match session(&mut cmd) {

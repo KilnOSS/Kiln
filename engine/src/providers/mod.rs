@@ -112,7 +112,9 @@ pub(crate) fn command_mounted(args: &[&str], mounts: share::Mounts) -> Result<Co
 fn interactive_remote(prefix: &str, id: &str, command: Option<&str>) -> String {
     let mut remote = String::with_capacity(prefix.len() + id.len() + 48);
     remote.push_str(prefix);
-    remote.push_str(" exec -i ");
+    // A real TTY on both hops: the local side is already a PTY, `ssh -t`
+    // allocates the remote one and `docker exec -it` allocates the container's.
+    remote.push_str(" exec -it ");
     push_quoted(&mut remote, id);
     match command {
         Some(command) => {
@@ -142,7 +144,7 @@ pub(crate) fn interactive_command(
         ensure!(command.len() <= 8 * 1024, "The command is too long");
     }
     if docker {
-        let mut c = vm::ssh()?;
+        let mut c = vm::ssh_tty()?;
         c.arg(interactive_remote(vm::docker_prefix(), id, command));
         Ok(c)
     } else {
@@ -324,11 +326,11 @@ mod tests {
         // word into the single remote command string.
         assert_eq!(
             interactive_remote("docker", "web", None),
-            "docker exec -i 'web' sh"
+            "docker exec -it 'web' sh"
         );
         assert_eq!(
             interactive_remote("sudo -n docker", "web", Some("echo 'hi'")),
-            "sudo -n docker exec -i 'web' sh -lc 'echo '\"'\"'hi'\"'\"''"
+            "sudo -n docker exec -it 'web' sh -lc 'echo '\"'\"'hi'\"'\"''"
         );
         for (id, command) in [
             ("", None),

@@ -6,6 +6,8 @@ import SwiftUI
 struct TerminalSheet: View {
     let runtime: Runtime
     let item: Item
+    /// `exec-shell` for a container, `guest-shell` for the Docker VM itself.
+    var action: String = "exec-shell"
     @Environment(\.dismiss) private var dismiss
     @StateObject private var session = PTYSession()
 
@@ -24,7 +26,7 @@ struct TerminalSheet: View {
             footer
         }
         .frame(width: 820, height: 560)
-        .onAppear { session.start(runtime: runtime, id: item.key) }
+        .onAppear { session.start(runtime: runtime, id: item.key, action: action) }
         .onDisappear { session.close() }
     }
 

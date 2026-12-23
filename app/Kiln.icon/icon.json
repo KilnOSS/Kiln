@@ -1,0 +1,126 @@
+{
+  "groups": [
+    {
+      "layers": [
+        {
+          "name": "Crown",
+          "fill-specializations": [
+            {
+              "appearance": "tinted",
+              "value": {
+                "solid": "extended-srgb:1.00,1.00,1.00,1.00000"
+              }
+            }
+          ],
+          "image-name": "Crown.svg"
+        },
+        {
+          "name": "Crown Rim",
+          "fill-specializations": [
+            {
+              "appearance": "tinted",
+              "value": {
+                "solid": "extended-srgb:0.36,0.36,0.36,1.00000"
+              }
+            }
+          ],
+          "image-name": "CrownRim.svg"
+        }
+      ],
+      "shadow": {
+        "kind": "neutral",
+        "opacity": 0.88
+      },
+      "translucency": {
+        "enabled": true,
+        "value": 0.4
+      },
+      "specular": true,
+      "lighting": "individual"
+    },
+    {
+      "layers": [
+        {
+          "name": "Middle",
+          "fill-specializations": [
+            {
+              "appearance": "tinted",
+              "value": {
+                "solid": "extended-srgb:0.72,0.72,0.72,1.00000"
+              }
+            }
+          ],
+          "image-name": "Middle.svg"
+        },
+        {
+          "name": "Middle Rim",
+          "fill-specializations": [
+            {
+              "appearance": "tinted",
+              "value": {
+                "solid": "extended-srgb:0.28,0.28,0.28,1.00000"
+              }
+            }
+          ],
+          "image-name": "MiddleRim.svg"
+        }
+      ],
+      "shadow": {
+        "kind": "neutral",
+        "opacity": 0.88
+      },
+      "translucency": {
+        "enabled": true,
+        "value": 0.4
+      },
+      "specular": true,
+      "lighting": "individual"
+    },
+    {
+      "layers": [
+        {
+          "name": "Base",
+          "fill-specializations": [
+            {
+              "appearance": "tinted",
+              "value": {
+                "solid": "extended-srgb:0.56,0.56,0.56,1.00000"
+              }
+            }
+          ],
+          "image-name": "Base.svg"
+        },
+        {
+          "name": "Base Rim",
+          "fill-specializations": [
+            {
+              "appearance": "tinted",
+              "value": {
+                "solid": "extended-srgb:0.24,0.24,0.24,1.00000"
+              }
+            }
+          ],
+          "image-name": "BaseRim.svg"
+        }
+      ],
+      "shadow": {
+        "kind": "neutral",
+        "opacity": 0.88
+      },
+      "translucency": {
+        "enabled": true,
+        "value": 0.4
+      },
+      "specular": true,
+      "lighting": "individual"
+    }
+  ],
+  "supported-platforms": {
+    "squares": [
+      "macOS"
+    ]
+  },
+  "fill": {
+    "automatic-gradient": "extended-srgb:0.065,0.065,0.075,1.00000"
+  }
+}

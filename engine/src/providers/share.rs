@@ -550,6 +550,13 @@ const DOCKER_VALUE_OPTIONS: &[&str] = &[
     "--add-host",
     "--label",
     "-l",
+    // Network selection: without these, `--net host` was treated as the
+    // container command and landed after the image.
+    "--net",
+    "--network",
+    "--ip",
+    "--ip6",
+    "--network-alias",
 ];
 
 /// Options without a value that must precede the image.
@@ -582,6 +589,14 @@ pub(crate) fn split_docker_args(args: &[String]) -> (Vec<String>, Vec<String>) {
         } else if DOCKER_FLAGS.contains(&arg) {
             options.push(arg.to_owned());
             index += 1;
+        } else if let Some((name, _)) = arg.split_once('=') {
+            // Attached form such as `--net=host` or `--label=a=b`.
+            if DOCKER_VALUE_OPTIONS.contains(&name) || DOCKER_FLAGS.contains(&name) {
+                options.push(arg.to_owned());
+                index += 1;
+            } else {
+                break;
+            }
         } else {
             break;
         }
@@ -601,6 +616,14 @@ mod tests {
         assert_eq!(split_docker_args(&plain), (vec![], plain.to_vec()));
         let missing = ["--mount"].map(String::from);
         assert_eq!(split_docker_args(&missing).0, ["--mount"]);
+        // Network options stay options, in both spellings, so they precede
+        // the image instead of becoming its command.
+        let network = ["--net", "host", "sleep", "30"].map(String::from);
+        assert_eq!(split_docker_args(&network).0, ["--net", "host"]);
+        let attached = ["--net=host", "sleep", "30"].map(String::from);
+        assert_eq!(split_docker_args(&attached).0, ["--net=host"]);
+        let labelled = ["--label=a=b", "true"].map(String::from);
+        assert_eq!(split_docker_args(&labelled).0, ["--label=a=b"]);
     }
 
     use super::*;

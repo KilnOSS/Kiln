@@ -164,14 +164,15 @@ final class PTYSession: ObservableObject {
     private var lastRows = 0
     private static let publishInterval: Duration = .milliseconds(33)
 
-    func start(runtime: Runtime, id: String, command: String? = nil) {
+    func start(runtime: Runtime, id: String, action: String = "exec-shell", command: String? = nil) {
         guard process == nil else { return }
         status = .connecting
         let process = Process()
         process.executableURL = Bundle.main.executableURL?
             .deletingLastPathComponent()
             .appendingPathComponent("kiln-engine")
-        process.arguments = [runtime.rawValue, "exec-shell", id]
+        // The guest shell takes no id: it opens a shell on the VM itself.
+        process.arguments = [runtime.rawValue, action] + (id.isEmpty ? [] : [id])
             + (command.map { [$0] } ?? [])
         var environment = ProcessInfo.processInfo.environment
         environment["PATH"] = "/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin"
