@@ -1,0 +1,450 @@
+use super::*;
+use std::{
+    fs,
+    ops::RangeInclusive,
+    path::{Path, PathBuf},
+    time::SystemTime,
+};
+
+/// Guest resources written to `~/.kiln/vm.json`. Anything outside these
+/// ranges is ignored so a bad file can never starve or overcommit the host.
+const CPU_RANGE: RangeInclusive<u32> = 1..=8;
+const MEMORY_RANGE: RangeInclusive<u32> = 1024..=8192;
+const DEFAULT_CPUS: u32 = 2;
+const DEFAULT_MEMORY_MIB: u32 = 2048;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct VmConfig {
+    cpus: u32,
+    memory_mib: u32,
+}
+
+impl Default for VmConfig {
+    fn default() -> Self {
+        Self {
+            cpus: DEFAULT_CPUS,
+            memory_mib: DEFAULT_MEMORY_MIB,
+        }
+    }
+}
+
+pub fn root() -> Result<PathBuf> {
+    Ok(PathBuf::from(env::var("HOME")?).join(".kiln"))
+}
+
+/// Reuse one authenticated SSH transport across engine calls. The control
+/// socket lives under `~/.kiln/ssh` with owner-only permissions and `%C` keeps
+/// its name to a short hash, well under the ~104-byte Unix socket limit. The
+/// tradeoff is a small on-disk resource: `ControlPersist` makes the master
+/// exit (and remove the socket) after an idle minute, and a stale socket is
+/// harmless because `ControlMaster=auto` falls back to a fresh connection.
+const CONTROL_DIR: &str = "ssh";
+const CONTROL_PATH: &str = "ssh/%C";
+const CONTROL_PERSIST: &str = "60";
+const SERVER_ALIVE_INTERVAL: &str = "15";
+
+/// SSH options shared by every guest call. Each value stays its own argument,
+/// and `BatchMode` guarantees a call never waits on an interactive prompt.
+fn ssh_args(connect_timeout: &str) -> Vec<String> {
+    [
+        "-F",
+        "/dev/null",
+        "-o",
+        &format!("ConnectTimeout={connect_timeout}"),
+        "-o",
+        "BatchMode=yes",
+        "-o",
+        "IdentitiesOnly=yes",
+        "-o",
+        "StrictHostKeyChecking=accept-new",
+        "-o",
+        "UserKnownHostsFile=known_hosts",
+        "-o",
+        "ControlMaster=auto",
+        "-o",
+        &format!("ControlPath={CONTROL_PATH}"),
+        "-o",
+        &format!("ControlPersist={CONTROL_PERSIST}"),
+        "-o",
+        &format!("ServerAliveInterval={SERVER_ALIVE_INTERVAL}"),
+        "-i",
+        "id_ed25519",
+        "-p",
+        "55229",
+        "ubuntu@127.0.0.1",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect()
+}
+
+/// Create the multiplexing directory with owner-only access. `ControlPath` is
+/// relative to the guest working directory (`~/.kiln`), so this is where the
+/// socket lands.
+fn control_dir(home: &Path) -> Result<PathBuf> {
+    let dir = home.join(CONTROL_DIR);
+    fs::create_dir_all(&dir)?;
+    restrict(home, 0o700)?;
+    restrict(&dir, 0o700)?;
+    Ok(dir)
+}
+
+pub fn ssh() -> Result<Command> {
+    let home = root()?;
+    control_dir(&home)?;
+    let mut cmd = Command::new("/usr/bin/ssh");
+    cmd.current_dir(home).args(ssh_args("4"));
+    Ok(cmd)
+}
+
+/// A short, non-interactive probe: connect within two seconds and run a
+/// trivial command. It is the cheapest way to tell "guest is up" from
+/// "guest is still booting" without blocking the UI.
+fn probe_args() -> Vec<String> {
+    let mut args = ssh_args("2");
+    args.push("true".to_owned());
+    args
+}
+
+/// True only when SSH to the guest succeeds right now. Any failure (refused,
+/// timed out, host key not yet known) simply means "not ready".
+fn ready(home: &Path) -> bool {
+    let _ = control_dir(home);
+    Command::new("/usr/bin/ssh")
+        .current_dir(home)
+        .args(probe_args())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+/// Message for the already-running branch, kept pure so it can be tested.
+fn running_message(ready: bool) -> &'static str {
+    if ready {
+        "VM is running and ready"
+    } else {
+        "VM is running but still starting; refresh shortly"
+    }
+}
+/// Set an owner-only mode, tolerating a file the guest has not created yet.
+fn restrict(path: &Path, mode: u32) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    match fs::set_permissions(path, fs::Permissions::from_mode(mode)) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e).with_context(|| format!("Could not restrict {}", path.display())),
+    }
+}
+
+/// Clamp an optional numeric setting to `range`, falling back to `default`.
+fn bounded(value: Option<u64>, range: RangeInclusive<u32>, default: u32) -> u32 {
+    value
+        .and_then(|v| u32::try_from(v).ok())
+        .filter(|v| range.contains(v))
+        .unwrap_or(default)
+}
+
+/// Parse `vm.json`. Invalid numbers are dropped field by field, so one bad
+/// entry never discards a valid one. `memory` and `memoryMiB` are both MiB.
+fn parse_config(raw: &str) -> VmConfig {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(raw) else {
+        return VmConfig::default();
+    };
+    let number = |keys: &[&str]| {
+        keys.iter()
+            .find_map(|key| value.get(*key).and_then(serde_json::Value::as_u64))
+    };
+    VmConfig {
+        cpus: bounded(number(&["cpus", "vcpus"]), CPU_RANGE, DEFAULT_CPUS),
+        memory_mib: bounded(
+            number(&["memoryMiB", "memory"]),
+            MEMORY_RANGE,
+            DEFAULT_MEMORY_MIB,
+        ),
+    }
+}
+
+/// The config file is optional: a missing or unreadable file means defaults.
+fn load_config(home: &Path) -> VmConfig {
+    fs::read_to_string(home.join("vm.json"))
+        .map(|raw| parse_config(&raw))
+        .unwrap_or_default()
+}
+
+/// QEMU resource flags, always as separate arguments.
+fn resource_args(config: VmConfig) -> Vec<String> {
+    vec![
+        "-smp".to_string(),
+        config.cpus.to_string(),
+        "-m".to_string(),
+        config.memory_mib.to_string(),
+    ]
+}
+
+/// Parse a pid file, rejecting empty, malformed and non-positive values.
+fn parse_pid(text: &str) -> Option<u32> {
+    text.trim().parse::<u32>().ok().filter(|pid| *pid > 0)
+}
+
+/// A pid is only trusted while the process it names still exists.
+fn pid_alive(pid: u32, exists: impl Fn(u32) -> bool) -> bool {
+    pid > 0 && exists(pid)
+}
+
+fn process_exists(pid: u32) -> bool {
+    Command::new("/bin/kill")
+        .args(["-0", &pid.to_string()])
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+fn alive(pidfile: &Path) -> bool {
+    fs::read_to_string(pidfile)
+        .ok()
+        .as_deref()
+        .and_then(parse_pid)
+        .is_some_and(|pid| pid_alive(pid, process_exists))
+}
+
+/// The VM counts as running only when QMP answers and its pid is alive.
+fn running(home: &Path) -> bool {
+    std::os::unix::net::UnixStream::connect(home.join("qmp.sock")).is_ok()
+        && alive(&home.join("vm.pid"))
+}
+
+fn modified(path: &Path) -> Option<SystemTime> {
+    fs::metadata(path).and_then(|m| m.modified()).ok()
+}
+
+fn is_newer(candidate: &Path, reference: &Path) -> bool {
+    match (modified(candidate), modified(reference)) {
+        (Some(candidate), Some(reference)) => candidate > reference,
+        // Unknown timestamps are not evidence of freshness.
+        _ => true,
+    }
+}
+
+/// provision.sh is idempotent, but it still costs a process start. Skipping it
+/// is only safe when every artifact exists and the seed was built from the
+/// current key: the script rebuilds the seed whenever the public key is newer.
+fn provisioned(home: &Path) -> bool {
+    ["disk.qcow2", "ubuntu.img", "seed.iso", "id_ed25519"]
+        .iter()
+        .all(|name| home.join(name).exists())
+        && !is_newer(&home.join("id_ed25519.pub"), &home.join("seed.iso"))
+}
+
+pub fn start() -> Result<String> {
+    let home = root()?;
+    if !home.is_dir() {
+        fs::create_dir_all(&home)?;
+    }
+    restrict(&home, 0o700)?;
+    let bin = PathBuf::from("/opt/homebrew/bin/qemu-system-aarch64");
+    ensure!(bin.exists(), "Install QEMU with Homebrew for Docker mode");
+    if running(&home) {
+        return Ok(running_message(ready(&home)).into());
+    }
+    for stale in ["qmp.sock", "vm.pid"] {
+        let path = home.join(stale);
+        fs::remove_file(&path)
+            .or_else(|e| {
+                if e.kind() == std::io::ErrorKind::NotFound {
+                    Ok(())
+                } else {
+                    Err(e)
+                }
+            })
+            .with_context(|| format!("Could not remove stale {}", path.display()))?;
+    }
+    if !provisioned(&home) {
+        checked(
+            Command::new("/bin/bash").args(["-c", include_str!("../../runtime/provision.sh")]),
+        )?;
+    }
+    for name in ["disk.qcow2", "ubuntu.img"] {
+        ensure!(
+            home.join(name).exists(),
+            "Missing {} in {}. Re-run runtime/provision.sh to provision the Docker VM",
+            name,
+            home.display()
+        );
+    }
+    let resources = resource_args(load_config(&home));
+    checked(
+        Command::new(bin)
+            .current_dir(&home)
+            .args([
+                "-name",
+                "Kiln",
+                "-machine",
+                "virt,accel=hvf,highmem=off",
+                "-cpu",
+                "host",
+            ])
+            .args(&resources)
+            .args([
+                "-bios",
+                "/opt/homebrew/share/qemu/edk2-aarch64-code.fd",
+                "-drive",
+                "file=disk.qcow2,if=virtio,format=qcow2",
+                "-drive",
+                "file=seed.iso,if=virtio,format=raw,readonly=on",
+                "-nic",
+                "user,model=virtio-net-pci,hostfwd=tcp:127.0.0.1:55229-:22",
+                "-device",
+                "virtio-rng-pci",
+                "-display",
+                "none",
+                "-serial",
+                "file:boot.log",
+                "-qmp",
+                "unix:qmp.sock,server=on,wait=off",
+                "-pidfile",
+                "vm.pid",
+                "-daemonize",
+            ]),
+    )?;
+    for name in ["boot.log", "vm.pid"] {
+        restrict(&home.join(name), 0o600)?;
+    }
+    Ok("Starting Linux. First boot installs Docker and Compose. Refresh in a few minutes.".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn config_defaults_and_ranges() {
+        let default = VmConfig {
+            cpus: 2,
+            memory_mib: 2048,
+        };
+        assert_eq!(parse_config("{}"), default);
+        assert_eq!(parse_config("not json"), default);
+        assert_eq!(
+            parse_config(r#"{"cpus":4,"memoryMiB":4096}"#),
+            VmConfig {
+                cpus: 4,
+                memory_mib: 4096
+            }
+        );
+        assert_eq!(
+            parse_config(r#"{"vcpus":8,"memory":8192}"#),
+            VmConfig {
+                cpus: 8,
+                memory_mib: 8192
+            }
+        );
+        // Boundaries are inclusive.
+        assert_eq!(
+            parse_config(r#"{"cpus":1,"memoryMiB":1024}"#),
+            VmConfig {
+                cpus: 1,
+                memory_mib: 1024
+            }
+        );
+        // Out-of-range, wrong-typed and negative values fall back.
+        for raw in [
+            r#"{"cpus":0,"memoryMiB":1023}"#,
+            r#"{"cpus":9,"memoryMiB":8193}"#,
+            r#"{"cpus":"4","memoryMiB":null}"#,
+            r#"{"cpus":-2,"memoryMiB":-1}"#,
+        ] {
+            assert_eq!(parse_config(raw), default, "{raw}");
+        }
+        // One bad field never discards a valid one.
+        assert_eq!(
+            parse_config(r#"{"cpus":4,"memoryMiB":100}"#),
+            VmConfig {
+                cpus: 4,
+                memory_mib: 2048
+            }
+        );
+    }
+
+    #[test]
+    fn pid_liveness() {
+        assert_eq!(parse_pid("123\n"), Some(123));
+        assert_eq!(parse_pid(" 42 "), Some(42));
+        for bad in ["", "abc", "-1", "0", "1.5"] {
+            assert_eq!(parse_pid(bad), None, "{bad:?}");
+        }
+        assert!(pid_alive(7, |pid| pid == 7));
+        assert!(!pid_alive(7, |_| false));
+        assert!(!pid_alive(0, |_| true));
+    }
+
+    #[test]
+    fn resources_are_separate_arguments() {
+        assert_eq!(
+            resource_args(VmConfig {
+                cpus: 4,
+                memory_mib: 4096
+            }),
+            ["-smp", "4", "-m", "4096"]
+        );
+    }
+
+    #[test]
+    fn ssh_options_are_separate_arguments() {
+        let fast = probe_args();
+        assert!(fast
+            .windows(2)
+            .any(|pair| pair == ["-o", "ConnectTimeout=2"]));
+        assert!(fast.windows(2).any(|pair| pair == ["-o", "BatchMode=yes"]));
+        assert_eq!(fast.last().map(String::as_str), Some("true"));
+        assert!(fast.iter().any(|arg| arg == "ubuntu@127.0.0.1"));
+        // No option is ever folded into one shell-like string.
+        assert!(!fast.iter().any(|arg| arg.contains(' ')));
+        // Regular guest calls keep the longer connect timeout.
+        assert!(ssh_args("4").contains(&"ConnectTimeout=4".to_owned()));
+    }
+
+    #[test]
+    fn ssh_multiplexing_options_are_separate_arguments() {
+        for args in [ssh_args("4"), probe_args()] {
+            for option in [
+                "ControlMaster=auto",
+                "ControlPath=ssh/%C",
+                "ControlPersist=60",
+                "ServerAliveInterval=15",
+            ] {
+                assert!(
+                    args.windows(2).any(|pair| pair == ["-o", option]),
+                    "{option} is not a separate -o argument"
+                );
+            }
+            // The socket path stays short enough for a Unix socket.
+            let control = args
+                .iter()
+                .find(|arg| arg.starts_with("ControlPath="))
+                .expect("ControlPath is present");
+            assert!(control.len() < 104, "{control:?} is too long for a socket");
+            assert!(control.starts_with("ControlPath=ssh/"));
+        }
+    }
+
+    #[test]
+    fn ssh_arguments_never_form_a_shell_string() {
+        for arg in ssh_args("4") {
+            assert!(!arg.contains(char::is_whitespace), "{arg:?}");
+            assert!(
+                !arg.contains([';', '&', '|', '$', '`', '>', '<', '\'', '"']),
+                "{arg:?} carries shell syntax"
+            );
+        }
+    }
+
+    #[test]
+    fn readiness_messages() {
+        assert_eq!(running_message(true), "VM is running and ready");
+        assert_eq!(
+            running_message(false),
+            "VM is running but still starting; refresh shortly"
+        );
+    }
+}

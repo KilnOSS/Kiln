@@ -1,0 +1,334 @@
+import Foundation
+
+/// Small thread-safe counter so fetch closures can be captured by concurrent
+/// tasks without tripping strict-concurrency checks.
+final class Counter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value = 0
+
+    func increment() {
+        lock.lock()
+        defer { lock.unlock() }
+        value += 1
+    }
+
+    var count: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return value
+    }
+}
+
+@main struct InventoryTests {
+    @MainActor static func main() async {
+        let cache = Inventory()
+        let calls = Counter()
+        @Sendable func load(_ provider: Runtime, _ resource: Resource) async -> Reply {
+            await cache.load(provider, resource) {
+                calls.increment()
+                await Task.yield()
+                return Reply(items: [])
+            }
+        }
+        async let first = load(.apple, .containers)
+        async let second = load(.apple, .containers)
+        _ = await (first, second)
+        precondition(calls.count == 1)
+        _ = await load(.docker, .containers)
+        cache.invalidate(.apple)
+        _ = await load(.docker, .containers)
+        precondition(calls.count == 2)
+        let expired = Inventory(lifetime: .zero)
+        for _ in 0..<2 {
+            _ = await expired.load(.apple, .images) { calls.increment(); return Reply(items: []) }
+            _ = await cache.load(.apple, .images) { calls.increment(); return Reply(error: "offline") }
+        }
+        precondition(calls.count == 6)
+
+        // A fetch that outlives a tiny timeout returns a clear error promptly.
+        let timed = Counter()
+        let start = ContinuousClock.now
+        let timeoutReply = await Reply.withTimeout(.milliseconds(50)) {
+            timed.increment()
+            try? await Task.sleep(for: .seconds(5))
+            return Reply(items: [])
+        }
+        precondition(timed.count == 1)
+        precondition(timeoutReply.items == nil)
+        precondition(timeoutReply.error != nil, "timeout should surface an error")
+        precondition(start.duration(to: .now) < .seconds(2), "timeout should not wait for the fetch")
+
+        // A cancelled caller must not leave a stuck entry for later lookups.
+        let cancellable = Inventory()
+        let cancelledCalls = Counter()
+        let pending = Task {
+            await cancellable.load(.apple, .volumes) {
+                cancelledCalls.increment()
+                try? await Task.sleep(for: .milliseconds(100))
+                return Reply(items: [])
+            }
+        }
+        try? await Task.sleep(for: .milliseconds(10))
+        pending.cancel()
+        _ = await pending.value
+        _ = await cancellable.load(.apple, .volumes) {
+            cancelledCalls.increment()
+            return Reply(items: [])
+        }
+        precondition(cancelledCalls.count == 2, "cancelled entry should not be reused")
+
+        // Metrics distinguish a coalesced wait from a warm cache hit, and a
+        // successful reply is served from the cache without another fetch.
+        let metricsCache = Inventory()
+        let metricsCalls = Counter()
+        @Sendable func metricsLoad() async -> Reply {
+            await metricsCache.load(.apple, .containers) {
+                metricsCalls.increment()
+                await Task.yield()
+                return Reply(items: [])
+            }
+        }
+        async let metricsFirst = metricsLoad()
+        async let metricsSecond = metricsLoad()
+        _ = await (metricsFirst, metricsSecond)
+        precondition(metricsCalls.count == 1)
+        var metrics = metricsCache.metrics
+        precondition(metrics.requests == 1)
+        precondition(metrics.coalescedWaits == 1)
+        precondition(metrics.cacheHits == 0)
+        _ = await metricsLoad()
+        metrics = metricsCache.metrics
+        precondition(metricsCalls.count == 1, "warm hits must not fetch again")
+        precondition(metrics.cacheHits == 1)
+        precondition(metrics.failures == 0)
+
+        // The cache lifetime is configurable; zero expires immediately while a
+        // long lifetime keeps serving the same reply.
+        let expiryCache = Inventory(lifetime: .zero)
+        let expiryCalls = Counter()
+        for _ in 0..<2 {
+            _ = await expiryCache.load(.apple, .images) {
+                expiryCalls.increment()
+                return Reply(items: [])
+            }
+        }
+        precondition(expiryCalls.count == 2, "zero lifetime should not cache")
+        precondition(expiryCache.metrics.requests == 2)
+        precondition(expiryCache.metrics.cacheHits == 0)
+
+        let longCache = Inventory(lifetime: .seconds(60))
+        let longCalls = Counter()
+        for _ in 0..<2 {
+            _ = await longCache.load(.apple, .images) {
+                longCalls.increment()
+                return Reply(items: [])
+            }
+        }
+        precondition(longCalls.count == 1, "long lifetime should cache")
+
+        // The entry cap evicts the least recently used completed key. A hit
+        // refreshes recency, so the untouched key goes first.
+        let bounded = Inventory(lifetime: .seconds(60), capacity: 2)
+        let boundedCalls = Counter()
+        @Sendable func boundedLoad(_ resource: Resource) async -> Reply {
+            await bounded.load(.apple, resource) {
+                boundedCalls.increment()
+                return Reply(items: [])
+            }
+        }
+        _ = await boundedLoad(.containers)
+        _ = await boundedLoad(.images)
+        _ = await boundedLoad(.containers) // hit: images is now least recent
+        precondition(bounded.metrics.cacheHits == 1)
+        _ = await boundedLoad(.volumes) // evicts images
+        var boundedMetrics = bounded.metrics
+        precondition(boundedMetrics.cacheSize == 2)
+        precondition(boundedMetrics.evictions == 1)
+        _ = await boundedLoad(.images) // evicted, so it fetches again
+        precondition(boundedCalls.count == 4)
+        _ = await boundedLoad(.volumes) // still cached
+        _ = await boundedLoad(.images) // still cached
+        precondition(boundedCalls.count == 4)
+        boundedMetrics = bounded.metrics
+        precondition(boundedMetrics.cacheHits == 3)
+
+        // Expired entries are swept on the next load instead of surviving
+        // until the same key is requested again.
+        let sweeping = Inventory(lifetime: .zero)
+        let sweepCalls = Counter()
+        _ = await sweeping.load(.apple, .containers) {
+            sweepCalls.increment()
+            return Reply(items: [])
+        }
+        precondition(sweeping.metrics.cacheSize == 0, "zero lifetime must not retain")
+        _ = await sweeping.load(.apple, .images) {
+            sweepCalls.increment()
+            return Reply(items: [])
+        }
+        precondition(sweeping.metrics.cacheSize == 0)
+        precondition(sweepCalls.count == 2)
+        let shortLived = Inventory(lifetime: .milliseconds(1))
+        _ = await shortLived.load(.apple, .networks) { Reply(items: []) }
+        precondition(shortLived.metrics.cacheSize == 1)
+        try? await Task.sleep(for: .milliseconds(20))
+        _ = await shortLived.load(.docker, .networks) { Reply(items: []) }
+        precondition(shortLived.metrics.cacheSize == 1, "expired entry should be swept")
+
+        // Invalidation drops cached entries so the next lookup fetches again.
+        let invalidationCache = Inventory()
+        let invalidationCalls = Counter()
+        for _ in 0..<2 {
+            _ = await invalidationCache.load(.apple, .volumes) {
+                invalidationCalls.increment()
+                return Reply(items: [])
+            }
+        }
+        precondition(invalidationCalls.count == 1)
+        invalidationCache.invalidate(.apple)
+        _ = await invalidationCache.load(.apple, .volumes) {
+            invalidationCalls.increment()
+            return Reply(items: [])
+        }
+        precondition(invalidationCalls.count == 2)
+        precondition(invalidationCache.metrics.requests == 2)
+        precondition(invalidationCache.metrics.cacheHits == 1)
+
+        // A timed-out fetch is recorded as both a timeout and a failure, and
+        // is not cached.
+        let timeoutCache = Inventory()
+        let timeoutCalls = Counter()
+        let timeoutResult = await timeoutCache.load(.apple, .networks) {
+            timeoutCalls.increment()
+            return await Reply.withTimeout(.milliseconds(50)) {
+                try? await Task.sleep(for: .seconds(5))
+                return Reply(items: [])
+            }
+        }
+        precondition(timeoutCalls.count == 1)
+        precondition(timeoutResult.isTimeout)
+        let timeoutMetrics = timeoutCache.metrics
+        precondition(timeoutMetrics.requests == 1)
+        precondition(timeoutMetrics.timeouts == 1)
+        precondition(timeoutMetrics.failures == 1)
+        _ = await timeoutCache.load(.apple, .networks) {
+            timeoutCalls.increment()
+            return Reply(items: [])
+        }
+        precondition(timeoutCalls.count == 2, "timed-out entries must not be cached")
+
+        // Ordinary errors count as failures, not timeouts.
+        let failureCache = Inventory()
+        _ = await failureCache.load(.docker, .images) { Reply(error: "offline") }
+        let failureMetrics = failureCache.metrics
+        precondition(failureMetrics.failures == 1)
+        precondition(failureMetrics.timeouts == 0)
+        precondition(failureMetrics.cacheSize == 0, "failed entries must not be retained")
+
+        // One cancelled waiter must not kill work another caller is awaiting.
+        let shared = Inventory()
+        let sharedCalls = Counter()
+        let sharedCancelled = Counter()
+        let firstWaiter = Task {
+            await shared.load(.apple, .containers) {
+                sharedCalls.increment()
+                do { try await Task.sleep(for: .milliseconds(200)) }
+                catch { sharedCancelled.increment(); return Reply(error: Reply.cancelledMessage) }
+                return Reply(items: [])
+            }
+        }
+        try? await Task.sleep(for: .milliseconds(20))
+        let secondWaiter = Task {
+            await shared.load(.apple, .containers) {
+                sharedCalls.increment()
+                return Reply(items: [])
+            }
+        }
+        try? await Task.sleep(for: .milliseconds(20))
+        firstWaiter.cancel()
+        _ = await firstWaiter.value
+        let secondReply = await secondWaiter.value
+        precondition(sharedCalls.count == 1, "shared fetch should run once")
+        precondition(sharedCancelled.count == 0, "one cancelled waiter must not cancel shared work")
+        precondition(secondReply.items != nil, "remaining waiter should get the result")
+        precondition(shared.metrics.coalescedWaits == 1, "second caller should be counted as a waiter")
+        precondition(shared.metrics.cacheSize == 1, "completed shared entry should be cached")
+
+        // When every waiter is gone the shared entry is cancelled and removed.
+        let abandoned = Inventory()
+        let abandonedCalls = Counter()
+        let abandonedCancelled = Counter()
+        let abandonedStart = ContinuousClock.now
+        let firstAbandon = Task {
+            await abandoned.load(.apple, .images) {
+                abandonedCalls.increment()
+                do { try await Task.sleep(for: .seconds(5)) }
+                catch { abandonedCancelled.increment(); return Reply(error: Reply.cancelledMessage) }
+                return Reply(items: [])
+            }
+        }
+        try? await Task.sleep(for: .milliseconds(20))
+        let secondAbandon = Task {
+            await abandoned.load(.apple, .images) {
+                abandonedCalls.increment()
+                return Reply(items: [])
+            }
+        }
+        try? await Task.sleep(for: .milliseconds(20))
+        firstAbandon.cancel()
+        secondAbandon.cancel()
+        _ = await firstAbandon.value
+        _ = await secondAbandon.value
+        precondition(abandonedCalls.count == 1, "coalesced waiters must share one fetch")
+        precondition(abandonedCancelled.count == 1, "last waiter leaving should cancel the fetch")
+        precondition(abandonedStart.duration(to: .now) < .seconds(2),
+                     "cancelled shared work should return promptly")
+        precondition(abandoned.metrics.cacheSize == 0, "abandoned entry should be removed")
+        _ = await abandoned.load(.apple, .images) {
+            abandonedCalls.increment()
+            return Reply(items: [])
+        }
+        precondition(abandonedCalls.count == 2, "cancelled entry must not be reused")
+
+        // Per-action budgets: short by default, long when a call opts in, and
+        // a long budget still lets a quick operation finish.
+        precondition(Reply.listingTimeout == .seconds(30))
+        precondition(Reply.actionTimeout == .seconds(600))
+        let quick = await Reply.withTimeout(Reply.actionTimeout) { Reply(items: []) }
+        precondition(quick.items != nil)
+
+        // Decoded output is retained only up to the cap, keeping its tail.
+        let longText = String(repeating: "a", count: Reply.outputLimit) + "TAIL"
+        let longJSON = Data(#"{"output":"\#(longText)","items":[]}"#.utf8)
+        do {
+            let capped = try JSONDecoder().decode(Reply.self, from: longJSON)
+            precondition(capped.output?.count == Reply.outputLimit)
+            precondition(capped.output?.hasSuffix("TAIL") == true)
+            precondition(capped.items?.isEmpty == true)
+        } catch {
+            preconditionFailure("capped reply should decode: \(error)")
+        }
+        let shortJSON = Data(#"{"output":"short","items":[]}"#.utf8)
+        let shortReply = try? JSONDecoder().decode(Reply.self, from: shortJSON)
+        precondition(shortReply?.output == "short")
+        precondition(shortReply?.items?.isEmpty == true)
+
+        guard CommandLine.arguments.contains("--apple") else { return }
+        for cached in [false, true] {
+            cache.invalidate(.apple)
+            let requests = Counter()
+            let start = ContinuousClock.now
+            for _ in 0..<10 {
+                for resource in [Resource.containers, .images] {
+                    if !cached { cache.invalidate(.apple) }
+                    let reply = await cache.load(.apple, resource) {
+                        requests.increment()
+                        return await Reply.request(.apple, [resource.rawValue])
+                    }
+                    precondition(reply.items != nil, reply.error ?? "No inventory")
+                }
+            }
+            print("20 lookups, \(requests.count) engine requests, \(start.duration(to: .now))")
+            precondition(requests.count == (cached ? 2 : 20))
+        }
+    }
+}

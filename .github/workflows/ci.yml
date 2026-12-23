@@ -1,0 +1,65 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build and test
+    # Apple Silicon runner. The app is only supported on Apple Silicon.
+    runs-on: macos-14
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: engine
+
+      - name: Format
+        working-directory: engine
+        run: cargo fmt --check
+
+      - name: Test engine
+        working-directory: engine
+        run: cargo test --locked
+
+      - name: Lint engine
+        working-directory: engine
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+      - name: Build app
+        run: ./build.sh
+
+      - name: Verify signature
+        run: codesign --verify --deep --strict .build/Kiln.app
+
+      - name: Test Swift inventory
+        run: |
+          swiftc -O -parse-as-library app/Sources/Inventory.swift app/Tests/InventoryTests.swift -o .build/inventory-tests
+          .build/inventory-tests
+
+      - name: Package app
+        run: ditto -c -k --keepParent .build/Kiln.app .build/Kiln.zip
+
+      - name: Upload app
+        uses: actions/upload-artifact@v4
+        with:
+          name: Kiln-app
+          path: .build/Kiln.zip
+          if-no-files-found: error

@@ -1,0 +1,109 @@
+import SwiftUI
+struct WorkspaceActions {
+    var refresh: () -> Void
+    var newItem: () -> Void
+    var stopRuntime: () -> Void
+    var storage: () -> Void
+    var startRuntime: () -> Void
+    var select: (Resource) -> Void
+    var toggleSidebar: () -> Void
+    var deleteSelection: () -> Void
+    var statsForSelection: () -> Void
+    var compose: () -> Void
+    var selectedItem: Item?
+    var selectedContainer: Item?
+    var sidebarVisible: Bool
+    var runtime: Runtime
+}
+
+private struct WorkspaceActionsKey: FocusedValueKey {
+    typealias Value = WorkspaceActions
+}
+
+extension FocusedValues {
+    var workspaceActions: WorkspaceActions? {
+        get { self[WorkspaceActionsKey.self] }
+        set { self[WorkspaceActionsKey.self] = newValue }
+    }
+}
+
+struct WorkspaceCommands: Commands {
+    @FocusedValue(\.workspaceActions) private var actions
+
+    /// Kept local to avoid a second definition of `Resource.shortcut` in
+    /// Inventory.swift.
+    private func shortcut(for page: Resource) -> KeyEquivalent {
+        switch page {
+        case .containers: "1"
+        case .images: "2"
+        case .volumes: "3"
+        case .networks: "4"
+        }
+    }
+
+    var body: some Commands {
+        // File > New… owns ⌘N. "replacing" avoids stacking on the system item.
+        CommandGroup(replacing: .newItem) {
+            Button("New…") { actions?.newItem() }
+                .keyboardShortcut("n")
+                .disabled(actions == nil)
+        }
+
+        // Edit > Delete Selected… makes the existing ⌘⌫ path discoverable.
+        CommandGroup(after: .pasteboard) {
+            Divider()
+            Button("Delete Selected…") { actions?.deleteSelection() }
+                .keyboardShortcut(.delete, modifiers: .command)
+                .disabled(actions?.selectedItem == nil)
+        }
+
+        // View > resource pages and sidebar.
+        CommandGroup(after: .sidebar) {
+            Divider()
+            ForEach(Resource.allCases) { page in
+                Button(page.rawValue.capitalized) { actions?.select(page) }
+                    .keyboardShortcut(shortcut(for: page), modifiers: .command)
+                    .disabled(actions == nil)
+            }
+            Divider()
+            Button(actions?.sidebarVisible == true ? "Hide Sidebar" : "Show Sidebar") {
+                actions?.toggleSidebar()
+            }
+            .keyboardShortcut("s", modifiers: [.command, .control])
+            .disabled(actions == nil)
+        }
+
+        // Runtime and workspace actions live in their own menu so File stays
+        // conventional.
+        CommandMenu("Kiln") {
+            Button("Refresh") { actions?.refresh() }
+                .keyboardShortcut("r")
+                .disabled(actions == nil)
+            Button("Storage Usage") { actions?.storage() }
+                .keyboardShortcut("d", modifiers: [.command, .shift])
+                .disabled(actions == nil)
+            Divider()
+            Button("Start Runtime") { actions?.startRuntime() }
+                .disabled(actions == nil)
+            Button("Stop Runtime…") { actions?.stopRuntime() }
+                .disabled(actions == nil)
+            Divider()
+            Button("Live Resource Usage…") { actions?.statsForSelection() }
+                .disabled(actions?.selectedContainer == nil)
+            Button("Docker Compose…") { actions?.compose() }
+                .disabled(actions?.runtime != .docker)
+        }
+    }
+}
+
+// MARK: - Glass modifiers
+
+@main struct Kiln: App {
+    var body: some Scene {
+        Window("Kiln", id: "kiln") {
+            Workspace().frame(minWidth: 840, minHeight: 480)
+        }.defaultSize(width: 1040, height: 650)
+            .windowResizability(.contentMinSize)
+            .commands { WorkspaceCommands() }
+    }
+}

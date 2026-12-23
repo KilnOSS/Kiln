@@ -1,0 +1,104 @@
+#!/bin/bash
+# Create a private, persistent ARM guest; no global Docker context changes.
+set -euo pipefail
+umask 077
+mkdir -p "$HOME/.kiln"
+cd "$HOME/.kiln"
+
+# A disk without its backing image cannot boot; qemu-img would only report it cryptically.
+if [[ -f disk.qcow2 && ! -f ubuntu.img ]]; then
+  echo "error: $PWD/disk.qcow2 exists but its backing image $PWD/ubuntu.img is missing." >&2
+  echo "Remove disk.qcow2 to reprovision from scratch, or restore ubuntu.img beside it." >&2
+  exit 1
+fi
+
+if [[ ! -f disk.qcow2 ]]; then
+  if ! command -v qemu-img >/dev/null 2>&1; then
+    echo "error: qemu-img is required to create the guest disk. Install QEMU (for example: brew install qemu) and retry." >&2
+    exit 1
+  fi
+  url=https://cloud-images.ubuntu.com/noble/current
+  image=noble-server-cloudimg-arm64.img
+  if [[ ! -f ubuntu.img ]]; then
+    if ! command -v curl >/dev/null 2>&1; then
+      echo "error: curl is required to download the Ubuntu image. Install curl and retry." >&2
+      exit 1
+    fi
+    hash=$(curl -fsSL "$url/SHA256SUMS" | awk -v name="*$image" '$2==name {print $1}')
+    if [[ ${#hash} != 64 ]]; then
+      echo "error: could not read a valid SHA256 for $image from $url/SHA256SUMS." >&2
+      exit 1
+    fi
+    part=$(mktemp ubuntu.part.XXXXXX)
+    trap 'rm -f "$part"' EXIT
+    curl -fsSL --retry 3 "$url/$image" -o "$part"
+    echo "$hash  $part" | shasum -a 256 -c -
+    mv "$part" ubuntu.img
+    trap - EXIT
+  fi
+  qemu-img create -f qcow2 -F qcow2 -b "$PWD/ubuntu.img" disk.qcow2 32G
+fi
+if [[ ! -f id_ed25519 ]]; then
+  ssh-keygen -q -t ed25519 -f id_ed25519 -N '' -C kiln
+fi
+# Rebuild the seed when it is missing or older than the public key, so a rotated key is not stale.
+if [[ ! -f seed.iso || ( -f id_ed25519.pub && id_ed25519.pub -nt seed.iso ) ]]; then
+  mkdir -p seed
+  printf 'instance-id: kiln-1\nlocal-hostname: kiln\n' >seed/meta-data
+  cat >seed/user-data <<CLOUD
+#cloud-config
+ssh_pwauth: false
+ssh_authorized_keys:
+  - $(cat id_ed25519.pub)
+CLOUD
+  # The public key above is expanded by the host; keep this part literal so the
+  # guest shell syntax (quotes, $, ${}) reaches cloud-init unchanged.
+  cat >>seed/user-data <<'CLOUD'
+apt:
+  primary:
+    - arches: [default]
+      uri: https://ports.ubuntu.com/ubuntu-ports
+  security:
+    - arches: [default]
+      uri: https://ports.ubuntu.com/ubuntu-ports
+  # Retry transient failures instead of failing the whole first boot.
+  conf: |
+    Acquire::Retries "5";
+    Acquire::http::Timeout "30";
+    Acquire::https::Timeout "30";
+    Acquire::http::Pipeline-Depth "0";
+package_update: true
+packages: [docker.io, docker-compose-v2]
+# Silence background refreshers before packages install so first boot is shorter.
+bootcmd:
+  - systemctl mask --now snapd.refresh.timer snapd.refresh.service unattended-upgrades.service apt-daily.timer apt-daily-upgrade.timer || true
+runcmd:
+  # Write daemon config only if absent, so guest data and a user's edits survive.
+  - |
+    set -eu
+    install -d -m 0755 /etc/docker
+    wrote=
+    if [ ! -e /etc/docker/daemon.json ]; then
+      pool=
+      # A default pool only affects new networks; skip it if Docker already has state.
+      if [ ! -d /var/lib/docker ]; then
+        pool='"default-address-pools": [{"base": "10.201.0.0/16", "size": 24}],'
+      fi
+      printf '{\n  %s"log-driver": "json-file",\n  "log-opts": {"max-size": "10m", "max-file": "3"}\n}\n' "$pool" >/etc/docker/daemon.json
+      wrote=1
+    fi
+    # Enable socket and service together so activation and startup agree.
+    systemctl enable --now docker.socket docker
+    if [ -n "${wrote:-}" ]; then
+      systemctl restart docker
+    fi
+  - [touch, /var/lib/kiln-ready]
+CLOUD
+  # Build beside the destination (same filesystem) so replacing an old seed is atomic.
+  seed_tmp=$(mktemp -d seed.tmp.XXXXXX)
+  trap 'rm -rf "$seed_tmp"' EXIT
+  hdiutil makehybrid -quiet -o "$seed_tmp/seed.iso" seed -iso -joliet -default-volume-name cidata
+  mv "$seed_tmp/seed.iso" seed.iso
+  rm -rf "$seed_tmp"
+  trap - EXIT
+fi

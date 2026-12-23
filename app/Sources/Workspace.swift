@@ -1,0 +1,403 @@
+import SwiftUI
+import AppKit
+import UniformTypeIdentifiers
+@MainActor
+struct Workspace: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.accessibilityDifferentiateWithoutColor) private var differentiateWithoutColor
+    @State private var inventory = Inventory()
+    @State private var profile = "balanced"
+    @State private var folder = ""
+    @State private var network = ""
+    @State private var volume = ""
+    private func reload() {
+        inventory.invalidate(runtime)
+        refresh = UUID()
+    }
+    @SceneStorage("kiln.runtime") private var runtime = Runtime.apple
+    @SceneStorage("kiln.resource") private var resource = Resource.containers
+    @SceneStorage("kiln.sortColumn") private var sortColumn = "name"
+    @SceneStorage("kiln.sortAscending") private var sortAscending = true
+    @SceneStorage("kiln.sidebar") private var sidebarVisible = true
+    @State private var query = ""
+    @State private var refresh = UUID()
+    @State private var snapshot: Reply?
+    /// Derived table rows. Rebuilt only when snapshot, query or sort changes, so
+    /// unrelated state (busy, sheets, message) never re-filters or re-sorts.
+    @State private var rows: [Row] = []
+    @State private var busy = false
+    @State private var message = ""
+    @State private var title = ""
+    @State private var showResult = false
+    @State private var showRun = false
+    @State private var port = ""
+    @State private var showCreate = false
+    @State private var showCompose = false
+    @State private var confirmStop = false
+    @State private var confirmDelete = false
+    @State private var removal: RemovalRequest?
+    @State private var selected: Item?
+    @State private var selection: Item.ID?
+    @State private var statsTarget: Item?
+    @FocusState private var focused: WorkspaceField?
+    @State private var image = ""
+    @State private var name = ""
+    @State private var command = ""
+    @State private var composeFile = ""
+    @State private var project = ""
+
+    /// The single place that derives rows. Every mutation of its inputs must call
+    /// this: snapshot assignment, query, sortColumn and sortAscending.
+    private func rebuildRows() {
+        let all = (snapshot?.items ?? []).map(Row.init)
+        let filtered = query.isEmpty ? all : all.filter { $0.matches(query) }
+        rows = filtered.sorted(using: sortOrder)
+    }
+
+    private var sortOrder: [KeyPathComparator<Row>] {
+        let keyPath: KeyPath<Row, String> = switch sortColumn {
+        case "source": \.source
+        case "detail": \.detail
+        default: \.name
+        }
+        return [KeyPathComparator(keyPath, order: sortAscending ? .forward : .reverse)]
+    }
+
+    private var sortBinding: Binding<[KeyPathComparator<Row>]> {
+        Binding {
+            sortOrder
+        } set: { comparators in
+            guard let first = comparators.first else { return }
+            let path = first.keyPath
+            let name: PartialKeyPath<Row> = \Row.name
+            let source: PartialKeyPath<Row> = \Row.source
+            let detail: PartialKeyPath<Row> = \Row.detail
+            if path == name { sortColumn = "name" }
+            else if path == source { sortColumn = "source" }
+            else if path == detail { sortColumn = "detail" }
+            sortAscending = first.order == .forward
+        }
+    }
+
+    /// `NavigationSplitViewVisibility` is not `RawRepresentable`, so it cannot
+    /// be stored by `@SceneStorage` directly; persist the boolean instead.
+    private var columnVisibility: Binding<NavigationSplitViewVisibility> {
+        Binding {
+            sidebarVisible ? .all : .detailOnly
+        } set: { visibility in
+            sidebarVisible = visibility != .detailOnly
+        }
+    }
+
+    var body: some View {
+        NavigationSplitView(columnVisibility: columnVisibility) {
+            Sidebar(
+                resource: $resource,
+                runtime: $runtime,
+                snapshot: snapshot,
+                busy: busy,
+                onStorage: { act("Storage", ["disk"]) },
+                onStart: { act("Start", ["boot"]) },
+                onStop: { confirmStop = true }
+            )
+        } detail: {
+            content
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .navigationTitle(resource.rawValue.capitalized)
+                .navigationSubtitle(runtime.title)
+                .searchable(text: $query, prompt: "Filter " + resource.rawValue)
+                .toolbar {
+                    WorkspaceToolbar(
+                        busy: busy,
+                        resource: resource,
+                        runtime: runtime,
+                        hasSnapshot: snapshot?.items != nil,
+                        reduceMotion: reduceMotion,
+                        onUsage: { act("Running containers", ["usage"]) },
+                        onRefresh: { reload() },
+                        onCompose: { pickCompose() },
+                        onNew: { newItem() }
+                    )
+                }
+        }
+        .confirmationDialog("Stop " + runtime.title + " and interrupt its workloads?", isPresented: $confirmStop, titleVisibility: .visible) {
+            Button("Stop runtime", role: .destructive) { act("Stop", ["shutdown"]) }
+        }
+        .confirmationDialog(
+            "Remove \(removal?.item.name ?? "resource")?",
+            isPresented: $confirmDelete,
+            titleVisibility: .visible,
+            presenting: removal
+        ) { request in
+            Button(request.actionTitle, role: .destructive) { remove(request) }
+        } message: { request in
+            Text(request.message)
+        }
+        .sheet(isPresented: $showResult) {
+            ResultSheet(
+                title: title,
+                message: message,
+                command: $command,
+                selected: selected,
+                busy: busy,
+                isPresented: $showResult,
+                focused: $focused,
+                onExec: {
+                    if !busy && !command.isEmpty, let selected {
+                        act(title, ["exec", selected.key, command])
+                    }
+                },
+                onCopy: { copyResult() }
+            )
+        }
+        .sheet(isPresented: $showCreate) {
+            CreateSheet(
+                resource: resource,
+                name: $name,
+                isPresented: $showCreate,
+                focused: $focused,
+                onCreate: { create() }
+            )
+        }
+        .sheet(isPresented: $showRun) {
+            RunSheet(
+                runtime: runtime,
+                image: $image,
+                name: $name,
+                command: $command,
+                port: $port,
+                network: $network,
+                volume: $volume,
+                folder: $folder,
+                profile: $profile,
+                isPresented: $showRun,
+                focused: $focused,
+                onPull: {
+                    showRun = false
+                    act("Pull", ["pull", image])
+                },
+                onRun: {
+                    showRun = false
+                    let args = runtime == .apple ? ["launch", name, image, profile, port, network, volume, folder] : ["run", name, image]
+                    act("Run", args + (command.isEmpty ? [] : ["sh", "-c", command]))
+                }
+            )
+        }
+        .sheet(isPresented: $showCompose) {
+            ComposeSheet(
+                composeFile: composeFile,
+                project: $project,
+                isPresented: $showCompose,
+                focused: $focused,
+                onAction: { runCompose($0) }
+            )
+        }
+        .sheet(item: $statsTarget) { item in
+            LiveStats(runtime: runtime, item: item)
+        }
+        .focusedSceneValue(\.workspaceActions, WorkspaceActions(
+            refresh: { reload() },
+            newItem: { newItem() },
+            stopRuntime: { confirmStop = true },
+            storage: { act("Storage", ["disk"]) },
+            startRuntime: { act("Start", ["boot"]) },
+            select: { page in resource = page },
+            toggleSidebar: { sidebarVisible.toggle() },
+            deleteSelection: { deleteSelected() },
+            statsForSelection: {
+                if resource == .containers,
+                   let item = rows.first(where: { $0.id == selection })?.item { statsTarget = item }
+            },
+            compose: { pickCompose() },
+            selectedItem: rows.first(where: { $0.id == selection })?.item,
+            selectedContainer: resource == .containers ? rows.first(where: { $0.id == selection })?.item : nil,
+            sidebarVisible: sidebarVisible,
+            runtime: runtime
+        ))
+        .onChange(of: query) { rebuildRows() }
+        .onChange(of: sortColumn) { rebuildRows() }
+        .onChange(of: sortAscending) { rebuildRows() }
+        .onChange(of: resource) { query = ""; snapshot = nil; rows = [] }
+        .onChange(of: runtime) { query = ""; snapshot = nil; rows = [] }
+        .task(id: runtime.rawValue + resource.rawValue + refresh.uuidString) {
+            let provider = runtime, section = resource
+            let reply = await inventory.load(provider, section) {
+                await Reply.request(provider, [section.rawValue])
+            }
+            if !Task.isCancelled {
+                snapshot = reply
+                rebuildRows()
+            }
+        }
+    }
+
+    @ViewBuilder private var content: some View {
+        if let snapshot {
+            if let error = snapshot.error {
+                RuntimeErrorView(
+                    runtime: runtime,
+                    error: error,
+                    busy: busy,
+                    reduceTransparency: reduceTransparency,
+                    onRetry: { reload() },
+                    onStart: { act("Start", ["boot"]) }
+                )
+            } else if rows.isEmpty {
+                EmptyStateView(
+                    resource: resource,
+                    query: query,
+                    busy: busy,
+                    onNew: { newItem() },
+                    onClear: { query = "" }
+                )
+            } else {
+                ResourceTable(
+                    rows: rows,
+                    resource: resource,
+                    selection: $selection,
+                    sortOrder: sortBinding,
+                    busy: busy,
+                    differentiateWithoutColor: differentiateWithoutColor,
+                    onDelete: { deleteSelected() },
+                    onRunImage: { row in prepareRun(runtime == .apple ? row.name : row.item.key) },
+                    onPrimary: { row in
+                        guard resource == .containers else { return }
+                        if row.running { console(row.item) }
+                        else { act("Logs", ["logs", row.item.key]) }
+                    },
+                    rowMenu: { row in rowActions(row) },
+                    contextMenu: { row in contextActions(row) }
+                )
+            }
+        } else {
+            LoadingView(resource: resource, reduceMotion: reduceMotion)
+        }
+    }
+
+    @ViewBuilder private func rowActions(_ row: Row) -> some View {
+        let item = row.item
+        let running = row.running
+        Button(running ? "Stop" : "Start") { act(item.name, [running ? "stop" : "start", item.key]) }
+        if running {
+            ForEach(row.portLinks) { link in
+                Link("Open localhost:\(link.port)", destination: link.url)
+            }
+            Button("Restart") { act(item.name, ["restart", item.key]) }
+            Button("Run shell command…") { console(item) }
+            Button("Live resource usage…") { statsTarget = item }
+        }
+        Divider()
+        Button("Logs") { act("Logs", ["logs", item.key]) }
+        Button("Inspect") { act("Inspect", ["inspect", item.key]) }
+        Button("Copy ID") {
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(item.key, forType: .string)
+        }
+        Divider()
+        Button("Remove…", role: .destructive) {
+            removal = RemovalRequest(item: item, resource: resource)
+            confirmDelete = true
+        }
+    }
+
+    @ViewBuilder private func contextActions(_ row: Row) -> some View {
+        if resource == .containers {
+            rowActions(row)
+        } else {
+            if resource == .images {
+                Button("Run") { prepareRun(runtime == .apple ? row.name : row.item.key) }
+                Divider()
+            }
+            Button("Remove…", role: .destructive) {
+                removal = RemovalRequest(item: row.item, resource: resource)
+                confirmDelete = true
+            }
+        }
+    }
+
+    private func newItem() {
+        if resource == .networks || resource == .volumes {
+            name = ""
+            showCreate = true
+        } else { prepareRun() }
+    }
+
+    private func deleteSelected() {
+        guard let row = rows.first(where: { $0.id == selection }) else { return }
+        removal = RemovalRequest(item: row.item, resource: resource)
+        confirmDelete = true
+    }
+
+    private func create() {
+        guard !name.isEmpty else { return }
+        showCreate = false
+        act("Create", [resource == .networks ? "create-network" : "create-volume", name])
+    }
+
+    private func prepareRun(_ ref: String = "") {
+        folder = ""; network = ""; volume = ""
+        image = ref; name = ""; command = ""; port = ""; showRun = true
+    }
+
+    private func pickCompose() {
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [.yaml]
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        composeFile = url.path; project = ""; showCompose = true
+    }
+
+    private func runCompose(_ action: String) {
+        guard !project.isEmpty else { return }
+        showCompose = false
+        act("Compose", ["compose", composeFile, project, action])
+    }
+
+    private func console(_ item: Item) {
+        selected = item; command = ""; message = ""; title = item.name; showResult = true
+    }
+
+    private func copyResult() {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(message, forType: .string)
+    }
+
+    private func remove(_ request: RemovalRequest) {
+        act("Remove " + request.item.name, ["delete", request.kind, request.item.key])
+    }
+
+    private func act(_ caption: String, _ args: [String]) {
+        guard !busy else { return }
+        busy = true
+        AccessibilityNotification.Announcement("Working").post()
+        let provider = runtime
+        let shell = args.first == "exec"
+        if !shell { selected = nil }
+        Task {
+            let reply = await Reply.request(provider, args)
+            busy = false
+            if shell {
+                message += "$ " + command + "\n" + (reply.error ?? reply.output ?? "") + "\n"
+                command = ""
+                AccessibilityNotification.Announcement(
+                    String((reply.error ?? reply.output ?? "Done").suffix(280))
+                ).post()
+            } else if reply.error != nil || ["logs", "inspect", "stats", "usage", "disk", "compose", "boot"].contains(args[0]) {
+                title = caption
+                message = reply.error ?? reply.output ?? ""
+                if message.isEmpty { message = args[0] == "boot" ? "Runtime started" : "No output" }
+                showResult = true
+                AccessibilityNotification.Announcement("\(caption) finished").post()
+            }
+            let readOnly = ["logs", "stats", "usage", "disk", "inspect"].contains(args[0])
+                || (args[0] == "compose" && ["ps", "config"].contains(args.last ?? ""))
+            if !readOnly {
+                inventory.invalidate(provider)
+                if runtime == provider { refresh = UUID() }
+            }
+        }
+    }
+}
+
+// MARK: - Sidebar
+

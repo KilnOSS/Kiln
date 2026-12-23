@@ -1,0 +1,143 @@
+# Kiln
+
+[![Platform](https://img.shields.io/badge/platform-Apple%20Silicon-black?logo=apple&logoColor=white)](#requirements)
+[![macOS](https://img.shields.io/badge/macOS-14%2B-blue?logo=apple&logoColor=white)](#requirements)
+[![SwiftUI](https://img.shields.io/badge/UI-SwiftUI-F05138?logo=swift&logoColor=white)](#architecture)
+[![Rust](https://img.shields.io/badge/engine-Rust-000000?logo=rust&logoColor=white)](#architecture)
+[![License](https://img.shields.io/badge/license-GPL--3.0-blue)](LICENSE)
+[![Status](https://img.shields.io/badge/status-pre--release-orange)](#current-limitations)
+
+[![CI](https://img.shields.io/badge/CI-GitHub%20Actions-2088FF?logo=githubactions&logoColor=white)](.github/workflows/ci.yml)
+[![Runtime](https://img.shields.io/badge/default%20runtime-Apple%20Container-black?logo=apple&logoColor=white)](#providers)
+
+<!-- Once a GitHub remote exists, swap the static CI badge for the live one:
+[![CI](https://github.com/OWNER/REPO/actions/workflows/ci.yml/badge.svg)](https://github.com/OWNER/REPO/actions/workflows/ci.yml)
+-->
+
+A native macOS container workspace: a SwiftUI desktop shell with a Rust command engine. Apple Container is the default runtime; an isolated Docker VM is available as a second provider.
+
+Kiln does not use the host Docker CLI, a global Docker context, Docker Desktop or OrbStack.
+
+## Why Kiln
+
+- **Native, not a web page.** SwiftUI + AppKit tables, search, toolbars, sheets, menus, SF Symbols and system appearance.
+- **No always-on daemon.** The Rust engine runs per request; the UI does not poll in the background.
+- **Apple-first.** Apple's container runtime is the primary provider and works without any VM.
+- **Separate inventories.** Apple and Docker providers never silently fall back to each other.
+
+## Features
+
+- Containers, images, networks and volumes with search and sortable columns.
+- Start, stop, restart, logs, inspect, one-shot shell commands and live resource usage.
+- Detached run with optional resource presets, TCP publication, networks, volumes and a shared folder.
+- Safe removal with an explicit confirmation (keyboard delete included).
+- Docker Compose (`config`, `up`, `ps`, `stop`) from a trusted standalone file.
+- Storage usage summary and image pulling.
+- Inventory caching and bounded command output to keep memory and process cost down.
+
+## Requirements
+
+- Apple Silicon Mac.
+- macOS 14 or later for the app; use a macOS version supported by the installed Apple runtime.
+- Xcode command line tools.
+- Rust with Cargo.
+- [Apple Container](https://github.com/apple/container) at `/usr/local/bin/container` for the default provider.
+- Optional: QEMU from Homebrew for the Docker VM provider.
+
+The Swift UI is built for Apple Silicon. Only this configuration is tested today.
+
+## Build and run
+
+```sh
+./build.sh
+open .build/Kiln.app
+```
+
+`build.sh` compiles the optimized Rust engine, builds the Swift app, bundles the helper, ad hoc signs both, and verifies the signature. The local build is not notarized.
+
+## Using Kiln
+
+- **Containers:** `+` creates a container. Pick an image, a unique name, and optionally:
+  - a resource preset (Small 1 CPU / 256 MiB, Balanced 2 CPU / 512 MiB, or Apple defaults),
+  - a local TCP mapping such as `8080:80` (bound to `127.0.0.1` only),
+  - a network, a named volume mounted at `/data`, and a read-only shared folder at `/workspace`.
+- **Images:** pull by reference, then run from the row.
+- **Networks and Volumes:** use `+` to create named resources.
+- **Row menu:** logs, inspection, shell commands, live stats, restart, stop/start and removal.
+- **Refresh:** `⌘R`, or the toolbar button. The app does not poll.
+
+Port links open `http://127.0.0.1:<port>` for published containers. Shell commands require `sh` in the image.
+
+## Providers
+
+### Apple Container (default)
+
+Works directly on the Mac through Apple's runtime. Use the sidebar power menu to start a stopped runtime, and to see storage usage.
+
+### Kiln Docker VM (optional)
+
+Select **Kiln Docker VM → Start runtime**. The first boot downloads an Ubuntu 24.04 ARM64 cloud image, verifies it against its published SHA256 checksum, and provisions Docker Engine and Compose inside a private QEMU VM using Hypervisor.framework.
+
+- Two vCPUs, 2 GiB RAM, sparse 32 GiB disk.
+- SSH bound to `127.0.0.1:55229` with a per-user key.
+- Boot progress in `~/.kiln/boot.log`.
+- Stop the VM from the power menu when finished.
+
+Compose accepts trusted, standalone YAML over stdin. Relative paths resolve inside the guest. Local build contexts, local bind mounts and automatic guest-to-Mac port forwarding are not implemented yet.
+
+Both providers keep separate storage. Switching providers does not stop either one.
+
+## Architecture
+
+```
+Kiln.app (SwiftUI, macOS)
+   │  JSON over stdin/stdout, one process per request
+   ▼
+kiln-engine (Rust)
+   ├── Apple provider ──► /usr/local/bin/container
+   └── Docker provider ─► SSH ─► QEMU/HVF Linux guest ─► Docker Engine
+```
+
+- `app/Sources/Kiln.swift` - window, tables, sheets, actions.
+- `app/Sources/Inventory.swift` - runtime/resource model, cached inventory, cancellable engine calls.
+- `engine/src/main.rs` - provider dispatch, argument validation, output normalization.
+- `engine/src/vm.rs` - Docker VM lifecycle and SSH.
+- `runtime/provision.sh` - guest provisioning, embedded into the engine at build time.
+
+## Performance notes
+
+- No background daemon and no idle polling. Metrics are sampled only while a live view is open.
+- Inventory results are cached briefly and invalidated after mutating actions.
+- Engine output is capped at 512 KiB and long commands time out, so memory stays bounded.
+- Ports are published on loopback by default.
+
+Measurements and known costs are in [docs/PERFORMANCE.md](docs/PERFORMANCE.md).
+
+## Current limitations
+
+- No full interactive terminal/PTY; commands are one-shot.
+- No Docker API socket, Kubernetes, remote hosts or automatic port forwarding for the Docker VM.
+- No file sharing into the Docker guest.
+- The app is ad hoc signed and not notarized.
+
+## Roadmap
+
+Short term: streamed logs, PTY shells, Docker port forwarding, file sharing, VM recovery, richer errors and safe reclamation. Longer term: image builds and registries, Dev Containers, snapshots, resource controls, Kubernetes, and opt-in remote hosts. See [docs/COMPARISON.md](docs/COMPARISON.md).
+
+### Windows (future)
+
+The plan is a WinUI 3 shell over the same Rust engine contract, using a WSL 2 provider. No Windows code is developed in this repository yet.
+
+## Documentation
+
+- [.agents/AGENTS.md](.agents/AGENTS.md) - contributor guide, architecture and verification.
+- [.agents/SKILLS.md](.agents/SKILLS.md) - scoped agent skills kept in `.agents/skills`.
+- [docs/](docs/) - comparison, performance, security, accessibility and release notes.
+
+## Contributing
+
+Read [CONTRIBUTING.md](CONTRIBUTING.md). Use disposable resources when testing a real runtime, and never prune a contributor's environment.
+
+## License
+
+Kiln is licensed under the [GNU General Public License v3.0](LICENSE).
