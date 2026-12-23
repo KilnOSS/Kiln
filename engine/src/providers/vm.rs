@@ -341,6 +341,17 @@ pub(crate) fn configured_resources() -> (u32, u32) {
         .unwrap_or((DEFAULT_CPUS, DEFAULT_MEMORY_MIB))
 }
 
+/// Memory-return device. Free-page reporting hands unused guest pages back to
+/// macOS, so the VM does not hold its full working set forever (measured: QEMU
+/// RSS fell to ~59 MB while the guest reported ~1.4 GB free). No deflate policy
+/// is set: `auto` without an agent is not something to rely on.
+fn memory_args() -> Vec<String> {
+    vec![
+        "-device".to_owned(),
+        "virtio-balloon-pci,free-page-reporting=on".to_owned(),
+    ]
+}
+
 /// QEMU resource flags, always as separate arguments.
 fn resource_args(config: VmConfig) -> Vec<String> {
     vec![
@@ -605,6 +616,7 @@ pub(crate) fn start() -> Result<String> {
                 "host",
             ])
             .args(&resources)
+            .args(memory_args())
             .args(disk_args())
             .args(network_args())
             .args(share_args(&shares)?)
@@ -747,6 +759,16 @@ mod tests {
             }),
             ["-smp", "4", "-m", "4096"]
         );
+    }
+
+    #[test]
+    fn memory_is_reported_back_but_never_auto_deflated() {
+        let args = memory_args();
+        assert_eq!(
+            args,
+            ["-device", "virtio-balloon-pci,free-page-reporting=on"]
+        );
+        assert!(!args.iter().any(|arg| arg.contains("deflate")));
     }
 
     #[test]
