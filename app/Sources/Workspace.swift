@@ -43,6 +43,12 @@ struct Workspace: View {
     @State private var showUpdate = false
     @State private var showStorage = false
     @State private var message = ""
+    /// Keep the tail of long session output so memory stays bounded.
+    private static let messageLimit = 256 * 1024
+    private func bounded(_ text: String) -> String {
+        guard text.count > Self.messageLimit else { return text }
+        return "…[earlier output truncated]…\n" + String(text.suffix(Self.messageLimit))
+    }
     @State private var title = ""
     @State private var showResult = false
     @State private var showRun = false
@@ -589,14 +595,14 @@ struct Workspace: View {
                 busy = false
             }
             if shell {
-                message += "$ " + command + "\n" + (reply.error ?? reply.output ?? "") + "\n"
+                message = bounded(message + "$ " + command + "\n" + (reply.error ?? reply.output ?? "") + "\n")
                 command = ""
                 AccessibilityNotification.Announcement(
                     String((reply.error ?? reply.output ?? "Done").suffix(280))
                 ).post()
             } else if reply.error != nil || ["logs", "inspect", "stats", "usage", "disk", "compose", "boot"].contains(args[0]) {
                 title = caption
-                message = reply.error ?? reply.output ?? ""
+                message = bounded(reply.error ?? reply.output ?? "")
                 if message.isEmpty { message = args[0] == "boot" ? "Runtime started" : "No output" }
                 showResult = true
                 AccessibilityNotification.Announcement(

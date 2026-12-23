@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 import Foundation
 
@@ -13,11 +14,15 @@ struct StorageSheet: View {
         case loading
         case rows([Item])
         case text(String)
+        case empty
         case failed(String)
     }
 
     @State private var phase: Phase = .loading
     @State private var reload = UUID()
+    /// Largest resources first is the useful default; any column with a sort
+    /// value becomes clickable in the table header.
+    @State private var sortOrder = [KeyPathComparator(\Item.sortSize, order: .reverse)]
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -65,6 +70,8 @@ struct StorageSheet: View {
                         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                 }
             }
+        case .empty:
+            emptyState
         case .failed(let message):
             ContentUnavailableView {
                 Label("Storage unavailable", systemImage: "internaldrive")
@@ -72,47 +79,56 @@ struct StorageSheet: View {
                 Text(message)
             } actions: {
                 Button("Try Again") { reload = UUID() }
+                    .accessibilityLabel("Try reading storage usage again")
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
     }
 
-    private func storageTable(_ items: [Item]) -> some View {
-        let total = items.reduce(UInt64(0)) { $0 + ($1.size ?? 0) }
-        let reclaimable = items.reduce(UInt64(0)) { $0 + ($1.reclaimable ?? 0) }
-        return VStack(alignment: .leading, spacing: 8) {
-            Table(items) {
-                TableColumn("Resource") { item in
-                    Label(item.name, systemImage: symbol(for: item.key))
+    private var emptyState: some View {
+        ContentUnavailableView {
+            Label("No storage data", systemImage: "internaldrive")
+        } description: {
+            Text("This runtime reported nothing to measure.")
+        } actions: {
+            Button("Refresh") { reload = UUID() }
+                .accessibilityLabel("Refresh storage usage")
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    @ViewBuilder private func storageTable(_ items: [Item]) -> some View {
+        if items.isEmpty {
+            emptyState
+        } else {
+            let total = items.reduce(UInt64(0)) { $0 + ($1.size ?? 0) }
+            let reclaimable = items.reduce(UInt64(0)) { $0 + ($1.reclaimable ?? 0) }
+            VStack(alignment: .leading, spacing: 8) {
+                Table(items.sorted(using: sortOrder), sortOrder: $sortOrder) {
+                    TableColumn("Resource", value: \.name) { item in
+                        Label(item.name, systemImage: symbol(for: item.key))
+                    }
+                    TableColumn("Total") { item in
+                        Text(item.total.map { String($0) } ?? "—").monospacedDigit()
+                    }
+                    TableColumn("Active") { item in
+                        Text(item.active.map { String($0) } ?? "—").monospacedDigit()
+                    }
+                    TableColumn("Size", value: \.sortSize) { item in
+                        Text(item.sizeText ?? humanBytes(item.size ?? 0)).monospacedDigit()
+                    }
+                    TableColumn("Reclaimable", value: \.sortReclaimable) { item in
+                        Text(item.reclaimableText ?? humanBytes(item.reclaimable ?? 0))
+                            .monospacedDigit()
+                    }
+                    TableColumn("Capacity") { item in
+                        capacityBar(item, total: total)
+                    }
                 }
-                TableColumn("Total") { item in
-                    Text(item.total.map { String($0) } ?? "—").monospacedDigit()
-                }
-                TableColumn("Active") { item in
-                    Text(item.active.map { String($0) } ?? "—").monospacedDigit()
-                }
-                TableColumn("Size") { item in
-                    Text(item.sizeText ?? "—").monospacedDigit()
-                }
-                TableColumn("Reclaimable") { item in
-                    Text(item.reclaimableText ?? "—").monospacedDigit()
-                }
-                TableColumn("Capacity") { item in
-                    capacityBar(item, total: total)
-                }
+                .tableStyle(.inset(alternatesRowBackgrounds: true))
+                .accessibilityLabel("Storage usage by resource type")
+                totalRow(total: total, reclaimable: reclaimable)
             }
-            .accessibilityLabel("Storage usage by resource type")
-            HStack(spacing: 6) {
-                Text("Total").font(.callout.weight(.semibold))
-                Spacer()
-                Text("\(humanBytes(total)) used · \(humanBytes(reclaimable)) reclaimable")
-                    .font(.callout)
-                    .monospacedDigit()
-                    .foregroundStyle(.secondary)
-            }
-            .accessibilityElement(children: .combine)
-            .accessibilityLabel(
-                "Total storage: \(humanBytes(total)) used, \(humanBytes(reclaimable)) reclaimable")
         }
     }
 
@@ -120,27 +136,103 @@ struct StorageSheet: View {
         let size = Double(item.size ?? 0)
         let fraction = total == 0 ? 0 : min(1, size / Double(total))
         let percent = Int((fraction * 100).rounded())
-        return ProgressView(value: fraction)
+        return capacityBar(
+            fraction: fraction,
+            label: "\(item.name) share of storage",
+            value: "\(percent) percent")
+    }
+
+    private func capacityBar(fraction: Double, label: String, value: String) -> some View {
+        ProgressView(value: min(1, max(0, fraction)))
             .progressViewStyle(.linear)
-            .accessibilityLabel("\(item.name) share of storage")
-            .accessibilityValue("\(percent) percent")
+            .accessibilityLabel(label)
+            .accessibilityValue(value)
+    }
+
+    private func totalRow(total: UInt64, reclaimable: UInt64) -> some View {
+        let fraction = total == 0 ? 0 : min(1, Double(reclaimable) / Double(total))
+        let percent = Int((fraction * 100).rounded())
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                Text("Total").font(.callout.weight(.semibold))
+                Spacer()
+                Text("\(humanBytes(total)) used")
+                    .font(.callout)
+                    .monospacedDigit()
+                Text("·").foregroundStyle(.secondary)
+                Text("\(humanBytes(reclaimable)) reclaimable")
+                    .font(.callout)
+                    .monospacedDigit()
+                    .foregroundStyle(.secondary)
+            }
+            HStack(spacing: 8) {
+                capacityBar(
+                    fraction: fraction,
+                    label: "Total storage",
+                    value: "\(humanBytes(total)) used, \(percent) percent reclaimable")
+                Text("\(percent)%")
+                    .font(.caption)
+                    .monospacedDigit()
+                    .foregroundStyle(.secondary)
+                    .accessibilityHidden(true)
+            }
+        }
+        .padding(.top, 2)
+        .accessibilityElement(children: .contain)
     }
 
     private var footer: some View {
-        HStack {
+        HStack(spacing: 12) {
             Button("Refresh", systemImage: "arrow.clockwise") { reload = UUID() }
                 .disabled(isLoading)
                 .help("Read storage usage again")
+                .accessibilityLabel("Refresh storage usage")
+            Button("Copy Summary", systemImage: "doc.on.doc") { copySummary() }
+                .disabled(copyableSummary == nil)
+                .help("Copy the storage summary to the clipboard")
+                .accessibilityLabel("Copy storage summary")
             Spacer()
             Button("Done") { isPresented = false }
                 .buttonStyle(.borderedProminent)
                 .keyboardShortcut(.cancelAction)
+                .accessibilityLabel("Close storage")
         }
     }
 
     private var isLoading: Bool {
         if case .loading = phase { return true }
         return false
+    }
+
+    private var copyableSummary: String? {
+        switch phase {
+        case .rows(let items): summary(items)
+        case .text(let text): text
+        case .loading, .empty, .failed: nil
+        }
+    }
+
+    private func summary(_ items: [Item]) -> String {
+        let total = items.reduce(UInt64(0)) { $0 + ($1.size ?? 0) }
+        let reclaimable = items.reduce(UInt64(0)) { $0 + ($1.reclaimable ?? 0) }
+        var lines = [
+            "Storage · \(runtime.title)",
+            "Used: \(humanBytes(total))",
+            "Reclaimable: \(humanBytes(reclaimable))",
+        ]
+        for item in items.sorted(using: sortOrder) {
+            let size = item.sizeText ?? humanBytes(item.size ?? 0)
+            let reclaim = item.reclaimableText ?? humanBytes(item.reclaimable ?? 0)
+            lines.append("• \(item.name): \(size) used, \(reclaim) reclaimable")
+        }
+        return lines.joined(separator: "\n")
+    }
+
+    private func copySummary() {
+        guard let text = copyableSummary else { return }
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+        pasteboard.setString(text, forType: .string)
     }
 
     private func symbol(for key: String) -> String {
@@ -166,7 +258,9 @@ struct StorageSheet: View {
     }
 
     /// Structured rows are preferred; the plain `disk` text is the fallback so
-    /// a runtime that cannot produce JSON still shows something useful.
+    /// a runtime that cannot produce JSON still shows something useful. When
+    /// neither form has anything to say the sheet shows an explicit empty
+    /// state instead of the literal "No output".
     private func load() async {
         phase = .loading
         let structured = await Reply.request(runtime, ["disk", "json"])
@@ -179,8 +273,18 @@ struct StorageSheet: View {
         if Task.isCancelled { return }
         if let error = plain.error {
             phase = .failed(error)
+        } else if let output = plain.output,
+                  !output.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            phase = .text(output)
         } else {
-            phase = .text(plain.output ?? "No output")
+            phase = .empty
         }
     }
+}
+
+private extension Item {
+    /// Non-optional numeric keys so the table can sort size and reclaimable
+    /// columns while missing values sink to the bottom.
+    var sortSize: UInt64 { size ?? 0 }
+    var sortReclaimable: UInt64 { reclaimable ?? 0 }
 }

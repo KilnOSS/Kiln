@@ -130,9 +130,11 @@ struct ComposeSheet: View {
     }
     private static let actions = [
         ComposeAction(id: "config", title: "Config"),
+        ComposeAction(id: "pull", title: "Pull"),
+        ComposeAction(id: "up", title: "Up"),
         ComposeAction(id: "ps", title: "Ps"),
         ComposeAction(id: "stop", title: "Stop"),
-        ComposeAction(id: "up", title: "Up"),
+        ComposeAction(id: "down", title: "Down"),
     ]
 
     let composeFile: String
