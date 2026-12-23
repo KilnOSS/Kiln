@@ -306,20 +306,23 @@ struct Workspace: View {
         .onChange(of: composeFile) { resetComposeOutput() }
         .onChange(of: project) { resetComposeOutput() }
         .task(id: runtime.rawValue + resource.rawValue + refresh.uuidString) {
-            let provider = runtime, section = resource
-            let reply = await inventory.load(provider, section) {
-                await Reply.request(provider, [section.rawValue])
-            }
-            if !Task.isCancelled {
-                snapshot = reply
-                if section == .containers, let items = reply.items {
-                    DomainsProxy.shared.update(containers: items)
-                }
-                reconcilePending()
-                rebuildRows()
-            }
+            await loadSection()
         }
         .onAppear { composeProjects = ComposeProjectStore.load() }
+    }
+
+    private func loadSection() async {
+        let provider = runtime, section = resource
+        let reply = await inventory.load(provider, section) {
+            await Reply.request(provider, [section.rawValue])
+        }
+        guard !Task.isCancelled else { return }
+        snapshot = reply
+        if section == .containers, let items = reply.items {
+            DomainsProxy.shared.update(containers: items)
+        }
+        reconcilePending()
+        rebuildRows()
     }
 
     /// The one closure bag still injected through `FocusedValues`, so the menu,
