@@ -15,7 +15,6 @@ struct WorkspaceToolbar: View {
         // Conditions and the help string were rebuilt for each control on every
         // pass; they are constant for a given resource/runtime.
         let isContainers = resource == .containers
-        let isDocker = runtime == .docker
         let newHelp: String = switch resource {
         case .networks, .volumes: "Create a \(resource.rawValue.dropLast())"
         default: "Create a container (⌘N)"
@@ -43,11 +42,9 @@ struct WorkspaceToolbar: View {
         Button("Refresh", systemImage: "arrow.clockwise") { onRefresh() }
             .disabled(busy)
             .help("Reload this list (⌘R)")
-        if isDocker {
-            Button("Compose", systemImage: "square.stack.3d.up") { onCompose() }
-                .disabled(busy || !hasSnapshot)
-                .help("Run a Docker Compose file in the VM")
-        }
+        Button("Compose", systemImage: "square.stack.3d.up") { onCompose() }
+            .disabled(busy || !hasSnapshot)
+            .help(runtime == .docker ? "Run a Compose file in the Docker VM" : "Run a Compose project with Apple Container")
         Button("New", systemImage: "plus") { onNew() }
             .disabled(busy || !hasSnapshot)
             .help(newHelp)

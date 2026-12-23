@@ -148,7 +148,7 @@ struct ComposeSheet: View {
         Form {
             Text("Docker Compose").font(.title2.bold())
             Text(composeFile).lineLimit(2).truncationMode(.middle)
-            Text("Only use trusted, self-contained files. Local bind mounts and build contexts are not copied to the VM.").foregroundStyle(.secondary)
+            Text("Only use trusted, self-contained projects. Kiln validates paths and stages local files; unsupported keys stop with an error.").foregroundStyle(.secondary)
             TextField("Project name", text: $project)
                 .focused(focused, equals: .project)
                 .onSubmit { onAction("up") }
