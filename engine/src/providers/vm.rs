@@ -57,9 +57,11 @@ const CONTROL_PATH: &str = "ssh/%C";
 const CONTROL_PERSIST: &str = "60";
 const SERVER_ALIVE_INTERVAL: &str = "15";
 
-/// SSH options shared by every guest call. Each value stays its own argument,
-/// and `BatchMode` guarantees a call never waits on an interactive prompt.
-fn ssh_args(connect_timeout: &str) -> Vec<String> {
+/// SSH options shared by every guest call, without the destination. A caller
+/// that needs its own options before the destination (the API tunnel) can
+/// append them itself. Each value stays its own argument, and `BatchMode`
+/// guarantees a call never waits on an interactive prompt.
+pub(crate) fn ssh_options(connect_timeout: &str) -> Vec<String> {
     let mut args = vec!["-F".to_owned(), "/dev/null".to_owned()];
     for option in [
         format!("ConnectTimeout={connect_timeout}"),
@@ -67,9 +69,6 @@ fn ssh_args(connect_timeout: &str) -> Vec<String> {
         "IdentitiesOnly=yes".to_owned(),
         "StrictHostKeyChecking=accept-new".to_owned(),
         "UserKnownHostsFile=known_hosts".to_owned(),
-        "ControlMaster=auto".to_owned(),
-        format!("ControlPath={CONTROL_PATH}"),
-        format!("ControlPersist={CONTROL_PERSIST}"),
         format!("ServerAliveInterval={SERVER_ALIVE_INTERVAL}"),
     ] {
         args.push("-o".to_owned());
@@ -80,10 +79,25 @@ fn ssh_args(connect_timeout: &str) -> Vec<String> {
         "id_ed25519".to_owned(),
         "-p".to_owned(),
         SSH_PORT.to_string(),
-        "ubuntu@127.0.0.1".to_owned(),
     ] {
         args.push(value);
     }
+    args
+}
+
+/// [`ssh_options`] plus the connection multiplexing used by ordinary calls and
+/// the destination.
+fn ssh_args(connect_timeout: &str) -> Vec<String> {
+    let mut args = ssh_options(connect_timeout);
+    for option in [
+        "ControlMaster=auto".to_owned(),
+        format!("ControlPath={CONTROL_PATH}"),
+        format!("ControlPersist={CONTROL_PERSIST}"),
+    ] {
+        args.push("-o".to_owned());
+        args.push(option);
+    }
+    args.push("ubuntu@127.0.0.1".to_owned());
     args
 }
 
@@ -202,7 +216,7 @@ fn running_message(ready: bool) -> &'static str {
     }
 }
 /// Set an owner-only mode, tolerating a file the guest has not created yet.
-fn restrict(path: &Path, mode: u32) -> Result<()> {
+pub(crate) fn restrict(path: &Path, mode: u32) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
     match fs::set_permissions(path, fs::Permissions::from_mode(mode)) {
         Ok(()) => Ok(()),
@@ -327,7 +341,7 @@ fn share_args(shares: &Path) -> Result<Vec<String>> {
 }
 
 /// Parse a pid file, rejecting empty, malformed and non-positive values.
-fn parse_pid(text: &str) -> Option<u32> {
+pub(crate) fn parse_pid(text: &str) -> Option<u32> {
     text.trim().parse::<u32>().ok().filter(|pid| *pid > 0)
 }
 
@@ -336,9 +350,11 @@ fn pid_alive(pid: u32, exists: impl Fn(u32) -> bool) -> bool {
     pid > 0 && exists(pid)
 }
 
-fn process_exists(pid: u32) -> bool {
+pub(crate) fn process_exists(pid: u32) -> bool {
+    // A missing pid is the normal answer, not an error to print.
     Command::new("/bin/kill")
         .args(["-0", &pid.to_string()])
+        .stderr(Stdio::null())
         .status()
         .is_ok_and(|status| status.success())
 }

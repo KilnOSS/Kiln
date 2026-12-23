@@ -7,7 +7,7 @@ use crate::providers::apple::{
     copy_paths, disk_rows, disk_summary, launch, log_command, rejects_json_format, stats_line,
     stop_time,
 };
-use crate::providers::{command, forward, remove_command, share, vm};
+use crate::providers::{command, forward, remove_command, share, socket, vm};
 use anyhow::{bail, ensure, Context, Result};
 use serde_json::{json, Value};
 use std::{env, fs::File};
@@ -88,8 +88,16 @@ fn run(args: &[String]) -> Result<Value> {
                 )?
             }
         }
-        "shutdown" if d => checked(vm::ssh()?.arg("sudo -n systemctl poweroff"))
-            .with_context(|| format!("{runtime} systemctl poweroff"))?,
+        "socket" if d => socket::start()?,
+        "socket-stop" if d => socket::stop()?,
+        "socket" | "socket-stop" => bail!("The Docker API socket is only available with Docker"),
+        "shutdown" if d => {
+            // Remove the tunnel before the guest goes away, so no socket is
+            // left pointing at a dead VM. A socket problem never blocks poweroff.
+            socket::stop_quietly();
+            checked(vm::ssh()?.arg("sudo -n systemctl poweroff"))
+                .with_context(|| format!("{runtime} systemctl poweroff"))?
+        }
         "shutdown" => call("system stop", &["system", "stop"])?,
         "pull" => call("image pull", &["image", "pull", arg(0)?])?,
         "create-volume" => call("volume create", &["volume", "create", arg(0)?])?,
