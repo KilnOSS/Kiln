@@ -392,30 +392,40 @@ pub(crate) fn restore(home: &Path) -> Result<()> {
     save(home, &kept)
 }
 
-fn live_containers() -> Option<Vec<String>> {
+/// Container names and Compose project names currently known to the guest.
+/// A ledger row is live when it names either: standalone containers use the
+/// container name, Compose forwards use the project name.
+fn live_owners() -> Option<(Vec<String>, Vec<String>)> {
     let mut command = vm::ssh().ok()?;
-    command.arg("sudo -n docker ps -a --format '{{.Names}}'");
+    command.arg(
+        r#"sudo -n docker ps -a --format '{{.Names}}|{{.Label "com.docker.compose.project"}}'"#,
+    );
     let output = crate::engine::output::checked(&mut command).ok()?;
-    Some(
-        output
-            .lines()
-            .map(str::trim)
-            .filter(|line| !line.is_empty())
-            .map(str::to_owned)
-            .collect(),
-    )
+    let mut names = Vec::new();
+    let mut projects = Vec::new();
+    for line in output.lines() {
+        let (name, project) = line.trim().split_once('|').unwrap_or((line.trim(), ""));
+        if !name.is_empty() {
+            names.push(name.to_owned());
+        }
+        if !project.is_empty() {
+            projects.push(project.to_owned());
+        }
+    }
+    Some((names, projects))
 }
 
-/// Remove ledger rows whose container no longer exists. On a running VM this
-/// also tears down any listener the stale row still owns.
+/// Remove ledger rows whose container or Compose project no longer exists. On
+/// a running VM this also tears down any listener the stale row still owns.
 pub(crate) fn reconcile(home: &Path) -> Result<()> {
-    let Some(names) = live_containers() else {
+    let Some((names, projects)) = live_owners() else {
         return Ok(());
     };
     let entries = load(home);
-    let (kept, stale): (Vec<_>, Vec<_>) = entries
-        .into_iter()
-        .partition(|entry| names.iter().any(|name| name == &entry.container));
+    let (kept, stale): (Vec<_>, Vec<_>) = entries.into_iter().partition(|entry| {
+        names.iter().any(|name| name == &entry.container)
+            || projects.iter().any(|project| project == &entry.container)
+    });
     if stale.is_empty() {
         return Ok(());
     }
@@ -423,6 +433,123 @@ pub(crate) fn reconcile(home: &Path) -> Result<()> {
         let _ = remove_forward(entry.host_port);
     }
     save(home, &kept)
+}
+
+/// Plan the host-port assignments for one Compose project.
+///
+/// A row that already forwards a still-published guest port keeps its host
+/// port, so an `up` never moves a URL that already worked. A new guest port
+/// prefers its own number when that is free and falls back to `fallback`.
+/// Rows for guest ports that are no longer published are returned separately
+/// so the caller can tear their listeners down.
+pub(crate) fn plan_project(
+    entries: &[Forward],
+    project: &str,
+    published: &[u16],
+    mut is_free: impl FnMut(u16) -> bool,
+    mut fallback: impl FnMut() -> Result<u16>,
+) -> Result<(Vec<Forward>, Vec<Forward>)> {
+    let mut planned: Vec<Forward> = Vec::new();
+    let mut stale: Vec<Forward> = Vec::new();
+    for entry in entries.iter().filter(|entry| entry.container == project) {
+        if published.contains(&entry.guest_port)
+            && !planned
+                .iter()
+                .any(|kept| kept.guest_port == entry.guest_port)
+        {
+            planned.push(entry.clone());
+        } else {
+            stale.push(entry.clone());
+        }
+    }
+    for &guest in published {
+        if planned.iter().any(|entry| entry.guest_port == guest) {
+            continue;
+        }
+        let host = if is_free(guest) && !planned.iter().any(|entry| entry.host_port == guest) {
+            guest
+        } else {
+            let mut chosen = None;
+            for _ in 0..100 {
+                let candidate = fallback()?;
+                if !planned.iter().any(|entry| entry.host_port == candidate) {
+                    chosen = Some(candidate);
+                    break;
+                }
+            }
+            chosen.context("Could not allocate a host port for the Compose project")?
+        };
+        validate_ports(host, guest)
+            .with_context(|| format!("Cannot forward published port {guest}"))?;
+        planned.push(Forward {
+            container: project.to_owned(),
+            container_id: String::new(),
+            host_port: host,
+            guest_port: guest,
+        });
+    }
+    Ok((planned, stale))
+}
+
+/// A free loopback port the kernel hands out, used when the guest port itself
+/// is taken.
+fn ephemeral_host_port() -> Result<u16> {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).context("Could not allocate a host port")?;
+    let port = listener
+        .local_addr()
+        .context("Could not allocate a host port")?
+        .port();
+    Ok(port)
+}
+
+/// Bring the ledger and slirp forwards in line with a Compose project's
+/// currently published ports. New listeners are added before stale ones are
+/// removed, and a failure rolls back only the listeners this call added.
+pub(crate) fn sync_project(home: &Path, project: &str, published: &[u16]) -> Result<Vec<Forward>> {
+    if !vm::is_running() {
+        return Ok(Vec::new());
+    }
+    let entries = load(home);
+    let (planned, stale) = plan_project(
+        &entries,
+        project,
+        published,
+        |port| ensure_host_port(port).is_ok(),
+        ephemeral_host_port,
+    )?;
+    let mut added: Vec<Forward> = Vec::new();
+    for entry in &planned {
+        let exists = entries.iter().any(|old| {
+            old.container == project
+                && old.host_port == entry.host_port
+                && old.guest_port == entry.guest_port
+        });
+        if exists {
+            continue;
+        }
+        if let Err(error) = add_forward(entry.host_port, entry.guest_port) {
+            for entry in &added {
+                let _ = remove_forward(entry.host_port);
+            }
+            return Err(error);
+        }
+        added.push(entry.clone());
+    }
+    // Only after every new listener exists: tear down ports the project no
+    // longer publishes. A stale row whose host port was just reused is kept
+    // out of this so the new forward is not removed by mistake.
+    for entry in &stale {
+        if !planned.iter().any(|new| new.host_port == entry.host_port) {
+            let _ = remove_forward(entry.host_port);
+        }
+    }
+    let mut ledger: Vec<Forward> = entries
+        .into_iter()
+        .filter(|entry| entry.container != project)
+        .collect();
+    ledger.extend(planned.iter().cloned());
+    save(home, &ledger)?;
+    Ok(planned)
 }
 
 #[cfg(test)]
@@ -582,5 +709,82 @@ mod tests {
             assert!(ensure_host_port(port).is_err());
         }
         drop(listener);
+    }
+
+    fn project_entry(project: &str, host: u16, guest: u16) -> Forward {
+        Forward {
+            container: project.to_owned(),
+            container_id: String::new(),
+            host_port: host,
+            guest_port: guest,
+        }
+    }
+
+    #[test]
+    fn project_forwards_reuse_prefer_and_release() {
+        let existing = [
+            entry("kiln-check", 18080, 8080),
+            entry("kiln-check", 18081, 9090),
+            entry("other", 18082, 7070),
+        ];
+        // 8080 stays published and keeps its host port; 9090 is gone; 9091 is
+        // new and free, so its own number is used; 8081 is taken on the host,
+        // so the fallback is allocated.
+        let (planned, stale) = plan_project(
+            &existing,
+            "kiln-check",
+            &[8080, 9091, 8081],
+            |port| port != 8081,
+            || Ok(40000),
+        )
+        .unwrap();
+        assert_eq!(
+            planned,
+            [
+                // The kept row is the original, id included.
+                entry("kiln-check", 18080, 8080),
+                project_entry("kiln-check", 9091, 9091),
+                project_entry("kiln-check", 40000, 8081),
+            ]
+        );
+        assert_eq!(stale, [entry("kiln-check", 18081, 9090)]);
+        // Another project's rows are never touched.
+        assert!(planned
+            .iter()
+            .chain(&stale)
+            .all(|row| row.container != "other"));
+    }
+
+    #[test]
+    fn project_forwards_retry_a_taken_fallback() {
+        let mut candidates = [40000u16, 40001].into_iter();
+        let (planned, stale) = plan_project(
+            &[project_entry("p", 40000, 8080)],
+            "p",
+            &[8080, 8081],
+            |_| false,
+            || Ok(candidates.next().unwrap()),
+        )
+        .unwrap();
+        assert!(stale.is_empty());
+        assert_eq!(
+            planned,
+            [
+                project_entry("p", 40000, 8080),
+                project_entry("p", 40001, 8081),
+            ]
+        );
+    }
+
+    #[test]
+    fn privileged_published_ports_are_refused() {
+        // 80 would be the preferred host port, but both sides must be >= 1024.
+        let error = plan_project(&[], "p", &[80], |_| true, || Ok(40000)).unwrap_err();
+        assert!(format!("{error:#}").contains("1024"), "{error:#}");
+        // The guest side is guarded even when the host side is ephemeral.
+        let error = plan_project(&[], "p", &[80], |_| false, || Ok(40000)).unwrap_err();
+        assert!(format!("{error:#}").contains("1024"), "{error:#}");
+        // The SSH port is reserved on both sides.
+        assert!(plan_project(&[], "p", &[vm::SSH_PORT], |_| true, || Ok(40000)).is_err());
     }
 }

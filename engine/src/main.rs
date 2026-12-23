@@ -371,7 +371,7 @@ fn run(args: &[String]) -> Result<Outcome> {
         }
         "compose" if d => {
             let file = rest.first().context("Select a Compose file")?;
-            compose::run(file, arg(1)?, arg(2)?)?
+            compose::run(file, arg(1)?, arg(2)?, rest.get(3..).unwrap_or_default())?
         }
         "compose" => {
             let file = rest.first().context("Select a Compose file")?;

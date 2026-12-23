@@ -8,10 +8,11 @@
 //! `--project-directory` there so relative bind mounts and build contexts
 //! resolve against real files.
 
-use super::{push_quoted, share, vm};
+use super::{forward, push_quoted, share, vm};
 use crate::engine::output::{checked, checked_tail};
 use anyhow::{bail, ensure, Context, Result};
 use std::{
+    collections::BTreeSet,
     fs::{self, File},
     io::Write,
     path::{Path, PathBuf},
@@ -26,7 +27,22 @@ pub(crate) const MAX_PROJECT_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 /// single path component with room to spare.
 const MAX_PROJECT_NAME: usize = 63;
 /// Verbs Kiln will run. Anything else could delete unrelated resources.
-const VERBS: &[&str] = &["up", "stop", "ps", "config", "pull", "down"];
+const VERBS: &[&str] = &[
+    "up", "stop", "ps", "config", "pull", "down", "logs", "build",
+];
+/// Lines `logs` returns, so a chatty service cannot fill the reply.
+const LOG_TAIL: u16 = 200;
+/// The only `up` flags Kiln forwards. `-d`/`--detach` is accepted but `up` is
+/// always detached, so it is never repeated.
+const UP_FLAGS: &[&str] = &[
+    "-d",
+    "--detach",
+    "--build",
+    "--force-recreate",
+    "--remove-orphans",
+];
+/// The only `down` flags Kiln forwards. `-v` is normalized to `--volumes`.
+const DOWN_FLAGS: &[&str] = &["-v", "--volumes", "--remove-orphans"];
 
 /// A Compose project name is also a guest directory name, so only the shape
 /// Compose itself accepts (and no path separators or leading dash) is allowed.
@@ -52,6 +68,72 @@ pub(crate) fn validate_project(name: &str) -> Result<&str> {
 fn validate_verb(verb: &str) -> Result<&str> {
     ensure!(VERBS.contains(&verb), "Unsupported Compose action");
     Ok(verb)
+}
+
+fn flag_allowlist(verb: &str) -> &'static [&'static str] {
+    match verb {
+        "up" => UP_FLAGS,
+        "down" => DOWN_FLAGS,
+        _ => &[],
+    }
+}
+
+/// A service name reaches the Compose argv as one word, so only the shape
+/// Compose itself accepts is allowed and a leading dash can never be read as a
+/// flag.
+fn validate_service(name: &str) -> Result<&str> {
+    ensure!(!name.is_empty(), "Enter a Compose service name");
+    let mut chars = name.chars();
+    let first = chars.next().unwrap_or_default();
+    ensure!(
+        first.is_ascii_alphanumeric() || first == '_',
+        "A Compose service name must start with a letter, digit or '_'"
+    );
+    ensure!(
+        chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')),
+        "A Compose service name may only contain letters, digits, '-', '_' and '.'"
+    );
+    Ok(name)
+}
+
+/// Validate the arguments after a verb and normalize them into exactly the
+/// argv appended to it. Only a verb's allowlisted flags, and for `logs`/`build`
+/// one service name, are accepted; everything else is a clear error instead of
+/// being silently dropped.
+fn verb_args(verb: &str, args: &[String]) -> Result<Vec<String>> {
+    let allowed = flag_allowlist(verb);
+    let mut out = Vec::new();
+    let mut service: Option<&str> = None;
+    for arg in args {
+        if arg.starts_with('-') {
+            ensure!(
+                allowed.contains(&arg.as_str()),
+                "Unsupported option for compose {verb}: {arg}"
+            );
+            match (verb, arg.as_str()) {
+                // `up` is always detached; accept the flag without repeating it.
+                ("up", "-d" | "--detach") => {}
+                ("down", "-v") => out.push("--volumes".to_owned()),
+                (_, flag) => out.push(flag.to_owned()),
+            }
+        } else if matches!(verb, "logs" | "build") {
+            ensure!(
+                service.is_none(),
+                "Expected at most one service for compose {verb}"
+            );
+            service = Some(validate_service(arg)?);
+        } else {
+            bail!("Unsupported argument for compose {verb}: {arg}");
+        }
+    }
+    if verb == "logs" {
+        out.push("--tail".to_owned());
+        out.push(LOG_TAIL.to_string());
+    }
+    if let Some(service) = service {
+        out.push(service.to_owned());
+    }
+    Ok(out)
 }
 
 /// Resolve the Compose file, its project directory and its file name. The
@@ -342,20 +424,115 @@ fn clean(remote: &str) -> Result<()> {
     Ok(())
 }
 
-fn compose(remote: &str, name: &str, verb: &str) -> Result<String> {
+fn compose(remote: &str, name: &str, verb: &str, extra: &[String]) -> Result<String> {
     let remote_file = format!("{remote}/{name}");
     let mut args = vec![
+        "compose".to_owned(),
+        "--project-directory".to_owned(),
+        remote.to_owned(),
+        "-f".to_owned(),
+        remote_file,
+        verb.to_owned(),
+    ];
+    if verb == "up" {
+        args.push("-d".to_owned());
+    }
+    args.extend(extra.iter().cloned());
+    let argv: Vec<&str> = args.iter().map(String::as_str).collect();
+    checked(&mut super::command(true, &argv)?).with_context(|| "docker compose")
+}
+
+/// The guest ports Compose published as TCP. `--format json` is an array on
+/// current Compose and one object per line on older versions, so both shapes
+/// are accepted, and `Ports` is a fallback when `Publishers` is absent.
+fn parse_published(raw: &str) -> Vec<u16> {
+    let mut ports = BTreeSet::new();
+    let values: Vec<serde_json::Value> = match serde_json::from_str(raw) {
+        Ok(serde_json::Value::Array(items)) => items,
+        Ok(value) => vec![value],
+        Err(_) => raw
+            .lines()
+            .filter_map(|line| serde_json::from_str(line).ok())
+            .collect(),
+    };
+    for value in values {
+        if let Some(publishers) = value.get("Publishers").and_then(|v| v.as_array()) {
+            for publisher in publishers {
+                let protocol = publisher
+                    .get("Protocol")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("tcp");
+                let Some(port) = publisher.get("PublishedPort").and_then(|v| v.as_u64()) else {
+                    continue;
+                };
+                if protocol.eq_ignore_ascii_case("tcp") {
+                    if let Ok(port) = u16::try_from(port) {
+                        if port > 0 {
+                            ports.insert(port);
+                        }
+                    }
+                }
+            }
+        }
+        // Older Compose only prints a human string such as
+        // "0.0.0.0:18080->80/tcp, :::18080->80/tcp".
+        if let Some(text) = value.get("Ports").and_then(|v| v.as_str()) {
+            for part in text.split(',') {
+                let Some((left, right)) = part.split_once("->") else {
+                    continue;
+                };
+                if !right.trim().ends_with("/tcp") {
+                    continue;
+                }
+                let Some((_, port)) = left.trim().rsplit_once(':') else {
+                    continue;
+                };
+                if let Ok(port) = port.parse::<u16>() {
+                    if port > 0 {
+                        ports.insert(port);
+                    }
+                }
+            }
+        }
+    }
+    ports.into_iter().collect()
+}
+
+/// Ask the guest which TCP ports the project publishes right now.
+fn published_ports(remote: &str, name: &str) -> Result<Vec<u16>> {
+    let remote_file = format!("{remote}/{name}");
+    let args = [
         "compose",
         "--project-directory",
         remote,
         "-f",
         remote_file.as_str(),
-        verb,
+        "ps",
+        "--format",
+        "json",
     ];
-    if verb == "up" {
-        args.push("-d");
+    let raw = checked(&mut super::command(true, &args)?).with_context(|| "docker compose ps")?;
+    Ok(parse_published(&raw))
+}
+
+/// Register the project's published ports with the forward ledger and return a
+/// short summary for the reply.
+fn forward_ports(project: &str, remote: &str, name: &str) -> Result<String> {
+    let published = published_ports(remote, name)?;
+    if published.is_empty() {
+        return Ok(String::new());
     }
-    checked(&mut super::command(true, &args)?).with_context(|| "docker compose")
+    let home = vm::root()?;
+    let entries = forward::sync_project(&home, project, &published)?;
+    Ok(entries
+        .iter()
+        .map(|entry| {
+            format!(
+                "forwarded 127.0.0.1:{} -> guest:{}\n",
+                entry.host_port, entry.guest_port
+            )
+        })
+        .collect())
 }
 
 /// Write rewritten YAML over the guest copy of the Compose file. The user's
@@ -407,9 +584,10 @@ fn unsupported_flag(message: &str) -> bool {
 }
 
 /// Stage the project and run one Compose verb in the guest.
-pub(crate) fn run(file: &str, project: &str, verb: &str) -> Result<String> {
+pub(crate) fn run(file: &str, project: &str, verb: &str, args: &[String]) -> Result<String> {
     let project = validate_project(project)?;
     let verb = validate_verb(verb)?;
+    let extra = verb_args(verb, args)?;
     let (file, dir, name) = project_paths(Path::new(file))?;
     let home = vm::home()?;
     ensure!(
@@ -423,11 +601,13 @@ pub(crate) fn run(file: &str, project: &str, verb: &str) -> Result<String> {
         // The YAML alone is enough for teardown; the project may be large.
         // Host paths are irrelevant here, so they are not validated.
         stage_file(&file, &remote, &name)?;
-        let result = compose(&remote, &name, verb);
+        let result = compose(&remote, &name, verb, &extra);
         let cleaned = clean(&remote);
         return match result {
             Ok(text) => {
                 cleaned?;
+                // Only this project's rows and listeners are removed.
+                forward::forget(project)?;
                 Ok(text)
             }
             Err(error) => {
@@ -463,10 +643,24 @@ pub(crate) fn run(file: &str, project: &str, verb: &str) -> Result<String> {
         if verb == "up" {
             pull(&remote, &name)?;
         }
-        compose(&remote, &name, verb)
+        compose(&remote, &name, verb, &extra)
     });
     let _ = fs::remove_file(&tar);
-    result
+    let text = result?;
+    match verb {
+        // After a successful up, make the project's published ports reachable
+        // from the Mac and report what was forwarded.
+        "up" => {
+            let summary = forward_ports(project, &remote, &name)?;
+            Ok(format!("{text}{summary}"))
+        }
+        // A stopped project's containers no longer listen, so its forwards go.
+        "stop" => {
+            forward::forget(project)?;
+            Ok(text)
+        }
+        _ => Ok(text),
+    }
 }
 
 #[cfg(test)]
@@ -672,5 +866,88 @@ mod tests {
         // A real registry error must never be mistaken for a flag problem.
         assert!(!unsupported_flag("manifest unknown"));
         assert!(!unsupported_flag("pull access denied for app"));
+    }
+
+    fn args(list: &[&str]) -> Vec<String> {
+        list.iter().map(|arg| (*arg).to_owned()).collect()
+    }
+
+    #[test]
+    fn verb_flags_are_allowlisted_and_normalized() {
+        assert_eq!(
+            verb_args(
+                "up",
+                &args(&["-d", "--build", "--force-recreate", "--remove-orphans"])
+            )
+            .unwrap(),
+            ["--build", "--force-recreate", "--remove-orphans"]
+        );
+        // Detached is the only mode, so the flag is accepted without repeating.
+        assert!(verb_args("up", &args(&["--detach"])).unwrap().is_empty());
+        assert_eq!(verb_args("down", &args(&["-v"])).unwrap(), ["--volumes"]);
+        assert_eq!(
+            verb_args("down", &args(&["--volumes", "--remove-orphans"])).unwrap(),
+            ["--volumes", "--remove-orphans"]
+        );
+        // Logs always get a bounded tail; build takes one optional service.
+        assert_eq!(verb_args("logs", &args(&[])).unwrap(), ["--tail", "200"]);
+        assert_eq!(
+            verb_args("logs", &args(&["web"])).unwrap(),
+            ["--tail", "200", "web"]
+        );
+        assert_eq!(verb_args("build", &args(&["web"])).unwrap(), ["web"]);
+
+        // Everything outside the allowlist fails instead of being dropped.
+        for (verb, bad) in [
+            ("up", "--remove-volumes"),
+            ("down", "--build"),
+            ("ps", "-a"),
+            ("stop", "web"),
+            ("logs", "-f"),
+            ("logs", "--tail"),
+            ("build", "--no-cache"),
+        ] {
+            let error = verb_args(verb, &args(&[bad])).unwrap_err();
+            assert!(
+                format!("{error:#}").contains("Unsupported"),
+                "{verb} {bad}: {error:#}"
+            );
+        }
+        // At most one service, and only a safe name.
+        assert!(verb_args("logs", &args(&["web", "db"])).is_err());
+        assert!(verb_args("logs", &args(&["../escape"])).is_err());
+        assert!(verb_args("build", &args(&["-x"])).is_err());
+    }
+
+    #[test]
+    fn published_ports_are_discovered_from_compose_ps() {
+        // Current Compose prints a JSON array of services with Publishers.
+        let array = r#"[
+            {"Service":"web","Publishers":[
+                {"URL":"0.0.0.0","TargetPort":80,"PublishedPort":18080,"Protocol":"tcp"},
+                {"URL":"::","TargetPort":80,"PublishedPort":18080,"Protocol":"tcp"},
+                {"URL":"0.0.0.0","TargetPort":53,"PublishedPort":15353,"Protocol":"udp"},
+                {"URL":"","TargetPort":9000,"PublishedPort":0,"Protocol":"tcp"}
+            ]},
+            {"Service":"db","Publishers":null}
+        ]"#;
+        assert_eq!(parse_published(array), [18080]);
+
+        // Older Compose prints one object per line and only a Ports string.
+        let lines = concat!(
+            r#"{"Service":"web","Ports":"0.0.0.0:18081->80/tcp, :::18081->80/tcp"}"#,
+            "\n",
+            r#"{"Service":"db","Ports":"0.0.0.0:15432->5432/tcp"}"#,
+            "\n",
+        );
+        assert_eq!(parse_published(lines), [15432, 18081]);
+
+        // Empty, malformed and non-TCP rows never become forwards.
+        assert!(parse_published("").is_empty());
+        assert!(parse_published("not json").is_empty());
+        assert!(
+            parse_published(r#"[{"Publishers":[{"PublishedPort":18082,"Protocol":"udp"}]}]"#)
+                .is_empty()
+        );
     }
 }
