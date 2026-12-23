@@ -1,7 +1,9 @@
 name: Release
 
 # Tag a commit (for example `git tag v0.1.0 && git push --tags`) to build and
-# attach an ad hoc signed developer build to a GitHub release.
+# attach a developer build to a GitHub release. Until a Developer ID signing
+# secret is configured, the artifact is ad hoc or Apple Development signed and
+# is not notarized.
 on:
   push:
     tags: ["v*"]
@@ -38,7 +40,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          notes="Developer build: signed with an Apple Development identity (or ad hoc on CI) and not notarized. Gatekeeper will not trust it on another Mac."
+          notes="Developer build: ad hoc or Apple Development signed (a Developer ID identity and notarization are not configured yet), so Gatekeeper will not trust it on another Mac."
           assets=(.build/Kiln-*.zip .build/Kiln-*.dmg .build/Kiln-*.sha256)
           if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
             # Re-running for an existing tag: replace the assets instead of failing.

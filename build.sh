@@ -19,12 +19,34 @@ fi
 echo "Engine after:  $(stat -f%z "$engine_bin") bytes (target $target)"
 cp "$engine_bin" "$bin/kiln-engine"
 swiftc -O -parse-as-library -target "$target" app/Sources/*.swift app/Sources/Models/*.swift app/Sources/Views/*.swift -o "$bin/Kiln"
-# Prefer the user's real signing identity; fall back to ad hoc on CI or a fresh Mac.
-identity="$(security find-identity -v -p codesigning 2>/dev/null | sed -n 's/^ *[0-9]*) [0-9A-F]* "\(.*\)"/\1/p' | head -1)"
+# Prefer a Developer ID identity (needed for notarization), then any real
+# identity, and fall back to ad hoc on CI or a fresh Mac.
+identities="$(security find-identity -v -p codesigning 2>/dev/null | sed -n 's/^ *[0-9]*) [0-9A-F]* "\(.*\)"/\1/p')"
+identity="${KILN_SIGN_IDENTITY:-$(printf '%s\n' "$identities" | sed -n '/^Developer ID Application:/p' | head -1)}"
+[ -n "$identity" ] || identity="$(printf '%s\n' "$identities" | head -1)"
 sign_id="${identity:--}"
-echo "Signing as: $sign_id"
-codesign --force --options runtime --timestamp=none --sign "$sign_id" "$bin/kiln-engine"
-codesign --force --options runtime --timestamp=none --sign "$sign_id" "$app"
+
+# A secure timestamp is required for notarization and only a Developer ID
+# certificate can get one; local development and ad hoc signatures skip it.
+case "$sign_id" in
+  "Developer ID"*) timestamp=(--timestamp) ;;
+  *) timestamp=(--timestamp=none) ;;
+esac
+echo "Signing as: $sign_id (${timestamp[0]})"
+codesign --force --options runtime "${timestamp[@]}" --sign "$sign_id" "$bin/kiln-engine"
+codesign --force --options runtime "${timestamp[@]}" --sign "$sign_id" "$app"
 codesign --verify --deep --strict "$app"
 echo "Signed by: $(codesign -dv --verbose=2 "$app" 2>&1 | sed -n 's/^Authority=//p' | head -1)"
+
+# Optional notarization: only when a notarytool keychain profile is supplied.
+if [ -n "${KILN_NOTARY_PROFILE:-}" ]; then
+  case "$sign_id" in
+    "Developer ID"*) scripts/notarize.sh "$app" ;;
+    *)
+      echo "KILN_NOTARY_PROFILE is set but '$sign_id' is not a Developer ID identity; not notarizing." >&2
+      exit 1
+      ;;
+  esac
+fi
+
 echo "Kiln $version ($build) built at $app"
