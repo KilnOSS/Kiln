@@ -6,14 +6,18 @@
 //! pinned to `linux/arm64`: Kiln never asks for amd64 and never uses Rosetta.
 
 use super::{command, vm};
-use crate::engine::{
-    model::target,
-    output::{checked, checked_tail},
+use crate::{
+    context,
+    engine::{
+        model::target,
+        output::{checked, checked_tail},
+    },
 };
 use anyhow::{bail, ensure, Context, Result};
 use std::{
     ffi::OsString,
     fs::{self, File},
+    io::Write,
     path::{Path, PathBuf},
     process::Command,
 };
@@ -153,29 +157,27 @@ pub(crate) fn context_size(root: &Path, limit: u64) -> Result<u64> {
     Ok(total)
 }
 
-/// Archive arguments for the context. `.git` and `.kiln` are excluded at every
-/// depth: repositories are noise and Kiln's state (SSH key, guest disk) must
-/// never enter an image.
-fn tar_args(context: &Path, dest: &Path) -> Vec<OsString> {
-    let mut args: Vec<OsString> = vec![
+/// Archive arguments for the context. The file list is NUL-separated and
+/// already filtered (`.dockerignore`, `.git`, `.kiln`), and `--no-recursion`
+/// keeps every listed entry exactly once instead of repeating the contents of
+/// each directory.
+fn tar_args(context: &Path, dest: &Path, list: &Path) -> Vec<OsString> {
+    vec![
+        "--null".into(),
+        "--no-recursion".into(),
         "-cf".into(),
         dest.as_os_str().to_owned(),
         "--no-xattrs".into(),
-    ];
-    for pattern in [".git", ".kiln"] {
-        for prefix in ["", "./", "*/", "./*/"] {
-            args.push(format!("--exclude={prefix}{pattern}").into());
-        }
-    }
-    args.push("-C".into());
-    args.push(context.as_os_str().to_owned());
-    args.push(".".into());
-    args
+        "-C".into(),
+        context.as_os_str().to_owned(),
+        "-T".into(),
+        list.as_os_str().to_owned(),
+    ]
 }
 
-pub(crate) fn tar_command(context: &Path, dest: &Path) -> Command {
+pub(crate) fn tar_command(context: &Path, dest: &Path, list: &Path) -> Command {
     let mut cmd = Command::new("/usr/bin/tar");
-    cmd.args(tar_args(context, dest));
+    cmd.args(tar_args(context, dest, list));
     cmd
 }
 
@@ -216,11 +218,20 @@ pub(crate) fn run(tag: &str, context: &str, dockerfile: Option<&str>) -> Result<
     ensure!(vm::is_running(), "Start the Docker VM first");
 
     context_size(&context, MAX_CONTEXT_BYTES)?;
+    // Apply .dockerignore here: the daemon does not apply it to a tar on stdin.
+    let ignore = context::Ignore::load(&context)?;
+    let selection = context::select(&context, dockerfile.as_deref().map(Path::new), &ignore)?;
+    let (list, mut handle) = vm::temp_file(&home, "build-list")?;
+    handle
+        .write_all(&selection.nul_list())
+        .with_context(|| "Could not write the build context list")?;
+    drop(handle);
+    let _list_cleanup = TempFile(list.clone());
     let (tar, handle) = vm::temp_file(&home, "build-context")?;
     // tar truncates the file in place, so the handle is not needed.
     drop(handle);
     let _cleanup = TempFile(tar.clone());
-    checked(&mut tar_command(&context, &tar))
+    checked(&mut tar_command(&context, &tar, &list))
         .with_context(|| "Could not archive the build context")?;
     let size = fs::metadata(&tar)
         .with_context(|| format!("Could not read {}", tar.display()))?
@@ -336,18 +347,22 @@ mod tests {
 
     #[test]
     fn tar_arguments_are_bounded_to_the_context() {
-        let args = tar_args(Path::new("/tmp/ctx"), Path::new("/tmp/out.tar"));
+        let args = tar_args(
+            Path::new("/tmp/ctx"),
+            Path::new("/tmp/out.tar"),
+            Path::new("/tmp/list"),
+        );
         let text = args
             .iter()
             .map(|arg| arg.to_string_lossy().into_owned())
             .collect::<Vec<_>>();
-        assert_eq!(&text[..3], ["-cf", "/tmp/out.tar", "--no-xattrs"]);
+        assert_eq!(&text[..3], ["--null", "--no-recursion", "-cf"]);
+        assert!(text.contains(&"/tmp/out.tar".to_owned()));
         assert!(text.contains(&"-C".to_owned()));
         assert!(text.contains(&"/tmp/ctx".to_owned()));
-        assert_eq!(text.last().map(String::as_str), Some("."));
-        for pattern in ["--exclude=.git", "--exclude=*/.git", "--exclude=.kiln"] {
-            assert!(text.iter().any(|arg| arg == pattern), "{pattern}");
-        }
+        // The pre-filtered list is the input, never a recursive ".".
+        assert_eq!(text[text.len() - 2..], ["-T", "/tmp/list"]);
+        assert!(!text.contains(&".".to_owned()));
     }
 
     #[test]
