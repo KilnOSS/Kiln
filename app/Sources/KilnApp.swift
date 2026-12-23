@@ -118,5 +118,9 @@ struct WorkspaceCommands: Commands {
         }.defaultSize(width: 1040, height: 650)
             .windowResizability(.contentMinSize)
             .commands { WorkspaceCommands() }
+        MenuBarExtra("Kiln", systemImage: "shippingbox") {
+            MenuBarView()
+        }
+        .menuBarExtraStyle(.window)
     }
 }
