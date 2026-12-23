@@ -70,9 +70,17 @@ apt:
     Acquire::http::Pipeline-Depth "0";
 package_update: true
 packages: [docker.io, docker-compose-v2]
-# Silence background refreshers before packages install so first boot is shorter.
+# Stop services this guest never uses before they start. Masking is
+# idempotent, `--now` also stops anything already running, and `|| true`
+# tolerates units this image does not ship.
 bootcmd:
-  - systemctl mask --now snapd.refresh.timer snapd.refresh.service unattended-upgrades.service apt-daily.timer apt-daily-upgrade.timer || true
+  - |
+    systemctl mask --now \
+      snapd.service snapd.socket snapd.seeded.service \
+      snapd.refresh.timer snapd.refresh.service \
+      ModemManager.service udisks2.service multipathd.service iscsid.service \
+      lxd-installer.socket ubuntu-fan.service apport.service \
+      unattended-upgrades.service apt-daily.timer apt-daily-upgrade.timer || true
 runcmd:
   # Raise kernel limits once, so a user's own sysctl edits survive.
   - |
@@ -131,6 +139,20 @@ runcmd:
         fi
       fi
     fi
+  # Shrink the initramfs to the modules the root disk actually needs. Most of
+  # the initramfs time was loading md/raid and running its xor benchmark for a
+  # guest with one virtio disk and no RAID. Only rebuild when the setting is
+  # not already in place, and drop it again if the rebuild fails so the next
+  # boot retries instead of leaving a half-applied config.
+  - |
+    set -eu
+    conf=/etc/initramfs-tools/conf.d/99-kiln-modules.conf
+    if command -v update-initramfs >/dev/null 2>&1 && [ ! -e "$conf" ]; then
+      printf 'MODULES=dep\n' >"$conf"
+      if ! update-initramfs -u -k all; then
+        rm -f "$conf"
+      fi
+    fi
   # Mount the read-only 9p export of ~/.kiln/shares. The device is fixed at VM
   # boot, so a guest that was created before sharing existed simply skips it;
   # the engine mounts it on demand or asks for a restart.
@@ -146,6 +168,19 @@ runcmd:
       mount -t 9p -o trans=virtio,version=9p2000.L,ro,cache=fscache,msize=1048576,access=any kiln /mnt/kiln || true
     fi
   - [touch, /var/lib/kiln-ready]
+  # Once the first boot has succeeded, stop re-running cloud-init's first-boot
+  # final modules on every boot. runcmd stays because it re-mounts /mnt/kiln
+  # and enables Docker; the rest already persisted to disk.
+  - |
+    set -eu
+    marker=/etc/cloud/cloud.cfg.d/99-kiln-steady.cfg
+    if [ -e /var/lib/kiln-ready ] && [ ! -e "$marker" ]; then
+      printf '%s\n' \
+        'cloud_final_modules:' \
+        '  - [runcmd, always]' \
+        '  - [final-message, always]' \
+        >"$marker"
+    fi
 CLOUD
   # Build beside the destination (same filesystem) so replacing an old seed is atomic.
   seed_tmp=$(mktemp -d seed.tmp.XXXXXX)

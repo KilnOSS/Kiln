@@ -6,14 +6,18 @@
 #     `docker ps -a` and reads its processes with `ps`. It never creates,
 #     starts, stops, pulls or deletes anything on OrbStack.
 #   * Every fixture is named kiln-check-bench-<date>-<pid>-<n> (containers) or
-#     kiln-check-bench-<date>-<pid>-mount (a directory under a mounted host
-#     share, only when one exists). A trap deletes exactly the names recorded
-#     in a per-run registry. Nothing else is touched, and the prefix makes
-#     repeated runs independent.
+#     kiln-check-bench-<date>-<pid>-mount (the host directory staged for the
+#     Docker host-share case). A trap deletes exactly the names recorded in a
+#     per-run registry. Nothing else is touched, and the prefix makes repeated
+#     runs independent.
 #   * The Kiln Docker VM is only used if it is ALREADY running. This script
 #     never boots it (`kiln-engine docker boot` / QEMU are never invoked).
 #   * No image is ever pulled; a workload whose image is missing is skipped.
-#   * No prune, no `orb stop`, no runtime shutdown, no writes to ~/.kiln.
+#   * No prune, no `orb stop`, no runtime shutdown, no pruning of ~/.kiln.
+#   * Host-share staging goes through the engine's own run path, which writes a
+#     content-addressed copy under the Kiln state dir. This script records the
+#     staged ids it created and removes only those; it never prunes the share
+#     root. The 9p export itself is read-only.
 #   * Docker endpoints are identified before measuring: the local CLI must
 #     really be OrbStack to be labelled OrbStack, and the Kiln VM daemon must
 #     be the VM's own daemon (matching the guest hostname), never a forwarded
@@ -38,7 +42,8 @@
 #   KILN_BENCH_WARMUP        discarded warmup samples per case (default 3, max 10)
 #   KILN_BENCH_SEED          RNG seed for round order (default: current epoch second)
 #   KILN_BENCH_MOUNT_RUNS    Apple bind-mount runs (default 10)
-#   KILN_BENCH_DOCKER_MOUNT_RUNS  Docker host-share mount runs (default: DOCKER_RUNS)
+#   KILN_BENCH_DOCKER_MOUNT_RUNS  Docker 9p host-share read runs (default:
+#                        DOCKER_RUNS, never fewer than 5)
 #   KILN_BENCH_MOUNT_MB      payload per bind-mount run in MiB (default 100)
 #   KILN_ENGINE             kiln-engine binary (default engine/target/release)
 #   CONTAINER               Apple container CLI (default /usr/local/bin/container)
@@ -65,11 +70,11 @@ MOUNT_MB="${KILN_BENCH_MOUNT_MB:-100}"
 FIXTURE_PREFIX="kiln-check-bench-$(date +%Y%m%d)-$$"
 WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/${FIXTURE_PREFIX}.XXXXXX")"
 REGISTRY="$WORK_DIR/fixtures.txt"
-DOCKER_MOUNT_REGISTRY="$WORK_DIR/docker-mounts.txt"
+SHARE_STAGE_REGISTRY="$WORK_DIR/share-stages.txt"
 MOUNT_DIR="$WORK_DIR/mount"
 mkdir -p "$MOUNT_DIR"
 : >"$REGISTRY"
-: >"$DOCKER_MOUNT_REGISTRY"
+: >"$SHARE_STAGE_REGISTRY"
 
 # SSH into the Kiln Docker VM exactly the way the engine does, but without a
 # persistent control socket so the harness never leaves state behind. Only
@@ -133,19 +138,14 @@ cleanup() {
       esac
     done <"$REGISTRY"
   fi
-  if [[ -s "$DOCKER_MOUNT_REGISTRY" ]]; then
-    while IFS= read -r dir; do
-      # Only remove absolute paths whose final component is this run's fixture
-      # name, and never a path containing a quote (the remote rm is quoted).
-      [[ "$dir" == /* ]] || continue
-      [[ "${dir##*/}" =~ ^kiln-check-bench-[0-9]{8}-[0-9]+-mount$ ]] || continue
-      [[ "$dir" != *"'"* && "$dir" != *$'\n'* ]] || continue
-      if docker_vm_ready; then
-        kiln_ssh 4 "rm -rf -- '$dir'" >/dev/null 2>&1
-      else
-        echo "warning: Kiln Docker VM unreachable; left directory $dir" >&2
-      fi
-    done <"$DOCKER_MOUNT_REGISTRY"
+  if [[ -s "$SHARE_STAGE_REGISTRY" ]]; then
+    while IFS= read -r id; do
+      # The engine names staged shares by a 32-hex content id. Only remove ids
+      # recorded by this run, and only directly under the share root.
+      [[ "$id" =~ ^[0-9a-f]{32}$ ]] || continue
+      # The engine stages under $HOME/.kiln/shares regardless of KILN_HOME.
+      rm -rf -- "$HOME/.kiln/shares/$id"
+    done <"$SHARE_STAGE_REGISTRY"
   fi
   rm -rf -- "$WORK_DIR"
   exit "$status"
@@ -214,7 +214,7 @@ echo
 
 export PREFIX="$FIXTURE_PREFIX" RUNS DOCKER_RUNS WARMUP SEED MOUNT_RUNS DOCKER_MOUNT_RUNS MOUNT_MB
 export CONTAINER DOCKER ENGINE MOUNT_DIR REGISTRY
-export DOCKER_VM DOCKER_VM_REASON KILN_HOME DOCKER_MOUNT_REGISTRY
+export DOCKER_VM DOCKER_VM_REASON KILN_HOME SHARE_STAGE_REGISTRY
 
 python3 - <<'PY'
 import json
@@ -245,7 +245,7 @@ REGISTRY = os.environ["REGISTRY"]
 DOCKER_VM = os.environ["DOCKER_VM"] == "1"
 DOCKER_VM_REASON = os.environ["DOCKER_VM_REASON"]
 KILN_HOME = os.environ["KILN_HOME"]
-DOCKER_MOUNT_REGISTRY = os.environ["DOCKER_MOUNT_REGISTRY"]
+SHARE_STAGE_REGISTRY = os.environ["SHARE_STAGE_REGISTRY"]
 ALPINE = "alpine:3.22"
 NGINX = "nginx:alpine"
 DEVNULL = subprocess.DEVNULL
@@ -983,73 +983,90 @@ else:
     print(f"  {'container -v host dir':<58} skipped: {ALPINE} not present")
 
 
-def docker_host_share():
-    if not DOCKER_VM:
-        return None, DOCKER_VM_REASON
-    try:
-        mounted = guest("findmnt -rn -o TARGET,FSTYPE", timeout=15)
-    except Exception as exc:
-        return None, f"could not list guest mounts: {exc!r}"
-    for line in mounted.stdout.splitlines():
-        parts = line.split()
-        if len(parts) < 2:
-            continue
-        target, fstype = parts[0], parts[1]
-        if target == "/":
-            continue
-        if fstype in ("virtiofs", "9p", "9p,virtiofs"):
-            return target, ""
-    return None, "no host share (virtiofs/9p) is mounted in the Kiln Docker VM"
+# The Docker provider path stages the host folder through the engine's own
+# `docker run` rewrite, which copies it under ~/.kiln/shares/<id>, mounts the
+# read-only 9p export at /mnt/kiln and hands Docker the guest path. The fixture
+# carries a per-sample marker so every sample stages a new content id: the
+# first read of that path is cold in the guest, the second is warm.
+SHARE_RUNS = max(5, DOCKER_MOUNT_RUNS)
+share_fixture = os.path.join(MOUNT_DIR, f"{PREFIX}-mount")
+share_payload = os.path.join(share_fixture, "payload.bin")
+dd_read_script = (
+    f"dd if=/mnt/payload.bin of=/dev/null bs=1M count={MOUNT_MB} 2>&1; "
+    "echo KILN-READ-SPLIT; "
+    f"dd if=/mnt/payload.bin of=/dev/null bs=1M count={MOUNT_MB} 2>&1"
+)
 
 
-share, share_reason = docker_host_share()
-if not docker_ok:
-    print(f"  {'docker -v host share':<58} skipped: {docker_reason}")
-elif not share:
-    print(f"  {'docker -v host share':<58} skipped: {share_reason}")
-elif not docker_has_image(ALPINE):
-    print(f"  {'docker -v host share':<58} skipped: {ALPINE} not present")
-else:
-    share_dir = f"{share.rstrip('/')}/{PREFIX}-mount"
+def record_staged(name):
     try:
-        made = guest(f"mkdir -p {shlex.quote(share_dir)}", timeout=30)
+        result = docker_cmd(
+            ["inspect", "-f", "{{range .Mounts}}{{.Source}}\n{{end}}", name],
+            timeout=30)
     except Exception:
-        made = None
-    if made is None or made.returncode != 0:
-        print(f"  {'docker -v host share':<58} skipped: host share {share} "
-              "is not writable from the guest")
-    else:
-        with open(DOCKER_MOUNT_REGISTRY, "a", encoding="utf-8") as fh:
-            fh.write(share_dir + "\n")
-        writes, reads = [], []
-        for index in range(2 + DOCKER_MOUNT_RUNS):
-            name = new_name()
-            register("docker", name)
-            try:
-                result = docker_cmd(
-                    ["run", "--rm", "--name", name,
-                     "-v", f"{share_dir}:/mnt", ALPINE, "sh", "-c", dd_script],
-                    timeout=300)
-                rates = parse_dd_rates(result.stdout)
-            except Exception:
-                rates = []
-            if index < 2:  # discarded warmup
+        return
+    if result.returncode != 0:
+        return
+    with open(SHARE_STAGE_REGISTRY, "a", encoding="utf-8") as fh:
+        for line in result.stdout.splitlines():
+            source = line.strip()
+            if not source.startswith("/mnt/kiln/"):
                 continue
-            if len(rates) >= 2:
-                writes.append(rates[0])
-                reads.append(rates[1])
-        print(f"  {'docker -v host share, write':<58} "
-              f"{mount_summary(writes, DOCKER_MOUNT_RUNS)}")
-        print(f"  {'docker -v host share, read':<58} "
-              f"{mount_summary(reads, DOCKER_MOUNT_RUNS)}")
-        if writes:
-            mount_medians["docker_write"] = statistics.median(writes)
-        if reads:
-            mount_medians["docker_read"] = statistics.median(reads)
+            staged_id = source.rsplit("/", 1)[-1]
+            if re.fullmatch(r"[0-9a-f]{32}", staged_id):
+                fh.write(staged_id + "\n")
+
+
+if not docker_ok:
+    print(f"  {'docker 9p host share':<58} skipped: {docker_reason}")
+elif not os.access(ENGINE, os.X_OK):
+    print(f"  {'docker 9p host share':<58} skipped: engine not built at {ENGINE}")
+elif not docker_has_image(ALPINE):
+    print(f"  {'docker 9p host share':<58} skipped: {ALPINE} not present")
+else:
+    os.makedirs(share_fixture, exist_ok=True)
+    subprocess.run(["dd", "if=/dev/zero", f"of={share_payload}", "bs=1048576",
+                    f"count={MOUNT_MB}"], stdout=DEVNULL, stderr=DEVNULL)
+    cold_reads, warm_reads = [], []
+    for index in range(2 + SHARE_RUNS):
+        with open(os.path.join(share_fixture, "marker"), "w",
+                  encoding="utf-8") as fh:
+            fh.write(f"{PREFIX}-{index}\n")
+        name = new_name()
+        register("docker", name)
+        rates = []
         try:
-            guest(f"rm -rf -- {shlex.quote(share_dir)}", timeout=30)
+            started = subprocess.run(
+                [ENGINE, "docker", "run", name, ALPINE,
+                 "-v", f"{share_fixture}:/mnt:ro", "sh", "-c", dd_read_script],
+                stdout=DEVNULL, stderr=DEVNULL, timeout=300)
+            if started.returncode == 0:
+                record_staged(name)
+                waited = docker_cmd(["wait", name], timeout=300)
+                logs = docker_cmd(["logs", name], timeout=60)
+                codes = waited.stdout.strip().splitlines()
+                if waited.returncode == 0 and codes and codes[-1] == "0":
+                    rates = parse_dd_rates(logs.stdout + "\n" + logs.stderr)
         except Exception:
-            pass
+            rates = []
+        finally:
+            try:
+                docker_cmd(["rm", "-f", name], timeout=60)
+            except Exception:
+                pass
+        if index < 2:  # discarded warmup
+            continue
+        if len(rates) >= 2:
+            cold_reads.append(rates[0])
+            warm_reads.append(rates[1])
+    print(f"  {'docker 9p host share, cold read':<58} "
+          f"{mount_summary(cold_reads, SHARE_RUNS)}")
+    print(f"  {'docker 9p host share, warm read':<58} "
+          f"{mount_summary(warm_reads, SHARE_RUNS)}")
+    if cold_reads:
+        mount_medians["docker_share_cold"] = statistics.median(cold_reads)
+    if warm_reads:
+        mount_medians["docker_share_warm"] = statistics.median(warm_reads)
 
 print(f"  {'docker -v shared dir (OrbStack)':<58} skipped: OrbStack is read-only in this harness")
 print()
@@ -1057,14 +1074,16 @@ print()
 print("== Bind-mount comparison (median MB/s; NOT a ranking) ==")
 print(f"  {'metric':<26} {'OrbStack':>12} {'Kiln/Apple':>12} {'Kiln/Docker':>12}")
 for label, apple_key, docker_key in [
-    ("write", "apple_write", "docker_write"),
-    ("read", "apple_read", "docker_read"),
+    ("write (100 MiB)", "apple_write", None),
+    ("read, warm (100 MiB)", "apple_read", "docker_share_warm"),
+    ("read, cold (100 MiB)", None, "docker_share_cold"),
 ]:
     print(f"  {label:<26} {'not measured':>12} "
           f"{cell(mount_medians.get(apple_key)):>12} "
           f"{cell(mount_medians.get(docker_key)):>12}")
-print("  Different mount mechanisms (Apple shared dir vs Docker host share vs")
-print("  OrbStack virtiofs): not comparable. dd read may be page cache and the")
+print("  Not comparable (C2): Apple shared dir vs Docker read-only 9p host share")
+print("  are different mechanisms, and OrbStack's VirtioFS numbers are not")
+print("  measured here (read-only policy). dd read may be page cache and the")
 print("  write rate excludes durability.")
 print()
 

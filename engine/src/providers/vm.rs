@@ -120,12 +120,14 @@ pub(crate) fn ssh() -> Result<Command> {
     Ok(cmd)
 }
 
-/// A short, non-interactive probe: connect within two seconds and run a
-/// trivial command. It is the cheapest way to tell "guest is up" from
-/// "guest is still booting" without blocking the UI.
+/// A short, non-interactive probe: connect within two seconds and confirm the
+/// Docker daemon actually answers. SSH alone goes up before `docker.service`,
+/// so `true` would report ready too early; `docker info` is the real gate.
+/// The remote command is bounded by `timeout` so a wedged daemon cannot hold
+/// the probe open, and the SSH connect timeout stays at two seconds.
 fn probe_args() -> Vec<String> {
     let mut args = ssh_args("2");
-    args.push("true".to_owned());
+    args.push("timeout 5 docker info".to_owned());
     args
 }
 
@@ -641,10 +643,18 @@ mod tests {
             .windows(2)
             .any(|pair| pair == ["-o", "ConnectTimeout=2"]));
         assert!(fast.windows(2).any(|pair| pair == ["-o", "BatchMode=yes"]));
-        assert_eq!(fast.last().map(String::as_str), Some("true"));
+        // Ready means Docker answers, not merely that SSH does, and the remote
+        // command is bounded without waiting forever on a wedged daemon.
+        assert_eq!(
+            fast.last().map(String::as_str),
+            Some("timeout 5 docker info")
+        );
         assert!(fast.iter().any(|arg| arg == "ubuntu@127.0.0.1"));
-        // No option is ever folded into one shell-like string.
-        assert!(!fast.iter().any(|arg| arg.contains(' ')));
+        // Every option stays its own argument; only the remote command is a
+        // single string, as ssh expects.
+        assert!(fast[..fast.len() - 1]
+            .iter()
+            .all(|arg| !arg.contains(char::is_whitespace)));
         // Regular guest calls keep the longer connect timeout.
         assert!(ssh_args("4").contains(&"ConnectTimeout=4".to_owned()));
     }
