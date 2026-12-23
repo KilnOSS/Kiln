@@ -22,6 +22,9 @@ final class Inventory {
     private struct Key: Hashable {
         let runtime: Runtime
         let resource: Resource
+        /// Extra identity for resources that are fetched with arguments, such
+        /// as the Kubernetes namespace. Empty for ordinary listings.
+        let scope: String
     }
 
     /// A settled reply. Deliberately holds no Task and no fetch closure, so a
@@ -187,9 +190,9 @@ final class Inventory {
         }
     }
 
-    func load(_ runtime: Runtime, _ resource: Resource,
+    func load(_ runtime: Runtime, _ resource: Resource, scope: String = "",
               fetch: @escaping @MainActor () async -> Reply) async -> Reply {
-        let key = Key(runtime: runtime, resource: resource)
+        let key = Key(runtime: runtime, resource: resource, scope: scope)
         let now = ContinuousClock.now
         sweep(expiredBefore: now)
         if let hit = cached[key], hit.expiry > now {
@@ -537,6 +540,9 @@ struct Item: Decodable, Identifiable, Sendable {
     /// Nested detail for a machine row. Optional so catalog rows, ordinary
     /// container rows and older engines keep decoding.
     let machine: MachineInfo?
+    /// Nested Kubernetes metadata for pod, service, forward and status rows.
+    /// Optional so every non-Kubernetes row and older engine keeps decoding.
+    let k8s: K8sMeta?
     /// Stable identity computed once per decoded row. Joining the fields on
     /// every access allocated a fresh String each time SwiftUI asked for it.
     /// `id` is derived, not part of the JSON contract.
@@ -544,7 +550,7 @@ struct Item: Decodable, Identifiable, Sendable {
 
     enum CodingKeys: String, CodingKey {
         case key, name, source, state, detail, project, limits, localPorts
-        case total, active, size, reclaimable, sizeText, reclaimableText, machine
+        case total, active, size, reclaimable, sizeText, reclaimableText, machine, k8s
     }
 
     init(key: String, name: String, source: String = "", state: String = "",
@@ -552,7 +558,8 @@ struct Item: Decodable, Identifiable, Sendable {
          localPorts: [UInt16]? = nil,
          total: UInt64? = nil, active: UInt64? = nil, size: UInt64? = nil,
          reclaimable: UInt64? = nil, sizeText: String? = nil,
-         reclaimableText: String? = nil, machine: MachineInfo? = nil) {
+         reclaimableText: String? = nil, machine: MachineInfo? = nil,
+         k8s: K8sMeta? = nil) {
         self.key = key
         self.name = name
         self.source = source
@@ -568,6 +575,7 @@ struct Item: Decodable, Identifiable, Sendable {
         self.sizeText = sizeText
         self.reclaimableText = reclaimableText
         self.machine = machine
+        self.k8s = k8s
         // Interpolation appends into one buffer; the array literal plus
         // `joined` allocated an array and a second string per row.
         self.id = "\(key):\(name):\(source)"
@@ -592,9 +600,43 @@ struct Item: Decodable, Identifiable, Sendable {
             reclaimable: try container.decodeIfPresent(UInt64.self, forKey: .reclaimable),
             sizeText: try container.decodeIfPresent(String.self, forKey: .sizeText),
             reclaimableText: try container.decodeIfPresent(String.self, forKey: .reclaimableText),
-            machine: try container.decodeIfPresent(MachineInfo.self, forKey: .machine)
+            machine: try container.decodeIfPresent(MachineInfo.self, forKey: .machine),
+            k8s: try container.decodeIfPresent(K8sMeta.self, forKey: .k8s)
         )
     }
+}
+
+/// The nested `k8s` object the Kubernetes engine actions attach to an item.
+/// Every field is optional: status, pod, service and forward rows each fill a
+/// different subset, and a missing value stays nil instead of being guessed.
+struct K8sMeta: Decodable, Equatable, Sendable {
+    let kind: String?
+    let context: String?
+    let namespace: String?
+    /// Normalized lowercase token (`running`, `stopped`, `pending`, …). The UI
+    /// maps this to severity and never parses the display `state` text.
+    let phase: String?
+    let ready: String?
+    let restarts: UInt32?
+    let node: String?
+    let age: String?
+    let ageSeconds: UInt64?
+    let image: String?
+    let ports: [String]?
+    let clusterIP: String?
+    let selector: String?
+    let related: [String]?
+    let localPort: UInt16?
+    let remotePort: UInt16?
+    let target: String?
+    let healthy: Bool?
+    let warn: String?
+    /// Status rows: the API tunnel and kubeconfig exist, the k3s version, and
+    /// whether the unit is enabled at guest boot (it must stay disabled).
+    let tunnel: Bool?
+    let kubeconfig: Bool?
+    let version: String?
+    let boot: Bool?
 }
 
 /// The nested `machine` object of an inventory or catalog item. Every field is

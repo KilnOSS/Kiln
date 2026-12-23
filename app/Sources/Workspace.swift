@@ -95,6 +95,19 @@ struct Workspace: View {
     @State private var composeFilter: String?
     @State private var showPalette = false
     @State private var pendingCommand: CommandInvocation?
+    /// Kubernetes namespace argument. Empty means "All namespaces", which is
+    /// also the engine's widest scope for Pods and Services.
+    @SceneStorage("kiln.k8sNamespace") private var k8sNamespace = ""
+    /// Last read-only `k8s-status` reply for the inline strip. Never polled.
+    @State private var k8sStatus: Reply?
+    @State private var kubeconfig: KubeconfigInfo?
+    @State private var kubeconfigBusy = false
+    @State private var forwardRequest: K8sForwardRequest?
+    /// Forwards started from this session. There is no list action, so the UI
+    /// never pretends to know about tunnels it did not start.
+    @State private var forwards: [K8sForward] = []
+    @State private var forwardBusy: UInt16?
+    @State private var logTarget: PodLogTarget?
 
     /// The single place that derives rows. Every mutation of its inputs must call
     /// this: snapshot assignment, query, sortColumn and sortAscending.
@@ -317,6 +330,15 @@ struct Workspace: View {
         .sheet(item: $shellTarget) { item in
             TerminalSheet(runtime: runtime, item: item)
         }
+        .sheet(item: $logTarget) { target in
+            PodLogSheet(target: target, provider: runtime)
+        }
+        .sheet(item: $kubeconfig) { info in
+            KubeconfigSheet(info: info)
+        }
+        .sheet(item: $forwardRequest) { request in
+            ForwardSheet(request: request, provider: runtime, forwards: $forwards)
+        }
         .sheet(isPresented: $showStorage) {
             StorageSheet(runtime: runtime, isPresented: $showStorage)
         }
@@ -332,6 +354,15 @@ struct Workspace: View {
         .onChange(of: sortAscending) { rebuildRows() }
         .onChange(of: resource) { resetForResource() }
         .onChange(of: runtime) { old, new in resetForRuntime(old, new) }
+        .onChange(of: k8sNamespace) {
+            // The cache key includes the namespace, so switching scope never
+            // serves another namespace's rows. Clear the table while it loads.
+            guard resource.isKubernetes else { return }
+            selection = nil
+            snapshot = nil
+            rows = []
+            refresh = UUID()
+        }
         .onChange(of: composeFile) { resetComposeOutput() }
         .onChange(of: project) { resetComposeOutput() }
         .task(id: runtime.rawValue + resource.rawValue + refresh.uuidString) {
@@ -347,11 +378,17 @@ struct Workspace: View {
 
     private func loadSection() async {
         let provider = runtime, section = resource
-        let reply = await inventory.load(provider, section) {
+        let namespaceArgs = k8sNamespace.isEmpty
+            ? ["--all-namespaces"] : ["--namespace", k8sNamespace]
+        let scope = section.isKubernetes ? k8sNamespace : ""
+        let reply = await inventory.load(provider, section, scope: scope) {
             if section == .machines {
                 // Machines dispatch under their own provider token; the
                 // runtime picker only decides which cached copy is shown.
                 return await Reply.request(provider: "machine", ["list"])
+            }
+            if section.isKubernetes {
+                return await Reply.request(provider, [section.rawValue] + namespaceArgs)
             }
             return await Reply.request(provider, [section.rawValue])
         }
@@ -362,6 +399,23 @@ struct Workspace: View {
         }
         reconcilePending()
         rebuildRows()
+        // The status strip is read-only and shares the same 20 s cache. It is
+        // fetched after the table so the page renders immediately.
+        if section.isKubernetes, provider == .docker {
+            await loadK8sStatus(provider)
+        }
+    }
+
+    private func loadK8sStatus(_ provider: Runtime) async {
+        let reply = await inventory.load(provider, .pods, scope: "k8s-status") {
+            await Reply.request(provider, ["k8s-status"])
+        }
+        guard !Task.isCancelled else { return }
+        k8sStatus = reply
+    }
+
+    private var k8sStatusItem: Item? {
+        k8sStatus?.items?.first { $0.k8s?.kind == "status" }
     }
 
     /// The one closure bag still injected through `FocusedValues`, so the menu,
@@ -408,7 +462,8 @@ struct Workspace: View {
             blockingSheetPresented: showResult || showRun || showCreate
                 || showCompose || showUpdate || showStorage || showMachineCreate
                 || machineLogs != nil || machineDelete != nil
-                || statsTarget != nil || logsTarget != nil || shellTarget != nil,
+                || statsTarget != nil || logsTarget != nil || shellTarget != nil
+                || logTarget != nil || kubeconfig != nil || forwardRequest != nil,
             paletteVisible: showPalette
         )
     }
@@ -492,6 +547,30 @@ struct Workspace: View {
     }
 
     @ViewBuilder private var content: some View {
+        VStack(spacing: 0) {
+            if resource.isKubernetes {
+                K8sStatusBar(
+                    item: k8sStatusItem,
+                    error: k8sStatus?.error,
+                    busy: busy,
+                    onStart: { act("Kubernetes", ["k8s-start"]) },
+                    onKubeconfig: { fetchKubeconfig() }
+                )
+                K8sNamespaceBar(namespace: $k8sNamespace)
+                if resource == .services {
+                    K8sForwardBar(
+                        forwards: forwards,
+                        busyPort: forwardBusy,
+                        onStop: { stopForward($0) }
+                    )
+                }
+                Divider()
+            }
+            pageContent
+        }
+    }
+
+    @ViewBuilder private var pageContent: some View {
         if let snapshot {
             if let error = snapshot.error {
                 if resource == .machines {
@@ -582,6 +661,14 @@ struct Workspace: View {
     }
 
     @ViewBuilder private func rowActions(_ row: Row) -> some View {
+        if resource == .services {
+            serviceActions(row)
+        } else {
+            containerActions(row)
+        }
+    }
+
+    @ViewBuilder private func containerActions(_ row: Row) -> some View {
         let item = row.item
         let running = row.running
         Button(running ? "Stop" : "Start") { act(item.name, [running ? "stop" : "start", item.key]) }
@@ -611,7 +698,13 @@ struct Workspace: View {
         if resource == .containers {
             rowActions(row)
         } else if resource == .pods {
-            Button("Logs") { podLogs(row.item) }
+            Button("Logs…") { podLogs(row.item) }
+            Button("Copy Pod Name") { copy(row.item.name) }
+            if let namespace = row.item.k8s?.namespace {
+                Button("Copy Namespace") { copy(namespace) }
+            }
+        } else if resource == .services {
+            serviceActions(row)
         } else if !resource.isKubernetes {
             if resource == .images {
                 Button("Run") { prepareRun(runtime == .apple ? row.name : row.item.key) }
@@ -624,11 +717,114 @@ struct Workspace: View {
         }
     }
 
-    /// Pod keys are `<context>/<namespace>/pod/<name>`.
-    private func podLogs(_ item: Item) {
+    /// The namespace a row belongs to, from the engine metadata when present
+    /// and otherwise from `<context>/<namespace>/<kind>/<name>`.
+    private func namespace(of item: Item) -> String {
+        if let namespace = item.k8s?.namespace, !namespace.isEmpty { return namespace }
         let parts = item.key.split(separator: "/")
-        guard parts.count == 4 else { return }
-        act("Logs", ["pod-logs", String(parts[1]), String(parts[3])])
+        return parts.count >= 3 ? String(parts[1]) : "default"
+    }
+
+    private func podLogs(_ item: Item) {
+        logTarget = PodLogTarget(namespace: namespace(of: item), pod: item.name)
+    }
+
+    @ViewBuilder private func serviceActions(_ row: Row) -> some View {
+        let item = row.item
+        let namespace = namespace(of: item)
+        let target = "svc/\(item.name)"
+        if let forward = forwards.first(where: {
+            $0.namespace == namespace && $0.target == target
+        }) {
+            Button("Open \(forward.url.absoluteString)") {
+                NSWorkspace.shared.open(forward.url)
+            }
+            Button("Copy Local URL") { copy(forward.url.absoluteString) }
+            Button("Stop Forward on \(forward.localPort)") { stopForward(forward) }
+                .disabled(forwardBusy != nil)
+        } else {
+            Button("Forward Port…") {
+                forwardRequest = K8sForwardRequest(
+                    namespace: namespace,
+                    service: item.name,
+                    remotePorts: K8sPorts.numbers(item.k8s?.ports)
+                )
+            }
+        }
+        if let clusterIP = item.k8s?.clusterIP, !clusterIP.isEmpty {
+            Button("Copy Cluster IP") { copy(clusterIP) }
+        }
+        Button("Copy Service Name") { copy(item.name) }
+    }
+
+    /// Stops the tunnel first and only forgets the forward when the engine
+    /// reports success. A failure keeps the row so nothing is removed silently.
+    private func stopForward(_ forward: K8sForward) {
+        guard forwardBusy == nil else { return }
+        forwardBusy = forward.localPort
+        Task {
+            let reply = await Reply.request(
+                runtime, ["k8s-forward-stop", String(forward.localPort)]
+            )
+            forwardBusy = nil
+            if let error = reply.error {
+                title = "Stop Forward"
+                message = error
+                showResult = true
+                AccessibilityNotification.Announcement(
+                    "Stopping the forward failed. \(error)").post()
+            } else {
+                forwards.removeAll { $0.localPort == forward.localPort }
+                AccessibilityNotification.Announcement(
+                    "Stopped forwarding on 127.0.0.1:\(forward.localPort)").post()
+            }
+        }
+    }
+
+    private func fetchKubeconfig() {
+        guard !kubeconfigBusy else { return }
+        kubeconfigBusy = true
+        Task {
+            let reply = await Reply.request(
+                runtime, ["k8s-kubeconfig"], timeout: Reply.actionTimeout)
+            kubeconfigBusy = false
+            if let error = reply.error {
+                title = "Kubeconfig"
+                message = error
+                showResult = true
+                AccessibilityNotification.Announcement(
+                    "Kubeconfig failed. \(error)").post()
+                return
+            }
+            let output = reply.output ?? ""
+            if let path = Self.kubeconfigPath(in: output) {
+                kubeconfig = KubeconfigInfo(path: path)
+                AccessibilityNotification.Announcement("Kubeconfig ready").post()
+            } else {
+                // Never guess a path, and never show file contents.
+                title = "Kubeconfig"
+                message = output.isEmpty
+                    ? "The engine returned no kubeconfig path." : output
+                showResult = true
+            }
+        }
+    }
+
+    private static func kubeconfigPath(in output: String) -> String? {
+        for line in output.split(separator: "\n") {
+            let text = line.trimmingCharacters(in: .whitespaces)
+            if text.hasPrefix("Wrote ") {
+                let path = String(text.dropFirst("Wrote ".count))
+                if !path.isEmpty { return path }
+            }
+        }
+        return nil
+    }
+
+    private func copy(_ value: String) {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(value, forType: .string)
+        AccessibilityNotification.Announcement("Copied \(value)").post()
     }
 
     private var stopTitle: String {
@@ -657,6 +853,7 @@ struct Workspace: View {
         composeFilter = nil
         composeError = nil
         composeOutput = nil
+        k8sStatus = nil
         if new == .apple && resource.isKubernetes {
             resource = .containers
         }
@@ -893,7 +1090,11 @@ struct Workspace: View {
         let shell = args.first == "exec"
         if !shell { selected = nil }
         Task {
-            let reply = await Reply.request(provider, args)
+            // Kubernetes lifecycle actions can wait for node readiness, so
+            // they get the long budget; ordinary verbs keep the short one.
+            let timeout = args.first?.hasPrefix("k8s-") == true
+                ? Reply.actionTimeout : Reply.listingTimeout
+            let reply = await Reply.request(provider, args, timeout: timeout)
             if let key {
                 if reply.error != nil || pending[key] == nil {
                     // Roll back to the last real snapshot and surface failure.

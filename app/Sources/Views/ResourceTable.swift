@@ -91,6 +91,15 @@ struct ResourceTable<RowMenu: View, ContextMenu: View>: View {
                     .accessibilityHint(actionsHint)
                 } else if isPods {
                     Button("Logs") { onPrimary(row) }
+                    .accessibilityLabel("Logs for pod \(row.name)")
+                } else if resource == .services {
+                    Menu {
+                        rowMenu(row)
+                    } label: { Image(systemName: "ellipsis.circle") }
+                    .menuStyle(.borderlessButton)
+                    .menuIndicator(.hidden)
+                    .accessibilityLabel("Actions for service \(row.name)")
+                    .accessibilityHint("Forward a port, copy the address or stop a forward")
                 } else if isImages {
                     Button("Run") { onRunImage(row) }
                 }

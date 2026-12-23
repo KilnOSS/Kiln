@@ -73,6 +73,15 @@ struct Row: Identifiable {
                 machine.sshPort.map { String($0) } ?? "",
             ])
         }
+        // Kubernetes rows carry namespace, node, image, selector and ports in
+        // the nested object; include them so search matches the table detail.
+        if let k8s = item.k8s {
+            fields.append(contentsOf: [
+                k8s.kind ?? "", k8s.namespace ?? "", k8s.phase ?? "", k8s.node ?? "",
+                k8s.image ?? "", k8s.clusterIP ?? "", k8s.selector ?? "",
+                k8s.target ?? "", (k8s.ports ?? []).joined(separator: " "),
+            ])
+        }
         self.searchFields = fields
         self.portLinks = (item.localPorts ?? []).compactMap { port in
             URL(string: "http://127.0.0.1:\(port)").map { PortLink(port: port, url: $0) }

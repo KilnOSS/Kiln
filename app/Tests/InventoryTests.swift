@@ -556,6 +556,115 @@ final class Payload {}
         let composeRowReply = try? JSONDecoder().decode(Reply.self, from: composeRowJSON)
         precondition(composeRowReply?.items?.first?.project == "supabase")
 
+        // Kubernetes rows carry one optional nested `k8s` object. A pod fills
+        // readiness, restarts, node, age, image and ports; unrelated fields
+        // stay nil instead of being guessed.
+        let podK8sJSON = Data(#"""
+        {"items":[{"key":"kiln-docker/default/pod/nginx-abc","name":"nginx-abc",
+          "source":"nginx:1.27","state":"Running",
+          "detail":"Ready 1/1 · 0 restarts · kiln-docker · 3d",
+          "limits":"cpu=100m mem=128Mi","localPorts":[],
+          "k8s":{"kind":"pod","context":"kiln-docker","namespace":"default",
+                 "phase":"running","ready":"1/1","restarts":2,"node":"kiln-docker",
+                 "age":"3d","ageSeconds":259200,"image":"nginx:1.27",
+                 "ports":["80/TCP"]}}]}
+        """#.utf8)
+        do {
+            let reply = try JSONDecoder().decode(Reply.self, from: podK8sJSON)
+            let meta = reply.items?.first?.k8s
+            precondition(meta?.kind == "pod")
+            precondition(meta?.context == "kiln-docker")
+            precondition(meta?.namespace == "default")
+            precondition(meta?.phase == "running")
+            precondition(meta?.ready == "1/1")
+            precondition(meta?.restarts == 2)
+            precondition(meta?.node == "kiln-docker")
+            precondition(meta?.age == "3d")
+            precondition(meta?.ageSeconds == 259200)
+            precondition(meta?.image == "nginx:1.27")
+            precondition(meta?.ports == ["80/TCP"])
+            precondition(meta?.clusterIP == nil)
+            precondition(meta?.localPort == nil)
+        } catch {
+            preconditionFailure("Kubernetes pod rows should decode: \(error)")
+        }
+
+        // A service adds the cluster IP, selector and service ports.
+        let serviceK8sJSON = Data(#"""
+        {"items":[{"key":"kiln-docker/default/service/nginx","name":"nginx",
+          "source":"ClusterIP","state":"Active","detail":"ClusterIP 10.43.0.10 · 80/TCP",
+          "limits":"","localPorts":[],
+          "k8s":{"kind":"service","context":"kiln-docker","namespace":"default",
+                 "phase":"active","clusterIP":"10.43.0.10","ports":["80/TCP → 8080"],
+                 "selector":"app=nginx","age":"3d","ageSeconds":259200}}]}
+        """#.utf8)
+        do {
+            let reply = try JSONDecoder().decode(Reply.self, from: serviceK8sJSON)
+            let meta = reply.items?.first?.k8s
+            precondition(meta?.kind == "service")
+            precondition(meta?.clusterIP == "10.43.0.10")
+            precondition(meta?.ports == ["80/TCP → 8080"])
+            precondition(meta?.selector == "app=nginx")
+            precondition(meta?.restarts == nil)
+        } catch {
+            preconditionFailure("Kubernetes service rows should decode: \(error)")
+        }
+
+        // A forward carries the loopback and remote ports plus liveness.
+        let forwardK8sJSON = Data(#"""
+        {"items":[{"key":"forward/127.0.0.1:18080","name":"18080",
+          "source":"10.43.0.10:80","state":"Active",
+          "detail":"127.0.0.1:18080 → 10.43.0.10:80 · pid 4242","localPorts":[18080],
+          "k8s":{"kind":"forward","context":"kiln-docker","phase":"active",
+                 "localPort":18080,"remotePort":80,"target":"10.43.0.10","healthy":true}}]}
+        """#.utf8)
+        do {
+            let reply = try JSONDecoder().decode(Reply.self, from: forwardK8sJSON)
+            let item = reply.items?.first
+            let meta = item?.k8s
+            precondition(item?.localPorts == [18080])
+            precondition(meta?.kind == "forward")
+            precondition(meta?.localPort == 18080)
+            precondition(meta?.remotePort == 80)
+            precondition(meta?.target == "10.43.0.10")
+            precondition(meta?.healthy == true)
+        } catch {
+            preconditionFailure("Kubernetes forward rows should decode: \(error)")
+        }
+
+        // A status row adds the tunnel/kubeconfig booleans and the k3s version.
+        let statusK8sJSON = Data(#"""
+        {"items":[{"key":"kiln-docker/cluster","name":"Kiln Docker VM",
+          "source":"k3s v1.37.4+k3s1","state":"Running",
+          "detail":"Node Ready · k3s 120 MiB RSS · API 127.0.0.1:6445","limits":"",
+          "localPorts":[],
+          "k8s":{"kind":"status","context":"kiln-docker","phase":"running",
+                 "healthy":true,"tunnel":true,"kubeconfig":true,
+                 "version":"v1.37.4+k3s1","boot":false}}]}
+        """#.utf8)
+        do {
+            let reply = try JSONDecoder().decode(Reply.self, from: statusK8sJSON)
+            let meta = reply.items?.first?.k8s
+            precondition(meta?.kind == "status")
+            precondition(meta?.phase == "running")
+            precondition(meta?.healthy == true)
+            precondition(meta?.tunnel == true)
+            precondition(meta?.kubeconfig == true)
+            precondition(meta?.version == "v1.37.4+k3s1")
+            precondition(meta?.boot == false)
+        } catch {
+            preconditionFailure("Kubernetes status rows should decode: \(error)")
+        }
+
+        // Every `k8s` field is optional, and a row without the object still
+        // decodes to nil.
+        let minimalK8sJSON = Data(
+            #"{"items":[{"key":"k","name":"n","k8s":{"kind":"service"}}]}"#.utf8)
+        let minimalK8s = try? JSONDecoder().decode(Reply.self, from: minimalK8sJSON)
+        precondition(minimalK8s?.items?.first?.k8s?.kind == "service")
+        precondition(minimalK8s?.items?.first?.k8s?.phase == nil)
+        precondition(containerReply?.items?.first?.k8s == nil)
+
         // A machine row carries one nested machine object. Inventory fields
         // decode, and a row without `machine` keeps decoding as before.
         precondition(Resource.machines.symbol == "desktopcomputer")
