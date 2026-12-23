@@ -286,6 +286,7 @@ enum CommandIntent {
     case openCreateSheet(Resource)
     case openCompose
     case openConsole(Item)
+    case openLogs(Item)
     case liveStats(Item)
     case copy(String)
     case open(URL)
@@ -557,7 +558,7 @@ enum CommandCatalog {
                 guard let subject = invocation.subject else { return .none }
                 return subject.running
                     ? .openConsole(subject.item)
-                    : .engine(caption: "Logs", arguments: ["logs", subject.item.key])
+                    : .openLogs(subject.item)
             }
         ),
         CommandDescriptor(
@@ -653,7 +654,7 @@ enum CommandCatalog {
             availability: subject,
             action: { invocation, _ in
                 guard let subject = invocation.subject else { return .none }
-                return .engine(caption: "Logs", arguments: ["logs", subject.item.key])
+                return .openLogs(subject.item)
             }
         ),
         CommandDescriptor(

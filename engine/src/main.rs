@@ -26,7 +26,14 @@ fn delete_target(args: &[String]) -> Result<(&str, &str)> {
     Ok((target(kind)?, target(id)?))
 }
 
-fn run(args: &[String]) -> Result<Value> {
+/// A normal action returns the one-shot JSON reply; a streaming action has
+/// already written its frames to stdout, so `main` must print nothing more.
+enum Outcome {
+    Reply(Value),
+    Streamed,
+}
+
+fn run(args: &[String]) -> Result<Outcome> {
     let [provider, action, rest @ ..] = args else {
         bail!("Expected engine and action")
     };
@@ -81,7 +88,7 @@ fn run(args: &[String]) -> Result<Value> {
                     .map(|v| crate::engine::model::row(v, action, d))
                     .collect::<Result<Vec<_>>>()?
             };
-            return Ok(json!({"items": items}));
+            return Ok(Outcome::Reply(json!({"items": items})));
         }
         "boot" if d => vm::start()?,
         "boot" => {
@@ -174,7 +181,7 @@ fn run(args: &[String]) -> Result<Value> {
                             entry.container_id = text.trim().to_owned();
                         }
                         forward::save(&home, &ledger)?;
-                        return Ok(json!({
+                        return Ok(Outcome::Reply(json!({
                             "items": [{
                                 "container": name,
                                 "hostPort": host,
@@ -182,7 +189,7 @@ fn run(args: &[String]) -> Result<Value> {
                                 "url": format!("http://127.0.0.1:{host}"),
                             }],
                             "output": text,
-                        }));
+                        })));
                     }
                     Err(error) => {
                         let _ = forward::remove_forward(host);
@@ -277,7 +284,7 @@ fn run(args: &[String]) -> Result<Value> {
                 let raw = call("system df", &["system", "df", "--format", "json"])?;
                 let items = disk_rows(&raw)?;
                 let output = disk_summary(&items);
-                return Ok(json!({"items": items, "output": output}));
+                return Ok(Outcome::Reply(json!({"items": items, "output": output})));
             }
             call("system df", &["system", "df"])?
         }
@@ -296,6 +303,12 @@ fn run(args: &[String]) -> Result<Value> {
         "logs" => {
             let cmd = log_command(d, rest)?;
             call("logs", &cmd.iter().map(String::as_str).collect::<Vec<_>>())?
+        }
+        // Long-lived follow: frames go straight to stdout and the action never
+        // produces a one-shot reply, so it returns before the match's tail.
+        "logs-follow" => {
+            crate::engine::stream::logs(d, rest)?;
+            return Ok(Outcome::Streamed);
         }
         "stats" if !d => {
             let id = arg(0)?;
@@ -323,13 +336,14 @@ fn run(args: &[String]) -> Result<Value> {
         }
         _ => bail!("Unsupported action"),
     };
-    Ok(json!({"output":text}))
+    Ok(Outcome::Reply(json!({"output":text})))
 }
 
 fn main() {
     let args = env::args().skip(1).collect::<Vec<_>>();
     match run(&args) {
-        Ok(v) => println!("{v}"),
+        Ok(Outcome::Reply(v)) => println!("{v}"),
+        Ok(Outcome::Streamed) => {}
         Err(e) => {
             let message = format!("{e:#}");
             let code = crate::providers::error_code(&message);

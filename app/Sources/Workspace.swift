@@ -61,6 +61,7 @@ struct Workspace: View {
     @State private var selected: Item?
     @State private var selection: Item.ID?
     @State private var statsTarget: Item?
+    @State private var logsTarget: Item?
     @FocusState private var focused: WorkspaceField?
     @State private var image = ""
     @State private var name = ""
@@ -277,6 +278,9 @@ struct Workspace: View {
         .sheet(item: $statsTarget) { item in
             LiveStats(runtime: runtime, item: item)
         }
+        .sheet(item: $logsTarget) { item in
+            LogSheet(runtime: runtime, item: item)
+        }
         .sheet(isPresented: $showStorage) {
             StorageSheet(runtime: runtime, isPresented: $showStorage)
         }
@@ -290,19 +294,8 @@ struct Workspace: View {
         .onChange(of: query) { rebuildRows() }
         .onChange(of: sortColumn) { rebuildRows() }
         .onChange(of: sortAscending) { rebuildRows() }
-        .onChange(of: resource) {
-            query = ""; snapshot = nil; rows = []
-            pending = [:]; settled = []; inFlight = []
-        }
-        .onChange(of: runtime) { old, new in
-            // A runtime switch must never be served from a warm cache, and it
-            // cancels work aimed at the runtime being left behind.
-            inventory.invalidate(old)
-            inventory.invalidate(new)
-            query = ""; snapshot = nil; rows = []
-            pending = [:]; settled = []; inFlight = []
-            composeFilter = nil; composeError = nil; composeOutput = nil
-        }
+        .onChange(of: resource) { resetForResource() }
+        .onChange(of: runtime) { old, new in resetForRuntime(old, new) }
         .onChange(of: composeFile) { resetComposeOutput() }
         .onChange(of: project) { resetComposeOutput() }
         .task(id: runtime.rawValue + resource.rawValue + refresh.uuidString) {
@@ -367,7 +360,8 @@ struct Workspace: View {
             sidebarVisible: sidebarVisible,
             subject: commandSubject,
             blockingSheetPresented: showResult || showRun || showCreate
-                || showCompose || showUpdate || showStorage || statsTarget != nil,
+                || showCompose || showUpdate || showStorage
+                || statsTarget != nil || logsTarget != nil,
             paletteVisible: showPalette
         )
     }
@@ -415,6 +409,8 @@ struct Workspace: View {
             actions.compose()
         case .openConsole(let item):
             console(item)
+        case .openLogs(let item):
+            logsTarget = item
         case .liveStats(let item):
             statsTarget = item
         case .copy(let value):
@@ -489,7 +485,7 @@ struct Workspace: View {
                         onPrimary: { row in
                             guard resource == .containers else { return }
                             if row.running { console(row.item) }
-                            else { act("Logs", ["logs", row.item.key]) }
+                            else { logsTarget = row.item }
                         },
                         rowMenu: { row in rowActions(row) },
                         contextMenu: { row in contextActions(row) }
@@ -514,7 +510,7 @@ struct Workspace: View {
             Button("Live resource usage…") { statsTarget = item }
         }
         Divider()
-        Button("Logs") { act("Logs", ["logs", item.key]) }
+        Button("Logs") { logsTarget = item }
         Button("Inspect") { act("Inspect", ["inspect", item.key]) }
         Button("Copy ID") {
             NSPasteboard.general.clearContents()
@@ -540,6 +536,26 @@ struct Workspace: View {
                 confirmDelete = true
             }
         }
+    }
+
+    private func resetForResource() {
+        query = ""
+        snapshot = nil
+        rows = []
+        pending = [:]
+        settled = []
+        inFlight = []
+    }
+
+    private func resetForRuntime(_ old: Runtime, _ new: Runtime) {
+        // A runtime switch must never be served from a warm cache, and it
+        // cancels work aimed at the runtime being left behind.
+        inventory.invalidate(old)
+        inventory.invalidate(new)
+        resetForResource()
+        composeFilter = nil
+        composeError = nil
+        composeOutput = nil
     }
 
     private func resetComposeOutput() {
