@@ -73,24 +73,56 @@ packages: [docker.io, docker-compose-v2]
 bootcmd:
   - systemctl mask --now snapd.refresh.timer snapd.refresh.service unattended-upgrades.service apt-daily.timer apt-daily-upgrade.timer || true
 runcmd:
+  # Raise kernel limits once, so a user's own sysctl edits survive.
+  - |
+    set -eu
+    if [ ! -e /etc/sysctl.d/99-kiln.conf ]; then
+      printf '%s\n' \
+        'vm.max_map_count = 262144' \
+        'fs.inotify.max_user_instances = 1024' \
+        'fs.inotify.max_user_watches = 1048576' \
+        'net.core.somaxconn = 4096' \
+        'net.ipv4.tcp_tw_reuse = 1' \
+        >/etc/sysctl.d/99-kiln.conf
+    fi
+    sysctl -q -p /etc/sysctl.d/99-kiln.conf >/dev/null 2>&1 || true
   # Write daemon config only if absent, so guest data and a user's edits survive.
   - |
     set -eu
     install -d -m 0755 /etc/docker
     wrote=
+    fresh=
+    # A default pool only affects new networks; skip it if Docker already has state.
+    if [ ! -d /var/lib/docker ]; then
+      fresh=1
+    fi
     if [ ! -e /etc/docker/daemon.json ]; then
       pool=
-      # A default pool only affects new networks; skip it if Docker already has state.
-      if [ ! -d /var/lib/docker ]; then
+      if [ -n "$fresh" ]; then
         pool='"default-address-pools": [{"base": "10.201.0.0/16", "size": 24}],'
       fi
-      printf '{\n  %s"log-driver": "json-file",\n  "log-opts": {"max-size": "10m", "max-file": "3"}\n}\n' "$pool" >/etc/docker/daemon.json
+      printf '{\n  %s"log-driver": "json-file",\n  "log-opts": {"max-size": "10m", "max-file": "3"},\n  "default-ulimits": {"nofile": {"Name": "nofile", "Hard": 1048576, "Soft": 1048576}}\n}\n' "$pool" >/etc/docker/daemon.json
       wrote=1
     fi
     # Enable socket and service together so activation and startup agree.
     systemctl enable --now docker.socket docker
     if [ -n "${wrote:-}" ]; then
       systemctl restart docker
+    fi
+    # The containerd image store needs an empty store and a Docker that supports
+    # it; roll back if the daemon rejects it so the guest still boots.
+    if [ -n "${wrote:-}" ] && [ -n "$fresh" ] && ! grep -q containerd-snapshotter /etc/docker/daemon.json; then
+      major=$(docker version --format '{{.Server.Version}}' 2>/dev/null | cut -d. -f1 || true)
+      if [ "${major:-0}" -ge 25 ] 2>/dev/null; then
+        cp /etc/docker/daemon.json /etc/docker/daemon.json.kiln
+        python3 -c 'import json; p="/etc/docker/daemon.json"; d=json.load(open(p)); d.setdefault("features", {})["containerd-snapshotter"]=True; json.dump(d, open(p, "w"), indent=2)'
+        if systemctl restart docker && docker info >/dev/null 2>&1; then
+          rm -f /etc/docker/daemon.json.kiln
+        else
+          mv /etc/docker/daemon.json.kiln /etc/docker/daemon.json
+          systemctl restart docker || true
+        fi
+      fi
     fi
   - [touch, /var/lib/kiln-ready]
 CLOUD
