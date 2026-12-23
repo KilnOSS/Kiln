@@ -13,6 +13,12 @@ struct ResourceTable<RowMenu: View, ContextMenu: View>: View {
     let contextMenu: (Row) -> ContextMenu
 
     var body: some View {
+        // Derived once per pass instead of once per visible row.
+        let isContainers = resource == .containers
+        let isImages = resource == .images
+        let sourceTitle = resource.source
+        let detailTitle = isContainers ? "Address / Ports" : "Details"
+        let actionsHint = "Start, stop, inspect or view logs for this \(resource.rawValue.dropLast())"
         Table(rows, selection: $selection, sortOrder: sortOrder) {
             TableColumn("Name", value: \.name) { row in
                 HStack {
@@ -29,18 +35,18 @@ struct ResourceTable<RowMenu: View, ContextMenu: View>: View {
                     }
                 }
             }
-            TableColumn(resource.source, value: \.source)
-            TableColumn(resource == .containers ? "Address / Ports" : "Details", value: \.detail)
+            TableColumn(sourceTitle, value: \.source)
+            TableColumn(detailTitle, value: \.detail)
             TableColumn("Actions") { row in
-                if resource == .containers {
+                if isContainers {
                     Menu {
                         rowMenu(row)
                     } label: { Image(systemName: "ellipsis.circle") }
                     .menuStyle(.borderlessButton)
                     .menuIndicator(.hidden)
                     .accessibilityLabel("Actions for \(row.name)")
-                    .accessibilityHint("Start, stop, inspect or view logs for this \(resource.rawValue.dropLast())")
-                } else if resource == .images {
+                    .accessibilityHint(actionsHint)
+                } else if isImages {
                     Button("Run") { onRunImage(row) }
                 }
             }.width(56)

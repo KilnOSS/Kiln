@@ -27,6 +27,9 @@ struct Workspace: View {
     /// unrelated state (busy, sheets, message) never re-filters or re-sorts.
     @State private var rows: [Row] = []
     @State private var busy = false
+    @State private var checkingForUpdates = false
+    @State private var updateStatus: UpdateStatus?
+    @State private var showUpdate = false
     @State private var message = ""
     @State private var title = ""
     @State private var showResult = false
@@ -134,6 +137,14 @@ struct Workspace: View {
         } message: { request in
             Text(request.message)
         }
+        .alert(updateStatus?.title ?? "Software Update", isPresented: $showUpdate) {
+            if let url = updateStatus?.downloadURL {
+                Button("Download") { NSWorkspace.shared.open(url) }
+            }
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text(updateStatus?.message ?? "")
+        }
         .sheet(isPresented: $showResult) {
             ResultSheet(
                 title: title,
@@ -199,6 +210,8 @@ struct Workspace: View {
         .focusedSceneValue(\.workspaceActions, WorkspaceActions(
             refresh: { reload() },
             newItem: { newItem() },
+            checkForUpdates: { checkForUpdates() },
+            checkingForUpdates: checkingForUpdates,
             stopRuntime: { confirmStop = true },
             storage: { act("Storage", ["disk"]) },
             startRuntime: { act("Start", ["boot"]) },
@@ -327,6 +340,20 @@ struct Workspace: View {
         guard let row = rows.first(where: { $0.id == selection }) else { return }
         removal = RemovalRequest(item: row.item, resource: resource)
         confirmDelete = true
+    }
+
+    /// On-demand only: no request is made until the user asks. A failure is
+    /// shown as text in the alert and never interrupts the workspace.
+    private func checkForUpdates() {
+        guard !checkingForUpdates else { return }
+        checkingForUpdates = true
+        Task {
+            let status = await UpdateChecker.check()
+            checkingForUpdates = false
+            updateStatus = status
+            showUpdate = true
+            AccessibilityNotification.Announcement(status.message).post()
+        }
     }
 
     private func create() {

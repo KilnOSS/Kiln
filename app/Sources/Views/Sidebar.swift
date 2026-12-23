@@ -9,10 +9,14 @@ struct Sidebar: View {
     let onStop: () -> Void
 
     var body: some View {
+        // Status is read twice below (dot color and label); derive it once.
+        let hasItems = snapshot?.items != nil
+        let statusText = snapshot == nil ? "Checking…" : hasItems ? "Connected" : "Unavailable"
+        let statusColor: Color = hasItems ? .green : .orange
         List(selection: $resource) {
             Section("Workspace") {
                 ForEach(Resource.allCases) { page in
-                    Label(page.rawValue.capitalized, systemImage: page.symbol).tag(page)
+                    Label(title(for: page), systemImage: page.symbol).tag(page)
                 }
             }
         }
@@ -23,9 +27,9 @@ struct Sidebar: View {
                 }.labelsHidden().frame(maxWidth: .infinity, alignment: .leading)
                     .accessibilityLabel("Runtime")
                 HStack {
-                    Circle().fill(snapshot?.items == nil ? Color.orange : .green).frame(width: 7, height: 7)
+                    Circle().fill(statusColor).frame(width: 7, height: 7)
                         .accessibilityHidden(true)
-                    Text(snapshot == nil ? "Checking…" : snapshot?.items == nil ? "Unavailable" : "Connected")
+                    Text(statusText)
                         .font(.callout).foregroundStyle(.secondary)
                     Spacer()
                     Menu {
@@ -42,6 +46,17 @@ struct Sidebar: View {
         }
         .navigationSplitViewColumnWidth(min: 190, ideal: 205)
         .disabled(busy)
+    }
+
+    /// Literal titles instead of `rawValue.capitalized`, which is locale-aware
+    /// and allocates on every row of every body pass.
+    private func title(for page: Resource) -> String {
+        switch page {
+        case .containers: "Containers"
+        case .images: "Images"
+        case .volumes: "Volumes"
+        case .networks: "Networks"
+        }
     }
 }
 

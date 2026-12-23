@@ -3,8 +3,9 @@
 All notable changes to Kiln are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versions are
-pre-release (`0.x`) and the project has no remote or published release feed yet, so the
-entries below describe developer builds only.
+pre-release (`0.x`). The project is hosted at
+[github.com/ranveersoni98/Kiln](https://github.com/ranveersoni98/Kiln), which currently
+publishes pre-release developer builds only.
 
 ## [Unreleased]
 
@@ -29,6 +30,13 @@ Work after the first snapshot.
 - Removable `Runtime` and `Resource` community files: `SECURITY.md`, `CODE_OF_CONDUCT.md`,
   `SUPPORT.md`, `CHANGELOG.md`, `CONTRIBUTING.md`, GitHub issue/PR templates and a CI
   workflow, plus project docs under `docs/`.
+- App source layout split into `app/Sources` (`KilnApp.swift`, `Workspace.swift`,
+  `Inventory.swift`, `Models/`, `Views/`), `app/Tests` and `app/Info.plist`.
+- Public GitHub repository at
+  [github.com/ranveersoni98/Kiln](https://github.com/ranveersoni98/Kiln), with `v0.1.0`
+  available as a pre-release developer build.
+- On-demand update checker: the app checks the GitHub releases page when asked and never
+  installs an update silently.
 
 ### Changed
 

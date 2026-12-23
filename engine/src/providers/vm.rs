@@ -1,8 +1,10 @@
-use super::*;
+use crate::engine::output::checked;
+use anyhow::{ensure, Context, Result};
 use std::{
-    fs,
+    env, fs,
     ops::RangeInclusive,
     path::{Path, PathBuf},
+    process::{Command, Stdio},
     time::SystemTime,
 };
 
@@ -28,7 +30,7 @@ impl Default for VmConfig {
     }
 }
 
-pub fn root() -> Result<PathBuf> {
+pub(crate) fn root() -> Result<PathBuf> {
     Ok(PathBuf::from(env::var("HOME")?).join(".kiln"))
 }
 
@@ -89,7 +91,7 @@ fn control_dir(home: &Path) -> Result<PathBuf> {
     Ok(dir)
 }
 
-pub fn ssh() -> Result<Command> {
+pub(crate) fn ssh() -> Result<Command> {
     let home = root()?;
     control_dir(&home)?;
     let mut cmd = Command::new("/usr/bin/ssh");
@@ -236,7 +238,7 @@ fn provisioned(home: &Path) -> bool {
         && !is_newer(&home.join("id_ed25519.pub"), &home.join("seed.iso"))
 }
 
-pub fn start() -> Result<String> {
+pub(crate) fn start() -> Result<String> {
     let home = root()?;
     if !home.is_dir() {
         fs::create_dir_all(&home)?;
@@ -261,7 +263,7 @@ pub fn start() -> Result<String> {
     }
     if !provisioned(&home) {
         checked(
-            Command::new("/bin/bash").args(["-c", include_str!("../../runtime/provision.sh")]),
+            Command::new("/bin/bash").args(["-c", include_str!("../../../runtime/provision.sh")]),
         )?;
     }
     for name in ["disk.qcow2", "ubuntu.img"] {

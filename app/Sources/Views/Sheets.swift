@@ -112,6 +112,19 @@ struct RunSheet: View {
 }
 
 struct ComposeSheet: View {
+    /// Built once instead of recreating the array literal and calling
+    /// `.capitalized` for every action on every body pass.
+    private struct ComposeAction: Identifiable {
+        let id: String
+        let title: String
+    }
+    private static let actions = [
+        ComposeAction(id: "config", title: "Config"),
+        ComposeAction(id: "ps", title: "Ps"),
+        ComposeAction(id: "stop", title: "Stop"),
+        ComposeAction(id: "up", title: "Up"),
+    ]
+
     let composeFile: String
     @Binding var project: String
     @Binding var isPresented: Bool
@@ -119,6 +132,7 @@ struct ComposeSheet: View {
     let onAction: (String) -> Void
 
     var body: some View {
+        let missingProject = project.isEmpty
         Form {
             Text("Docker Compose").font(.title2.bold())
             Text(composeFile).lineLimit(2).truncationMode(.middle)
@@ -129,16 +143,17 @@ struct ComposeSheet: View {
             HStack {
                 Button("Cancel") { isPresented = false }.keyboardShortcut(.cancelAction)
                 Spacer()
-                ForEach(["config", "ps", "stop", "up"], id: \.self) { action in
-                    if action == "up" {
-                        Button("Up") { onAction(action) }
+                ForEach(Self.actions) { action in
+                    let hint = missingProject ? "Enter a project name to enable \(action.title)" : ""
+                    if action.id == "up" {
+                        Button(action.title) { onAction(action.id) }
                             .keyboardShortcut(.defaultAction)
-                            .disabled(project.isEmpty)
-                            .accessibilityHint(project.isEmpty ? "Enter a project name to enable Up" : "")
+                            .disabled(missingProject)
+                            .accessibilityHint(hint)
                     } else {
-                        Button(action.capitalized) { onAction(action) }
-                            .disabled(project.isEmpty)
-                            .accessibilityHint(project.isEmpty ? "Enter a project name to enable \(action.capitalized)" : "")
+                        Button(action.title) { onAction(action.id) }
+                            .disabled(missingProject)
+                            .accessibilityHint(hint)
                     }
                 }
             }

@@ -7,11 +7,11 @@
 [![License](https://img.shields.io/badge/license-GPL--3.0-blue)](LICENSE)
 [![Status](https://img.shields.io/badge/status-pre--release-orange)](#current-limitations)
 
-[![CI](https://img.shields.io/badge/CI-GitHub%20Actions-2088FF?logo=githubactions&logoColor=white)](.github/workflows/ci.yml)
+[![CI](https://github.com/ranveersoni98/Kiln/actions/workflows/ci.yml/badge.svg)](https://github.com/ranveersoni98/Kiln/actions/workflows/ci.yml)
 [![Runtime](https://img.shields.io/badge/default%20runtime-Apple%20Container-black?logo=apple&logoColor=white)](#providers)
 
-<!-- Once a GitHub remote exists, swap the static CI badge for the live one:
-[![CI](https://github.com/OWNER/REPO/actions/workflows/ci.yml/badge.svg)](https://github.com/OWNER/REPO/actions/workflows/ci.yml)
+<!-- Fallback if the live workflow badge cannot load:
+[![CI](https://github.com/ranveersoni98/Kiln/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/ranveersoni98/Kiln/actions/workflows/ci.yml)
 -->
 
 A native macOS container workspace: a SwiftUI desktop shell with a Rust command engine. Apple Container is the default runtime; an isolated Docker VM is available as a second provider.
@@ -68,6 +68,10 @@ open .build/Kiln.app
 
 Port links open `http://127.0.0.1:<port>` for published containers. Shell commands require `sh` in the image.
 
+## Updates
+
+Kiln checks the GitHub releases page [on demand](https://github.com/ranveersoni98/Kiln/releases) when you ask it to, and never installs an update silently. Downloads are ad hoc signed developer builds; installing one is always an explicit choice.
+
 ## Providers
 
 ### Apple Container (default)
@@ -98,11 +102,13 @@ kiln-engine (Rust)
    └── Docker provider ─► SSH ─► QEMU/HVF Linux guest ─► Docker Engine
 ```
 
-- `app/Sources/Kiln.swift` - window, tables, sheets, actions.
-- `app/Sources/Inventory.swift` - runtime/resource model, cached inventory, cancellable engine calls.
-- `engine/src/main.rs` - provider dispatch, argument validation, output normalization.
-- `engine/src/vm.rs` - Docker VM lifecycle and SSH.
-- `runtime/provision.sh` - guest provisioning, embedded into the engine at build time.
+## Project layout
+
+- `app/Sources` - the SwiftUI app: `KilnApp.swift`, `Workspace.swift`, `Inventory.swift`, plus `Models/` and `Views/`.
+- `app/Tests` - Swift tests for the inventory model and engine calls.
+- `engine/src` - the Rust engine, organised as modules rather than one file; provider-specific code lives under the `providers/` module (Apple and Docker). The module tree is still being split up, so treat it as a set of modules, not fixed file names.
+- `runtime/` - `provision.sh`, the Docker guest provisioning script embedded into the engine at build time.
+- `build.sh` - compiles the optimized Rust engine and Swift app, bundles the helper, ad hoc signs both and verifies the signature.
 
 ## Performance notes
 

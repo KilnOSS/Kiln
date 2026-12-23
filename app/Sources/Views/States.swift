@@ -5,13 +5,14 @@ struct LoadingView: View {
     let reduceMotion: Bool
 
     var body: some View {
+        let title = "Loading \(resource.rawValue)"
         if reduceMotion {
-            Text("Loading \(resource.rawValue)…")
+            Text(title + "…")
                 .foregroundStyle(.secondary)
-                .accessibilityLabel("Loading \(resource.rawValue)")
+                .accessibilityLabel(title)
         } else {
             ProgressView()
-                .accessibilityLabel("Loading \(resource.rawValue)")
+                .accessibilityLabel(title)
         }
     }
 }
@@ -24,13 +25,15 @@ struct EmptyStateView: View {
     let onClear: () -> Void
 
     var body: some View {
+        let empty = query.isEmpty
+        let heading = empty ? "No " + resource.rawValue : "No matches"
+        let description = empty ? "Create one to get started." : "Try a different filter."
         ContentUnavailableView {
-            Label(query.isEmpty ? "No " + resource.rawValue : "No matches",
-                  systemImage: resource.symbol)
+            Label(heading, systemImage: resource.symbol)
         } description: {
-            Text(query.isEmpty ? "Create one to get started." : "Try a different filter.")
+            Text(description)
         } actions: {
-            if query.isEmpty {
+            if empty {
                 Button("New…") { onNew() }.disabled(busy)
             } else {
                 Button("Clear Search") { onClear() }
@@ -54,12 +57,16 @@ struct RuntimeErrorView: View {
     }
 
     var body: some View {
+        // One type-erased style for both backgrounds instead of two per pass.
+        let material = self.material
+        let explanation = runtime == .apple
+            ? "Use Apple’s container CLI to run Linux containers on this Mac."
+            : "First start downloads Ubuntu and installs Docker in a private VM. Requires Homebrew QEMU."
         VStack(spacing: 16) {
             Image(systemName: "shippingbox").font(.system(size: 42)).foregroundStyle(.orange)
                 .accessibilityHidden(true)
             Text(runtime.title).font(.title.bold())
-            Text(runtime == .apple ? "Use Apple’s container CLI to run Linux containers on this Mac." :
-                 "First start downloads Ubuntu and installs Docker in a private VM. Requires Homebrew QEMU.")
+            Text(explanation)
                 .multilineTextAlignment(.center).frame(width: 385)
             HStack(spacing: 10) {
                 Button("Retry") { onRetry() }.buttonStyle(.bordered)

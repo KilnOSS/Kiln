@@ -2,6 +2,8 @@ import SwiftUI
 struct WorkspaceActions {
     var refresh: () -> Void
     var newItem: () -> Void
+    var checkForUpdates: () -> Void
+    var checkingForUpdates: Bool
     var stopRuntime: () -> Void
     var storage: () -> Void
     var startRuntime: () -> Void
@@ -82,6 +84,12 @@ struct WorkspaceCommands: Commands {
             Button("Storage Usage") { actions?.storage() }
                 .keyboardShortcut("d", modifiers: [.command, .shift])
                 .disabled(actions == nil)
+            Divider()
+            Button(actions?.checkingForUpdates == true ? "Checking for Updates…" : "Check for Updates…") {
+                actions?.checkForUpdates()
+            }
+            .keyboardShortcut("u", modifiers: [.command, .shift])
+            .disabled(actions == nil || actions?.checkingForUpdates == true)
             Divider()
             Button("Start Runtime") { actions?.startRuntime() }
                 .disabled(actions == nil)

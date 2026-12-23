@@ -289,6 +289,61 @@ final class Counter: @unchecked Sendable {
         }
         precondition(abandonedCalls.count == 2, "cancelled entry must not be reused")
 
+        // Stress: many concurrent callers over the same and different keys.
+        // Each key fetches once, the cache stays under its cap, and every
+        // caller lands in exactly one counter bucket.
+        let stress = Inventory(lifetime: .seconds(60), capacity: 8)
+        let stressCalls = Counter()
+        let stressKeys = Runtime.allCases.flatMap { runtime in
+            Resource.allCases.map { (runtime, $0) }
+        }
+        let stressCallers = 160
+        @Sendable func stressLoad(_ runtime: Runtime, _ resource: Resource) async -> Reply {
+            await stress.load(runtime, resource) {
+                stressCalls.increment()
+                try? await Task.sleep(for: .milliseconds(10))
+                return Reply(items: [])
+            }
+        }
+        await withTaskGroup(of: Void.self) { group in
+            for index in 0..<stressCallers {
+                group.addTask {
+                    let (runtime, resource) = stressKeys[index % stressKeys.count]
+                    _ = await stressLoad(runtime, resource)
+                }
+            }
+        }
+        precondition(stressCalls.count == stressKeys.count,
+                     "concurrent callers must share one fetch per key")
+        let stressMetrics = stress.metrics
+        precondition(stressMetrics.requests == stressKeys.count)
+        precondition(stressMetrics.cacheSize == stressKeys.count, "cache must stay bounded")
+        precondition(stressMetrics.evictions == 0)
+        precondition(stressMetrics.failures == 0)
+        precondition(stressMetrics.requests + stressMetrics.coalescedWaits + stressMetrics.cacheHits
+                     == stressCallers, "every caller must be counted exactly once")
+
+        // Expired stress entries are swept on the next load, not retained.
+        let expiring = Inventory(lifetime: .milliseconds(1), capacity: 4)
+        let expiringCalls = Counter()
+        @Sendable func expiringLoad(_ runtime: Runtime, _ resource: Resource) async -> Reply {
+            await expiring.load(runtime, resource) {
+                expiringCalls.increment()
+                return Reply(items: [])
+            }
+        }
+        await withTaskGroup(of: Void.self) { group in
+            for index in 0..<32 {
+                group.addTask {
+                    _ = await expiringLoad(.apple, Resource.allCases[index % Resource.allCases.count])
+                }
+            }
+        }
+        try? await Task.sleep(for: .milliseconds(20))
+        _ = await expiringLoad(.docker, .containers)
+        precondition(expiring.metrics.cacheSize == 1, "expired entries must not be retained")
+        precondition(expiring.metrics.evictions == 0)
+
         // Per-action budgets: short by default, long when a call opts in, and
         // a long budget still lets a quick operation finish.
         precondition(Reply.listingTimeout == .seconds(30))
@@ -311,6 +366,19 @@ final class Counter: @unchecked Sendable {
         let shortReply = try? JSONDecoder().decode(Reply.self, from: shortJSON)
         precondition(shortReply?.output == "short")
         precondition(shortReply?.items?.isEmpty == true)
+
+        // The tail is capped in bytes and never starts mid-scalar, so a
+        // multi-byte character is not replaced with U+FFFD.
+        let multibyte = String(repeating: "é", count: Reply.outputLimit)
+        let multibyteJSON = Data(#"{"output":"\#(multibyte)","items":[]}"#.utf8)
+        do {
+            let capped = try JSONDecoder().decode(Reply.self, from: multibyteJSON)
+            precondition(capped.output?.utf8.count == Reply.outputLimit)
+            precondition(capped.output?.contains("\u{FFFD}") == false,
+                         "the tail must begin on a scalar boundary")
+        } catch {
+            preconditionFailure("multibyte reply should decode: \(error)")
+        }
 
         guard CommandLine.arguments.contains("--apple") else { return }
         for cached in [false, true] {

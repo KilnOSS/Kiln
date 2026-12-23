@@ -24,7 +24,10 @@ struct LiveStats: View {
             while !Task.isCancelled {
                 let reply = await Reply.request(runtime, ["stats", item.key])
                 if Task.isCancelled { break }
-                text = reply.error ?? reply.output ?? "No output"
+                let next = reply.error ?? reply.output ?? "No output"
+                // Stats text is often identical between samples; assigning it
+                // anyway would invalidate the body every 2 seconds.
+                if next != text { text = next }
                 try? await Task.sleep(for: .seconds(2))
             }
         }

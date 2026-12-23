@@ -53,10 +53,14 @@ final class Inventory {
     }
 
     func invalidate(_ runtime: Runtime) {
+        // Cancel and drop in one pass instead of cancelling, then copying the
+        // whole dictionary through `filter`.
+        var removed: [Key] = []
         for (key, entry) in entries where key.runtime == runtime {
             entry.task.cancel()
+            removed.append(key)
         }
-        entries = entries.filter { $0.key.runtime != runtime }
+        for key in removed { entries[key] = nil }
     }
 
     func load(_ runtime: Runtime, _ resource: Resource,
@@ -126,10 +130,13 @@ final class Inventory {
     /// Drops completed entries whose lifetime has elapsed. Only cached
     /// entries have an expiry, so no running task is discarded here.
     private func sweep(expiredBefore now: ContinuousClock.Instant) {
-        entries = entries.filter { entry in
-            guard let expiry = entry.value.expiry else { return true }
-            return expiry > now
+        // Removing in place avoids reallocating the dictionary on the common
+        // path, where nothing has expired.
+        var expired: [Key] = []
+        for (key, entry) in entries {
+            if let expiry = entry.expiry, expiry <= now { expired.append(key) }
         }
+        for key in expired { entries[key] = nil }
     }
 
     /// Keeps the cache under its entry cap by dropping the least recently
@@ -137,9 +144,15 @@ final class Inventory {
     /// their waiters still need the shared task and its waiter count.
     private func enforceCapacity(keeping key: Key) {
         while entries.count > capacity {
-            let victim = entries
-                .filter { $0.key != key && $0.value.expiry != nil }
-                .min { $0.value.stamp < $1.value.stamp }?.key
+            // Single scan for the oldest completed entry; the previous
+            // filter-then-min allocated two dictionaries per eviction.
+            var victim: Key?
+            var oldest = UInt64.max
+            for (candidate, entry) in entries where candidate != key {
+                guard entry.expiry != nil, entry.stamp < oldest else { continue }
+                oldest = entry.stamp
+                victim = candidate
+            }
             guard let victim else { break }
             entries[victim] = nil
             counters.evictions += 1
@@ -230,7 +243,9 @@ struct Item: Decodable, Identifiable, Sendable {
         self.detail = detail
         self.limits = limits
         self.localPorts = localPorts
-        self.id = [key, name, source].joined(separator: ":")
+        // Interpolation appends into one buffer; the array literal plus
+        // `joined` allocated an array and a second string per row.
+        self.id = "\(key):\(name):\(source)"
     }
 
     init(from decoder: Decoder) throws {
@@ -306,12 +321,25 @@ struct Reply: Decodable, Sendable {
         items = try container.decodeIfPresent([Item].self, forKey: .items)
         let text = try container.decodeIfPresent(String.self, forKey: .output)
         // Keep the tail: the end of logs and exec output is the useful part.
-        output = if let text, text.count > Self.outputLimit {
-            String(text.suffix(Self.outputLimit))
-        } else {
-            text
-        }
+        output = text.map { Self.tail($0, limit: Self.outputLimit) }
         error = try container.decodeIfPresent(String.self, forKey: .error)
+    }
+
+    /// Keeps at most `limit` UTF-8 bytes from the end of `text`. Counting
+    /// `Character`s and then taking a `suffix` walked the string twice and
+    /// counted grapheme clusters; this scans the bytes once and never starts
+    /// inside a multi-byte scalar, so the result is valid without lossy
+    /// replacement.
+    private static func tail(_ text: String, limit: Int) -> String {
+        let utf8 = text.utf8
+        guard utf8.count > limit else { return text }
+        var start = utf8.index(utf8.endIndex, offsetBy: -limit)
+        // Skip UTF-8 continuation bytes (0b10xxxxxx) so the slice begins at a
+        // scalar boundary.
+        while start < utf8.endIndex, utf8[start] & 0xC0 == 0x80 {
+            start = utf8.index(after: start)
+        }
+        return String(decoding: utf8[start...], as: UTF8.self)
     }
 
     /// Timeouts are reported as ordinary errors, so the inventory can only
