@@ -7,8 +7,9 @@
 [![License](https://img.shields.io/badge/license-GPL--3.0-blue)](LICENSE)
 [![Status](https://img.shields.io/badge/status-pre--release-orange)](#current-limitations)
 
-[![CI](https://github.com/ranveersoni98/Kiln/actions/workflows/ci.yml/badge.svg)](https://github.com/ranveersoni98/Kiln/actions/workflows/ci.yml)
 [![Runtime](https://img.shields.io/badge/default%20runtime-Apple%20Container-black?logo=apple&logoColor=white)](#providers)
+[![CI](https://github.com/ranveersoni98/Kiln/actions/workflows/ci.yml/badge.svg)](https://github.com/ranveersoni98/Kiln/actions/workflows/ci.yml)
+
 
 <!-- Fallback if the live workflow badge cannot load:
 [![CI](https://github.com/ranveersoni98/Kiln/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/ranveersoni98/Kiln/actions/workflows/ci.yml)
@@ -28,6 +29,7 @@ Kiln does not use the host Docker CLI, a global Docker context, Docker Desktop o
 ## Features
 
 - Containers, images, networks and volumes with search and sortable columns.
+- A ⌘K command palette covering navigation, refresh, runtime actions and destructive commands with confirmation.
 - Start, stop, restart, logs, inspect, one-shot shell commands and live resource usage.
 - Detached run with optional resource presets, TCP publication, networks, volumes and a shared folder.
 - Safe removal with an explicit confirmation (keyboard delete included).

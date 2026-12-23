@@ -7,7 +7,7 @@ struct Workspace: View {
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.accessibilityDifferentiateWithoutColor) private var differentiateWithoutColor
     @State private var inventory = Inventory()
-    @State private var profile = "balanced"
+    @State private var profile = "small"
     @State private var folder = ""
     @State private var network = ""
     @State private var volume = ""
@@ -49,6 +49,8 @@ struct Workspace: View {
     @State private var command = ""
     @State private var composeFile = ""
     @State private var project = ""
+    @State private var showPalette = false
+    @State private var pendingCommand: CommandInvocation?
 
     /// The single place that derives rows. Every mutation of its inputs must call
     /// this: snapshot assignment, query, sortColumn and sortAscending.
@@ -120,7 +122,8 @@ struct Workspace: View {
                         onUsage: { act("Running containers", ["usage"]) },
                         onRefresh: { reload() },
                         onCompose: { pickCompose() },
-                        onNew: { newItem() }
+                        onNew: { newItem() },
+                        onPalette: { showPalette = true }
                     )
                 }
         }
@@ -190,8 +193,17 @@ struct Workspace: View {
                 },
                 onRun: {
                     showRun = false
-                    let args = runtime == .apple ? ["launch", name, image, profile, port, network, volume, folder] : ["run", name, image]
-                    act("Run", args + (command.isEmpty ? [] : ["sh", "-c", command]))
+                    if runtime == .apple {
+                        let args = ["launch", name, image, profile, port, network, volume, folder]
+                        act("Run", args + (command.isEmpty ? [] : ["sh", "-c", command]))
+                    } else {
+                        // `run-published` is the host-forwarding contract:
+                        // name, image, port, then the optional command.
+                        let args = port.isEmpty
+                            ? ["run", name, image]
+                            : ["run-published", name, image, port]
+                        act("Run", args + (command.isEmpty ? [] : ["sh", "-c", command]))
+                    }
                 }
             )
         }
@@ -207,7 +219,34 @@ struct Workspace: View {
         .sheet(item: $statsTarget) { item in
             LiveStats(runtime: runtime, item: item)
         }
-        .focusedSceneValue(\.workspaceActions, WorkspaceActions(
+        .sheet(isPresented: $showPalette, onDismiss: runPendingCommand) {
+            CommandPalette(context: commandContext) { invocation in
+                pendingCommand = invocation
+                showPalette = false
+            }
+        }
+        .focusedSceneValue(\.workspaceActions, workspaceActions)
+        .onChange(of: query) { rebuildRows() }
+        .onChange(of: sortColumn) { rebuildRows() }
+        .onChange(of: sortAscending) { rebuildRows() }
+        .onChange(of: resource) { query = ""; snapshot = nil; rows = [] }
+        .onChange(of: runtime) { query = ""; snapshot = nil; rows = [] }
+        .task(id: runtime.rawValue + resource.rawValue + refresh.uuidString) {
+            let provider = runtime, section = resource
+            let reply = await inventory.load(provider, section) {
+                await Reply.request(provider, [section.rawValue])
+            }
+            if !Task.isCancelled {
+                snapshot = reply
+                rebuildRows()
+            }
+        }
+    }
+
+    /// The one closure bag still injected through `FocusedValues`, so the menu,
+    /// toolbar and palette share the same actions instead of duplicating them.
+    private var workspaceActions: WorkspaceActions {
+        WorkspaceActions(
             refresh: { reload() },
             newItem: { newItem() },
             checkForUpdates: { checkForUpdates() },
@@ -223,25 +262,99 @@ struct Workspace: View {
                    let item = rows.first(where: { $0.id == selection })?.item { statsTarget = item }
             },
             compose: { pickCompose() },
+            openPalette: { showPalette = true },
             selectedItem: rows.first(where: { $0.id == selection })?.item,
             selectedContainer: resource == .containers ? rows.first(where: { $0.id == selection })?.item : nil,
             sidebarVisible: sidebarVisible,
             runtime: runtime
-        ))
-        .onChange(of: query) { rebuildRows() }
-        .onChange(of: sortColumn) { rebuildRows() }
-        .onChange(of: sortAscending) { rebuildRows() }
-        .onChange(of: resource) { query = ""; snapshot = nil; rows = [] }
-        .onChange(of: runtime) { query = ""; snapshot = nil; rows = [] }
-        .task(id: runtime.rawValue + resource.rawValue + refresh.uuidString) {
-            let provider = runtime, section = resource
-            let reply = await inventory.load(provider, section) {
-                await Reply.request(provider, [section.rawValue])
-            }
-            if !Task.isCancelled {
-                snapshot = reply
-                rebuildRows()
-            }
+        )
+    }
+
+    private var commandSubject: CommandSubject? {
+        rows.first(where: { $0.id == selection })
+            .map { CommandSubject(row: $0, resource: resource) }
+    }
+
+    private var commandContext: CommandContext {
+        CommandContext(
+            runtime: runtime,
+            page: resource,
+            busy: busy,
+            checkingForUpdates: checkingForUpdates,
+            hasSnapshot: snapshot?.items != nil,
+            sidebarVisible: sidebarVisible,
+            subject: commandSubject,
+            blockingSheetPresented: showResult || showRun || showCreate
+                || showCompose || showUpdate || statsTarget != nil,
+            paletteVisible: showPalette
+        )
+    }
+
+    /// Every palette activation is applied after the sheet dismisses, so a
+    /// command that opens another sheet or a confirmation dialog is not lost.
+    private func runPendingCommand() {
+        guard let invocation = pendingCommand else { return }
+        pendingCommand = nil
+        perform(invocation)
+    }
+
+    private func perform(_ invocation: CommandInvocation) {
+        let context = commandContext.focusing(invocation.subject)
+        guard let descriptor = CommandCatalog.commands(on: .palette, subject: invocation.subject)
+            .first(where: { $0.id == invocation.id }),
+              descriptor.availability(context).isAvailable else { return }
+        apply(descriptor.action(invocation, context))
+    }
+
+    private func apply(_ intent: CommandIntent) {
+        let actions = workspaceActions
+        switch intent {
+        case .none:
+            return
+        case .reload:
+            actions.refresh()
+        case .selectPage(let page):
+            actions.select(page)
+        case .setRuntime(let next):
+            runtime = next
+        case .toggleSidebar:
+            actions.toggleSidebar()
+        case .showPalette:
+            showPalette = true
+        case .newItem:
+            actions.newItem()
+        case .openRunSheet(let reference):
+            prepareRun(reference)
+        case .openCreateSheet(let page):
+            resource = page
+            name = ""
+            showCreate = true
+        case .openCompose:
+            actions.compose()
+        case .openConsole(let item):
+            console(item)
+        case .liveStats(let item):
+            statsTarget = item
+        case .copy(let value):
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(value, forType: .string)
+        case .open(let url):
+            NSWorkspace.shared.open(url)
+        case .checkForUpdates:
+            actions.checkForUpdates()
+        case .storage:
+            actions.storage()
+        case .startRuntime:
+            actions.startRuntime()
+        case .resourceUsage:
+            actions.statsForSelection()
+        case .confirmStopRuntime:
+            actions.stopRuntime()
+        case .confirmRemoval(let request):
+            removal = request
+            confirmDelete = true
+        case .engine(let caption, let arguments):
+            act(caption, arguments)
         }
     }
 

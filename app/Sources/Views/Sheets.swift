@@ -90,6 +90,12 @@ struct RunSheet: View {
                             .font(.caption).foregroundStyle(.secondary)
                         TextField("Local TCP port", text: $port, prompt: Text("8080:80 (optional)"))
                     }
+                } else {
+                    Section("Network") {
+                        TextField("Local TCP port", text: $port, prompt: Text("8080:80 (optional)"))
+                        Text("Publishes the port from the Kiln Docker VM to this Mac.")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
                 }
                 Section {
                     TextField("Optional shell command", text: $command)

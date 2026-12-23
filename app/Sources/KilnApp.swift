@@ -12,6 +12,7 @@ struct WorkspaceActions {
     var deleteSelection: () -> Void
     var statsForSelection: () -> Void
     var compose: () -> Void
+    var openPalette: () -> Void
     var selectedItem: Item?
     var selectedContainer: Item?
     var sidebarVisible: Bool
@@ -73,6 +74,10 @@ struct WorkspaceCommands: Commands {
             }
             .keyboardShortcut("s", modifiers: [.command, .control])
             .disabled(actions == nil)
+            Divider()
+            Button("Command Palette…") { actions?.openPalette() }
+                .keyboardShortcut("k")
+                .disabled(actions == nil)
         }
 
         // Runtime and workspace actions live in their own menu so File stays

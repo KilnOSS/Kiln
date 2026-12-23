@@ -9,6 +9,7 @@ struct WorkspaceToolbar: View {
     let onRefresh: () -> Void
     let onCompose: () -> Void
     let onNew: () -> Void
+    let onPalette: () -> Void
 
     var body: some View {
         // Conditions and the help string were rebuilt for each control on every
@@ -35,6 +36,10 @@ struct WorkspaceToolbar: View {
                 .disabled(busy || !hasSnapshot)
                 .help("Show live resource usage for running containers")
         }
+        Button("Commands", systemImage: "command") { onPalette() }
+            .disabled(busy)
+            .help("Search every command (⌘K)")
+            .accessibilityLabel("Command palette")
         Button("Refresh", systemImage: "arrow.clockwise") { onRefresh() }
             .disabled(busy)
             .help("Reload this list (⌘R)")

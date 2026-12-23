@@ -27,6 +27,8 @@ Work after the first snapshot.
 - Grouped, sectioned New Container sheet with a glass action bar on macOS 26.
 - Structured engine error codes (`not-found`, `in-use`, `running`, `timeout`, `invalid`, `runtime`) beside the human message.
 - `stop <id> [seconds]` and Docker `logs --timestamps`.
+- A ⌘K command palette backed by one command registry, plus Docker published ports in the run sheet.
+- New containers default to the Small preset (1 CPU, 256 MiB), which measured faster to start and uses less memory than Apple's defaults.
 - Removable `Runtime` and `Resource` community files: `SECURITY.md`, `CODE_OF_CONDUCT.md`,
   `SUPPORT.md`, `CHANGELOG.md`, `CONTRIBUTING.md`, GitHub issue/PR templates and a CI
   workflow, plus project docs under `docs/`.
