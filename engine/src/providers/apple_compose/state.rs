@@ -16,8 +16,9 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-pub const VERSION: u64 = 1;
+pub const VERSION: u64 = 2;
 pub const STATUSES: &[&str] = &["created", "running", "stopped", "missing"];
+pub const HEALTH_STATUSES: &[&str] = &["starting", "healthy", "unhealthy"];
 
 static TEMP: AtomicU64 = AtomicU64::new(0);
 
@@ -28,6 +29,15 @@ pub struct Resource {
     pub created: bool,
 }
 
+/// The last recorded result of one health gate. Probe output is never stored.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Health {
+    pub status: String,
+    pub attempts: u32,
+    pub last_exit: u32,
+    pub checked_at: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Container {
     pub service: String,
@@ -35,6 +45,7 @@ pub struct Container {
     pub id: String,
     pub status: String,
     pub stop_grace: Option<u32>,
+    pub health: Option<Health>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -115,8 +126,13 @@ fn parse_state(value: &Value, project: &str) -> Result<State> {
             "Unknown state field {key}"
         );
     }
+    let version = object
+        .get("version")
+        .and_then(Value::as_u64)
+        .context("State has no version")?;
+    // Version 1 predates health; it loads unchanged and is saved as 2.
     ensure!(
-        object.get("version").and_then(Value::as_u64) == Some(VERSION),
+        version == 1 || version == VERSION,
         "Unsupported state version"
     );
     let stored_project = object
@@ -205,7 +221,7 @@ fn containers(value: Option<&Value>) -> Result<Vec<Container>> {
             ensure!(
                 matches!(
                     key.as_str(),
-                    "service" | "name" | "id" | "status" | "stopGrace"
+                    "service" | "name" | "id" | "status" | "stopGrace" | "health"
                 ),
                 "Unknown container field {key}"
             );
@@ -245,15 +261,80 @@ fn containers(value: Option<&Value>) -> Result<Vec<Container>> {
                 Some(seconds as u32)
             }
         };
+        let health = match object.get("health") {
+            None | Some(Value::Null) => None,
+            Some(value) => Some(health(value)?),
+        };
         out.push(Container {
             service: service.to_owned(),
             name: name.to_owned(),
             id: id.to_owned(),
             status: status.to_owned(),
             stop_grace,
+            health,
         });
     }
     Ok(out)
+}
+
+fn health(value: &Value) -> Result<Health> {
+    let object = value.as_object().context("health must be an object")?;
+    for key in object.keys() {
+        ensure!(
+            matches!(
+                key.as_str(),
+                "status" | "attempts" | "lastExit" | "checkedAt"
+            ),
+            "Unknown health field {key}"
+        );
+    }
+    let status = object
+        .get("status")
+        .and_then(Value::as_str)
+        .context("Health has no status")?;
+    ensure!(
+        HEALTH_STATUSES.contains(&status),
+        "Unknown health status {status:?}"
+    );
+    let attempts = object
+        .get("attempts")
+        .and_then(Value::as_u64)
+        .context("Health has no attempts")?;
+    ensure!(attempts <= 100, "Health attempts must be at most 100");
+    let last_exit = object
+        .get("lastExit")
+        .and_then(Value::as_u64)
+        .context("Health has no last exit")?;
+    ensure!(last_exit <= 255, "Health lastExit must be at most 255");
+    let checked_at = object
+        .get("checkedAt")
+        .and_then(Value::as_u64)
+        .context("Health has no check time")?;
+    Ok(Health {
+        status: status.to_owned(),
+        attempts: attempts as u32,
+        last_exit: last_exit as u32,
+        checked_at,
+    })
+}
+
+fn container_json(container: &Container) -> Value {
+    let mut entry = json!({
+        "service": container.service,
+        "name": container.name,
+        "id": container.id,
+        "status": container.status,
+        "stopGrace": container.stop_grace,
+    });
+    if let Some(health) = &container.health {
+        entry["health"] = json!({
+            "status": health.status,
+            "attempts": health.attempts,
+            "lastExit": health.last_exit,
+            "checkedAt": health.checked_at,
+        });
+    }
+    entry
 }
 
 fn resource_json(resource: &Resource) -> Value {
@@ -282,13 +363,7 @@ pub fn save(home: &Path, state: &State) -> Result<()> {
         "configHash": state.config_hash,
         "networks": state.networks.iter().map(resource_json).collect::<Vec<_>>(),
         "volumes": state.volumes.iter().map(resource_json).collect::<Vec<_>>(),
-        "containers": state.containers.iter().map(|container| json!({
-            "service": container.service,
-            "name": container.name,
-            "id": container.id,
-            "status": container.status,
-            "stopGrace": container.stop_grace,
-        })).collect::<Vec<_>>(),
+        "containers": state.containers.iter().map(container_json).collect::<Vec<_>>(),
     });
     let text = serde_json::to_vec_pretty(&value)?;
     let nanos = SystemTime::now()
@@ -374,6 +449,12 @@ mod tests {
             id: "abc123".into(),
             status: "running".into(),
             stop_grace: Some(10),
+            health: Some(Health {
+                status: "healthy".into(),
+                attempts: 0,
+                last_exit: 0,
+                checked_at: 1_766_512_345,
+            }),
         });
         state
     }
@@ -434,7 +515,7 @@ mod tests {
         let cases = [
             ("not json".to_owned(), "not valid JSON".to_owned()),
             (
-                serde_json::to_string(&json!({"version": 2, "project": "demo", "configHash": "0123456789abcdef", "networks": [], "volumes": [], "containers": []})).unwrap(),
+                serde_json::to_string(&json!({"version": 3, "project": "demo", "configHash": "0123456789abcdef", "networks": [], "volumes": [], "containers": []})).unwrap(),
                 "version".to_owned(),
             ),
             (
@@ -471,6 +552,53 @@ mod tests {
         // Sanity: the baseline value still parses.
         fs::write(&file, serde_json::to_string(&valid).unwrap()).unwrap();
         assert!(load(&home, "demo").unwrap().is_some());
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn a_v1_file_loads_without_health_and_saves_as_v2() {
+        let home = temp_home("upgrade");
+        let file = path(&home, "demo").unwrap();
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let v1 = json!({"version": 1, "project": "demo", "configHash": "0123456789abcdef", "networks": [], "volumes": [], "containers": [{"service": "web", "name": "demo-web-1", "id": "abc", "status": "running", "stopGrace": null}]});
+        fs::write(&file, serde_json::to_string(&v1).unwrap()).unwrap();
+        let state = load(&home, "demo").unwrap().unwrap();
+        assert_eq!(state.containers[0].health, None);
+        save(&home, &state).unwrap();
+        let saved: Value = serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
+        assert_eq!(saved["version"], 2);
+        assert!(saved["containers"][0].get("health").is_none());
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn rejects_bad_health() {
+        let home = temp_home("health");
+        let file = path(&home, "demo").unwrap();
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let base = |health: Value| json!({"version": 2, "project": "demo", "configHash": "0123456789abcdef", "networks": [], "volumes": [], "containers": [{"service": "web", "name": "demo-web-1", "id": "abc", "status": "running", "stopGrace": null, "health": health}]});
+        for (health, needle) in [
+            (
+                json!({"status": "exploded", "attempts": 0, "lastExit": 0, "checkedAt": 0}),
+                "status",
+            ),
+            (
+                json!({"status": "healthy", "attempts": 101, "lastExit": 0, "checkedAt": 0}),
+                "attempts",
+            ),
+            (
+                json!({"status": "healthy", "attempts": 0, "lastExit": 256, "checkedAt": 0}),
+                "lastExit",
+            ),
+            (
+                json!({"status": "healthy", "attempts": 0, "lastExit": 0, "checkedAt": 0, "extra": 1}),
+                "Unknown health field",
+            ),
+        ] {
+            fs::write(&file, serde_json::to_string(&base(health)).unwrap()).unwrap();
+            let error = load(&home, "demo").unwrap_err();
+            assert!(format!("{error:#}").contains(needle), "{needle}: {error:#}");
+        }
         let _ = fs::remove_dir_all(&home);
     }
 

@@ -6,7 +6,10 @@
 //! relative bind mount through the existing read-only share mechanism, which
 //! keeps arbitrary host paths out of the runtime argv.
 
-use super::model::{ComposeFile, Service, VolumeRef, LABEL_PROJECT, LABEL_SERVICE};
+use super::model::{
+    ComposeFile, Condition, Dependency, Healthcheck, Service, VolumeRef, LABEL_PROJECT,
+    LABEL_SERVICE,
+};
 use crate::providers::share;
 use anyhow::{bail, ensure, Context, Result};
 use std::{
@@ -28,7 +31,10 @@ pub struct ServicePlan {
     pub service: String,
     pub name: String,
     pub image: String,
+    /// Dependency names, kept for the backward-compatible config output.
     pub depends_on: Vec<String>,
+    pub dependencies: Vec<Dependency>,
+    pub healthcheck: Option<Healthcheck>,
     pub ports: Vec<u16>,
     pub create: Vec<String>,
     pub stop_grace: Option<u32>,
@@ -307,7 +313,13 @@ fn build_service(
         service: service_name.to_owned(),
         name,
         image: service.image.clone(),
-        depends_on: service.depends_on.clone(),
+        depends_on: service
+            .depends_on
+            .iter()
+            .map(|dependency| dependency.service.clone())
+            .collect(),
+        dependencies: service.depends_on.clone(),
+        healthcheck: service.healthcheck.clone(),
         ports: published,
         create,
         stop_grace: service.stop_grace,
@@ -412,13 +424,31 @@ fn set_env(env: &mut Vec<(String, String)>, key: String, value: String) {
 }
 
 fn order_services(services: &[(String, Service)]) -> Result<Vec<String>> {
-    let known: BTreeSet<&str> = services.iter().map(|(name, _)| name.as_str()).collect();
+    let by_name: BTreeMap<&str, &Service> = services
+        .iter()
+        .map(|(name, service)| (name.as_str(), service))
+        .collect();
     for (name, service) in services {
         for dependency in &service.depends_on {
-            ensure!(
-                known.contains(dependency.as_str()),
-                "Service {name} depends on unknown service {dependency}"
-            );
+            let target = by_name.get(dependency.service.as_str()).with_context(|| {
+                format!(
+                    "Service {name} depends on unknown service {}",
+                    dependency.service
+                )
+            })?;
+            if dependency.condition == Condition::Healthy {
+                match &target.healthcheck {
+                    None => bail!(
+                        "Service {name} depends on {} with condition service_healthy, but {} has no healthcheck",
+                        dependency.service, dependency.service
+                    ),
+                    Some(check) if !check.enabled() => bail!(
+                        "Service {name} depends on {} with condition service_healthy, but {} disables its healthcheck",
+                        dependency.service, dependency.service
+                    ),
+                    Some(_) => {}
+                }
+            }
         }
     }
     let mut remaining: Vec<&(String, Service)> = services.iter().collect();
@@ -431,7 +461,7 @@ fn order_services(services: &[(String, Service)]) -> Result<Vec<String>> {
                 .1
                 .depends_on
                 .iter()
-                .all(|dependency| order.contains(dependency))
+                .all(|dependency| order.contains(&dependency.service))
             {
                 order.push(entry.0.clone());
                 progressed = true;
@@ -489,8 +519,8 @@ fn hash(plan: &Plan) -> String {
     for service in &plan.services {
         let _ = writeln!(
             material,
-            "service={} name={} deps={:?}",
-            service.service, service.name, service.depends_on
+            "service={} name={} deps={:?} health={:?}",
+            service.service, service.name, service.dependencies, service.healthcheck
         );
         for arg in &service.create {
             let _ = writeln!(material, "arg={arg}");
@@ -750,6 +780,98 @@ services:
         assert_eq!(one.config_hash, two.config_hash);
         assert_ne!(one.config_hash, three.config_hash);
         assert_eq!(one.config_hash.len(), 16);
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn healthy_edges_keep_the_topological_order() {
+        let home = temp_home("healthy-order");
+        let file = compose(
+            "\
+services:
+  api:
+    image: alpine
+    depends_on:
+      web:
+        condition: service_healthy
+  web:
+    image: alpine
+    depends_on:
+      db:
+        condition: service_started
+    healthcheck:
+      test: [\"CMD\", \"true\"]
+  db:
+    image: alpine
+    healthcheck:
+      test: [\"CMD\", \"true\"]
+",
+        );
+        let plan = build(&file, "demo", &home, &home).unwrap();
+        let names: Vec<&str> = plan.services.iter().map(|s| s.service.as_str()).collect();
+        assert_eq!(names, ["db", "web", "api"]);
+        assert_eq!(
+            find(&plan, "api").dependencies[0].condition,
+            Condition::Healthy
+        );
+        assert!(find(&plan, "db").healthcheck.as_ref().unwrap().enabled());
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn healthy_dependencies_need_an_enabled_healthcheck() {
+        let home = temp_home("healthy-errors");
+        for (text, needle) in [
+            (
+                "\
+services:
+  web:
+    image: alpine
+    depends_on:
+      db:
+        condition: service_healthy
+  db:
+    image: alpine
+",
+                "has no healthcheck",
+            ),
+            (
+                "\
+services:
+  web:
+    image: alpine
+    depends_on:
+      db:
+        condition: service_healthy
+  db:
+    image: alpine
+    healthcheck:
+      test: [\"NONE\"]
+",
+                "disables its healthcheck",
+            ),
+        ] {
+            let error = build(&compose(text), "demo", &home, &home).unwrap_err();
+            assert!(format!("{error:#}").contains(needle), "{error:#}");
+        }
+        // A cycle is still a cycle regardless of the condition.
+        let cycle = compose(
+            "\
+services:
+  a:
+    image: alpine
+    depends_on:
+      b:
+        condition: service_healthy
+  b:
+    image: alpine
+    healthcheck:
+      test: [\"CMD\", \"true\"]
+    depends_on: [a]
+",
+        );
+        let error = build(&cycle, "demo", &home, &home).unwrap_err();
+        assert!(format!("{error:#}").contains("cycle"), "{error:#}");
         let _ = fs::remove_dir_all(&home);
     }
 

@@ -30,7 +30,8 @@ pub struct Service {
     pub ports: Vec<Port>,
     pub volumes: Vec<VolumeRef>,
     pub networks: Vec<String>,
-    pub depends_on: Vec<String>,
+    pub depends_on: Vec<Dependency>,
+    pub healthcheck: Option<Healthcheck>,
     pub working_dir: Option<String>,
     pub user: Option<String>,
     pub labels: Vec<(String, String)>,
@@ -42,6 +43,59 @@ pub struct Service {
     pub dns: Vec<String>,
     pub stop_grace: Option<u32>,
     pub platform: Option<String>,
+}
+
+/// One `depends_on` edge, keeping the condition that was written.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Dependency {
+    pub service: String,
+    pub condition: Condition,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Condition {
+    Started,
+    Healthy,
+}
+
+impl Condition {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Condition::Started => "service_started",
+            Condition::Healthy => "service_healthy",
+        }
+    }
+}
+
+/// A parsed healthcheck. `test` is `None` when the check is disabled by
+/// `disable: true` or `test: NONE`; the service then never waits on it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Healthcheck {
+    pub test: Option<HealthTest>,
+    pub interval: u32,
+    pub timeout: u32,
+    pub retries: u32,
+    pub start_period: u32,
+}
+
+impl Healthcheck {
+    pub fn enabled(&self) -> bool {
+        self.test.is_some()
+    }
+
+    /// The worst-case wait, matching the parse-time bound.
+    pub fn budget(&self) -> u64 {
+        u64::from(self.start_period)
+            + u64::from(self.retries) * (u64::from(self.interval) + u64::from(self.timeout))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HealthTest {
+    /// Executed as separate argv entries, never through a shell.
+    Cmd(Vec<String>),
+    /// One string, run as `sh -c` inside the container.
+    CmdShell(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -208,6 +262,7 @@ fn parse_service(name: &str, node: &Node) -> Result<Service> {
         volumes: Vec::new(),
         networks: Vec::new(),
         depends_on: Vec::new(),
+        healthcheck: None,
         working_dir: None,
         user: None,
         labels: Vec::new(),
@@ -250,6 +305,7 @@ fn parse_service(name: &str, node: &Node) -> Result<Service> {
             "volumes" => service.volumes = volume_refs(value, &path("volumes"))?,
             "networks" => service.networks = string_list(value, &path("networks"))?,
             "depends_on" => service.depends_on = depends_on(value, &path("depends_on"))?,
+            "healthcheck" => service.healthcheck = Some(healthcheck(value, &path("healthcheck"))?),
             "working_dir" => {
                 service.working_dir = Some(scalar(value, &path("working_dir"))?.to_owned())
             }
@@ -456,35 +512,42 @@ pub fn parse_volume(raw: &str) -> Result<VolumeRef> {
     }
 }
 
-fn depends_on(node: &Node, path: &str) -> Result<Vec<String>> {
+fn depends_on(node: &Node, path: &str) -> Result<Vec<Dependency>> {
+    let mut out = Vec::new();
     match node {
-        Node::Null => Ok(Vec::new()),
+        Node::Null => {}
         Node::Seq(items) => {
-            let mut out = Vec::new();
             for (index, item) in items.iter().enumerate() {
                 let name = scalar(item, &format!("{path}[{index}]"))?;
                 validate_key(name, "service")?;
-                out.push(name.to_owned());
+                out.push(Dependency {
+                    service: name.to_owned(),
+                    condition: Condition::Started,
+                });
             }
-            Ok(out)
         }
         Node::Map(entries) => {
-            let mut out = Vec::new();
             for (name, value) in entries {
                 validate_key(name, "service")?;
                 let condition = match value {
-                    Node::Null => "service_started".to_owned(),
-                    Node::Scalar(text) => text.clone(),
+                    Node::Null => Condition::Started,
+                    Node::Scalar(text) => parse_condition(text, &format!("{path}.{name}"))?,
                     Node::Map(fields) => {
                         let mut condition = None;
                         for (key, value) in fields {
                             match key.as_str() {
                                 "condition" => {
-                                    condition = Some(
-                                        scalar(value, &format!("{path}.{name}.condition"))?
-                                            .to_owned(),
-                                    )
+                                    condition = Some(parse_condition(
+                                        scalar(value, &format!("{path}.{name}.condition"))?,
+                                        &format!("{path}.{name}"),
+                                    )?)
                                 }
+                                "restart" => bail!(
+                                    "{path}.{name}.restart is not supported; Kiln does not restart dependents"
+                                ),
+                                "required" => bail!(
+                                    "{path}.{name}.required is not supported; a failed dependency always fails up"
+                                ),
                                 other => bail!("{path}.{name}.{other} is not supported"),
                             }
                         }
@@ -495,19 +558,137 @@ fn depends_on(node: &Node, path: &str) -> Result<Vec<String>> {
                         other.kind()
                     ),
                 };
-                ensure!(
-                    condition == "service_started" || condition.is_empty(),
-                    "{path}.{name}: only service_started is supported (there is no health gate)"
-                );
-                out.push(name.clone());
+                out.push(Dependency {
+                    service: name.clone(),
+                    condition,
+                });
             }
-            Ok(out)
         }
         other => bail!(
             "{path} must be a sequence or mapping, found {}",
             other.kind()
         ),
     }
+    Ok(out)
+}
+
+fn parse_condition(text: &str, path: &str) -> Result<Condition> {
+    match text {
+        "service_started" => Ok(Condition::Started),
+        "service_healthy" => Ok(Condition::Healthy),
+        other => {
+            bail!("{path}: only service_started and service_healthy are supported, found {other:?}")
+        }
+    }
+}
+
+fn healthcheck(node: &Node, path: &str) -> Result<Healthcheck> {
+    let mut test = None;
+    let mut disable = None;
+    let mut interval = 30;
+    let mut timeout = 30;
+    let mut retries = 3;
+    let mut start_period = 0;
+    for (key, value) in mapping(node, path)? {
+        match key.as_str() {
+            "test" => test = Some(health_test(value, &format!("{path}.test"))?),
+            "interval" => interval = bounded_duration(value, &format!("{path}.interval"), 1, 300)?,
+            "timeout" => timeout = bounded_duration(value, &format!("{path}.timeout"), 1, 300)?,
+            "retries" => retries = bounded_count(value, &format!("{path}.retries"), 1, 100)?,
+            "start_period" => {
+                let seconds = duration_seconds(value, &format!("{path}.start_period"))?;
+                ensure!(
+                    seconds <= 300,
+                    "{path}.start_period must be at most 300 seconds"
+                );
+                start_period = seconds as u32;
+            }
+            "disable" => disable = Some(boolean(value, &format!("{path}.disable"))?),
+            "start_interval" => bail!("{path}.start_interval is not supported"),
+            other => bail!("Unsupported healthcheck key: {path}.{other}"),
+        }
+    }
+    let disabled = disable == Some(true);
+    let test = match (test, disabled) {
+        (_, true) => None,
+        (Some(test), false) => test,
+        (None, false) => bail!("{path} needs a test or disable: true"),
+    };
+    let check = Healthcheck {
+        test,
+        interval,
+        timeout,
+        retries,
+        start_period,
+    };
+    let budget = check.budget();
+    ensure!(
+        !check.enabled() || budget <= 600,
+        "{path}: the wait budget is {budget}s; the limit is 600s (start_period + retries * (interval + timeout))"
+    );
+    Ok(check)
+}
+
+/// Returns `None` for `NONE`, a parsed check otherwise.
+fn health_test(node: &Node, path: &str) -> Result<Option<HealthTest>> {
+    let test = match node {
+        Node::Scalar(text) => {
+            ensure!(!text.is_empty(), "{path} must not be empty");
+            HealthTest::CmdShell(text.clone())
+        }
+        Node::Seq(items) => {
+            ensure!(!items.is_empty(), "{path} must not be empty");
+            ensure!(
+                items.len() <= 64,
+                "{path}: the healthcheck test has too many arguments"
+            );
+            let head = scalar(&items[0], &format!("{path}[0]"))?;
+            match head {
+                "NONE" => {
+                    ensure!(items.len() == 1, "{path}: NONE must be the only element");
+                    return Ok(None);
+                }
+                "CMD" => {
+                    ensure!(items.len() >= 2, "{path}: CMD needs at least one argument");
+                    let mut argv = Vec::new();
+                    for (index, item) in items.iter().enumerate().skip(1) {
+                        argv.push(scalar(item, &format!("{path}[{index}]"))?.to_owned());
+                    }
+                    HealthTest::Cmd(argv)
+                }
+                "CMD-SHELL" => {
+                    ensure!(
+                        items.len() == 2,
+                        "{path}: CMD-SHELL takes exactly one command string"
+                    );
+                    let text = scalar(&items[1], &format!("{path}[1]"))?.to_owned();
+                    ensure!(!text.is_empty(), "{path} must not be empty");
+                    HealthTest::CmdShell(text)
+                }
+                other => bail!(
+                    "{path}: the first element must be CMD, CMD-SHELL or NONE, found {other:?}"
+                ),
+            }
+        }
+        other => bail!(
+            "{path} must be a string or sequence, found {}",
+            other.kind()
+        ),
+    };
+    let parts: Vec<&str> = match &test {
+        HealthTest::Cmd(argv) => argv.iter().map(String::as_str).collect(),
+        HealthTest::CmdShell(text) => vec![text.as_str()],
+    };
+    let mut total = 0usize;
+    for part in &parts {
+        ensure!(
+            part.len() <= 4096,
+            "{path}: a healthcheck argument is too long"
+        );
+        total += part.len();
+    }
+    ensure!(total <= 16384, "{path}: the healthcheck test is too long");
+    Ok(Some(test))
 }
 
 fn environment(node: &Node, path: &str) -> Result<Vec<(String, String)>> {
@@ -610,11 +791,27 @@ fn capabilities(node: &Node, path: &str) -> Result<Vec<String>> {
 }
 
 fn duration(node: &Node, path: &str) -> Result<u32> {
+    let total = duration_seconds(node, path)?;
+    ensure!(total <= 300, "{path} must be at most 300 seconds");
+    Ok(total as u32)
+}
+
+fn bounded_duration(node: &Node, path: &str, min: u64, max: u64) -> Result<u32> {
+    let total = duration_seconds(node, path)?;
+    ensure!(
+        (min..=max).contains(&total),
+        "{path} must be between {min} and {max} seconds"
+    );
+    Ok(total as u32)
+}
+
+/// Parse a duration into seconds without applying a limit. Callers bound it.
+fn duration_seconds(node: &Node, path: &str) -> Result<u64> {
     let raw = scalar(node, path)?;
     if raw.chars().all(|c| c.is_ascii_digit()) {
-        let seconds: u32 = raw.parse().with_context(|| format!("{path}: {raw}"))?;
-        ensure!(seconds <= 300, "{path} must be at most 300 seconds");
-        return Ok(seconds);
+        return raw
+            .parse()
+            .with_context(|| format!("{path}: {raw} is not a duration"));
     }
     let mut total = 0u64;
     let mut number = String::new();
@@ -639,8 +836,23 @@ fn duration(node: &Node, path: &str) -> Result<u32> {
         number.is_empty(),
         "{path}: a duration number needs a unit (h, m or s)"
     );
-    ensure!(total <= 300, "{path} must be at most 300 seconds");
-    Ok(total as u32)
+    Ok(total)
+}
+
+fn bounded_count(node: &Node, path: &str, min: u32, max: u32) -> Result<u32> {
+    let raw = scalar(node, path)?;
+    ensure!(
+        raw.chars().all(|c| c.is_ascii_digit()),
+        "{path} must be a whole number, found {raw:?}"
+    );
+    let value: u32 = raw
+        .parse()
+        .with_context(|| format!("{path} is out of range"))?;
+    ensure!(
+        (min..=max).contains(&value),
+        "{path} must be between {min} and {max}"
+    );
+    Ok(value)
 }
 
 fn words(node: &Node, path: &str) -> Result<Vec<String>> {
@@ -901,7 +1113,8 @@ volumes:
         ));
         assert!(matches!(web.volumes[1], VolumeRef::Named { .. }));
         assert_eq!(web.networks, ["front"]);
-        assert_eq!(web.depends_on, ["db"]);
+        assert_eq!(web.depends_on[0].service, "db");
+        assert_eq!(web.depends_on[0].condition, Condition::Started);
         assert_eq!(web.stop_grace, Some(10));
         assert!(web.read_only && web.init);
         assert!(file.networks[0].1.internal);
@@ -959,7 +1172,9 @@ volumes:
             ("services:\n  web:\n    image: alpine\n    ports: [\"0.0.0.0:80:80\"]\n", "127.0.0.1"),
             ("services:\n  web:\n    image: alpine\n    ports: [\"80:80/udp\"]\n", "TCP"),
             ("services:\n  web:\n    image: alpine\n    volumes: [\":/data\"]\n", "Anonymous"),
-            ("services:\n  web:\n    image: alpine\n    depends_on:\n      db:\n        condition: service_healthy\n", "service_started"),
+            ("services:\n  web:\n    image: alpine\n    depends_on:\n      db:\n        condition: service_completed_successfully\n", "only service_started and service_healthy"),
+            ("services:\n  web:\n    image: alpine\n    depends_on:\n      db:\n        condition: service_started\n        restart: true\n", "restart"),
+            ("services:\n  web:\n    image: alpine\n    depends_on:\n      db:\n        condition: service_started\n        required: false\n", "required"),
         ] {
             let error = parse_text(text).unwrap_err();
             assert!(
@@ -1027,5 +1242,137 @@ volumes:
         for bad in ["301", "6m", "10x", "1m30", ""] {
             assert!(parse(bad).is_err(), "{bad:?}");
         }
+    }
+
+    fn check(text: &str) -> Healthcheck {
+        let file = parse_text(&format!(
+            "services:\n  db:\n    image: alpine\n    healthcheck:\n{text}"
+        ))
+        .unwrap();
+        service(&file, "db").healthcheck.clone().unwrap()
+    }
+
+    #[test]
+    fn parses_healthcheck_forms_and_defaults() {
+        let defaults = check("      test: [\"CMD\", \"true\"]\n");
+        assert_eq!(
+            defaults,
+            Healthcheck {
+                test: Some(HealthTest::Cmd(vec!["true".into()])),
+                interval: 30,
+                timeout: 30,
+                retries: 3,
+                start_period: 0,
+            }
+        );
+        assert_eq!(defaults.budget(), 180);
+
+        assert_eq!(
+            check("      test: [\"CMD-SHELL\", \"curl -f http://localhost || exit 1\"]\n").test,
+            Some(HealthTest::CmdShell(
+                "curl -f http://localhost || exit 1".into()
+            ))
+        );
+        assert_eq!(
+            check("      test: curl -f http://localhost\n").test,
+            Some(HealthTest::CmdShell("curl -f http://localhost".into()))
+        );
+        assert_eq!(
+            check("      test: [\"CMD\", \"curl\", \"-f\", \"http://localhost\"]\n").test,
+            Some(HealthTest::Cmd(vec![
+                "curl".into(),
+                "-f".into(),
+                "http://localhost".into()
+            ]))
+        );
+
+        let tuned = check(
+            "      test: [\"CMD\", \"true\"]\n      interval: 10s\n      timeout: 5s\n      retries: 4\n      start_period: 1m\n",
+        );
+        assert_eq!((tuned.interval, tuned.timeout, tuned.retries), (10, 5, 4));
+        assert_eq!(tuned.start_period, 60);
+        assert_eq!(tuned.budget(), 60 + 4 * 15);
+
+        // NONE and disable both yield a check that is present but disabled.
+        for text in [
+            "      test: [\"NONE\"]\n",
+            "      test: [\"CMD\", \"true\"]\n      disable: true\n",
+            "      disable: true\n",
+        ] {
+            let parsed = check(text);
+            assert!(!parsed.enabled(), "{text}");
+        }
+    }
+
+    #[test]
+    fn rejects_bad_healthchecks() {
+        for (text, needle) in [
+            ("      test: []\n", "must not be empty"),
+            ("      test: [\"CMD\"]\n", "at least one argument"),
+            ("      test: [\"CMD-SHELL\", \"a\", \"b\"]\n", "exactly one"),
+            ("      test: [\"NONE\", \"x\"]\n", "only element"),
+            ("      test: [\"SHELL\", \"x\"]\n", "first element"),
+            ("      test: [\"CMD\", \"true\"]\n      interval: 0\n", "between 1 and 300"),
+            ("      test: [\"CMD\", \"true\"]\n      interval: 301\n", "between 1 and 300"),
+            ("      test: [\"CMD\", \"true\"]\n      timeout: 0\n", "between 1 and 300"),
+            ("      test: [\"CMD\", \"true\"]\n      retries: 0\n", "between 1 and 100"),
+            ("      test: [\"CMD\", \"true\"]\n      retries: 101\n", "between 1 and 100"),
+            ("      test: [\"CMD\", \"true\"]\n      start_period: 301\n", "at most 300"),
+            ("      test: [\"CMD\", \"true\"]\n      start_interval: 1s\n", "start_interval"),
+            ("      test: [\"CMD\", \"true\"]\n      mystery: 1\n", "Unsupported healthcheck key"),
+            ("      interval: 1s\n", "needs a test or disable"),
+            (
+                "      test: [\"CMD\", \"true\"]\n      interval: 300\n      timeout: 300\n      retries: 3\n",
+                "wait budget",
+            ),
+            (
+                &format!("      test: [\"CMD\", \"{}\"]\n", "x".repeat(4097)),
+                "argument is too long",
+            ),
+        ] {
+            let text = format!("services:\n  db:\n    image: alpine\n    healthcheck:\n{text}");
+            let error = parse_text(&text).unwrap_err();
+            assert!(
+                format!("{error:#}").contains(needle),
+                "{needle:?} => {error:#}"
+            );
+        }
+    }
+
+    #[test]
+    fn parses_dependency_conditions() {
+        let file = parse_text(
+            "\
+services:
+  web:
+    image: alpine
+    depends_on:
+      db:
+        condition: service_healthy
+      cache:
+  plain:
+    image: alpine
+    depends_on: [db]
+",
+        )
+        .unwrap();
+        let web = service(&file, "web");
+        assert_eq!(
+            web.depends_on,
+            [
+                Dependency {
+                    service: "db".into(),
+                    condition: Condition::Healthy
+                },
+                Dependency {
+                    service: "cache".into(),
+                    condition: Condition::Started
+                },
+            ]
+        );
+        assert_eq!(
+            service(&file, "plain").depends_on[0].condition,
+            Condition::Started
+        );
     }
 }

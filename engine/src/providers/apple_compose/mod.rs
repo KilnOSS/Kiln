@@ -10,18 +10,24 @@ pub(crate) mod plan;
 pub(crate) mod state;
 pub(crate) mod yaml;
 
-use crate::engine::output::checked;
+use self::model::{Condition, HealthTest, Healthcheck};
+use crate::engine::output::{capture, checked};
 use crate::providers::vm;
 use anyhow::{bail, ensure, Context, Result};
 use serde_json::{json, Value};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
     path::{Path, PathBuf},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 const VERBS: &[&str] = &["config", "up", "ps", "stop", "down"];
 const MAX_PROJECT_NAME: usize = 63;
+/// Per-service cap on a health gate, also enforced at parse time.
+const MAX_HEALTH_WAIT: u64 = 600;
+/// Hard deadline across one `up`, however many gates it runs.
+const MAX_UP_HEALTH_WAIT: u64 = 900;
 
 /// A project name is also a state file name, so it is a single safe path
 /// component in addition to being usable as a container-name prefix.
@@ -189,6 +195,11 @@ fn config_json(plan: &plan::Plan, file: &Path) -> Result<String> {
                 "name": service.name,
                 "image": service.image,
                 "dependsOn": service.depends_on,
+                "dependsOnConditions": service.dependencies.iter().map(|dependency| json!({
+                    "service": dependency.service,
+                    "condition": dependency.condition.as_str(),
+                })).collect::<Vec<_>>(),
+                "healthcheck": service.healthcheck.as_ref().map(health_json),
                 "ports": service.ports,
                 "argv": service.create,
             })
@@ -225,6 +236,22 @@ fn config_json(plan: &plan::Plan, file: &Path) -> Result<String> {
         }
     });
     Ok(serde_json::to_string_pretty(&value)?)
+}
+
+fn health_json(check: &Healthcheck) -> Value {
+    let (mode, test) = match &check.test {
+        Some(HealthTest::Cmd(argv)) => ("cmd", argv.clone()),
+        Some(HealthTest::CmdShell(text)) => ("shell", vec![text.clone()]),
+        None => ("none", Vec::new()),
+    };
+    json!({
+        "mode": mode,
+        "test": test,
+        "interval": check.interval,
+        "timeout": check.timeout,
+        "retries": check.retries,
+        "startPeriod": check.start_period,
+    })
 }
 
 fn up(plan: &plan::Plan, home: &Path) -> Result<String> {
@@ -274,6 +301,16 @@ fn up(plan: &plan::Plan, home: &Path) -> Result<String> {
         state::save(home, &current)?;
         lines.push(format!("volume create {}", resource.name));
     }
+    // A service is waited on only when a later service needs it healthy,
+    // matching `up -d` without `--wait`.
+    let targets: BTreeSet<&str> = plan
+        .services
+        .iter()
+        .flat_map(|service| service.dependencies.iter())
+        .filter(|dependency| dependency.condition == Condition::Healthy)
+        .map(|dependency| dependency.service.as_str())
+        .collect();
+    let project_deadline = Instant::now() + Duration::from_secs(MAX_UP_HEALTH_WAIT);
     for service in &plan.services {
         if !current
             .containers
@@ -294,6 +331,7 @@ fn up(plan: &plan::Plan, home: &Path) -> Result<String> {
                 id,
                 status: "created".to_owned(),
                 stop_grace: service.stop_grace,
+                health: None,
             });
             state::save(home, &current)?;
             lines.push(format!("create {}", service.name));
@@ -309,8 +347,331 @@ fn up(plan: &plan::Plan, home: &Path) -> Result<String> {
             state::save(home, &current)?;
             lines.push(format!("start {}", service.name));
         }
+        if targets.contains(service.service.as_str()) {
+            // Deliberate choice: a failed gate does not roll back. Services
+            // already started stay as they are, and the error names the
+            // blocked dependents and asks for `down`, matching the existing
+            // one-service-at-a-time behavior.
+            let check = service
+                .healthcheck
+                .as_ref()
+                .with_context(|| format!("Service {} needs a healthcheck", service.service))?;
+            wait_healthy(
+                plan,
+                service,
+                check,
+                &mut current,
+                index,
+                home,
+                &mut lines,
+                project_deadline,
+            )?;
+        }
     }
     Ok(summary(&plan.project, "up", &lines))
+}
+
+fn now_unix() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0)
+}
+
+/// The argv for one probe. Nothing is interpolated from the host, and the
+/// container name is already a validated argv element.
+fn probe_args(container: &str, test: &HealthTest) -> Vec<String> {
+    let mut args = vec!["exec".to_owned(), container.to_owned()];
+    match test {
+        HealthTest::Cmd(argv) => args.extend(argv.iter().cloned()),
+        HealthTest::CmdShell(text) => {
+            args.push("sh".to_owned());
+            args.push("-c".to_owned());
+            args.push(text.clone());
+        }
+    }
+    args
+}
+
+/// Keep progress bounded: the first three probes of each phase, then every
+/// tenth, plus one final line.
+fn should_log(seen: u32) -> bool {
+    seen <= 3 || seen.is_multiple_of(10)
+}
+
+fn age(seconds: u64) -> String {
+    if seconds < 60 {
+        format!("{seconds}s")
+    } else if seconds < 3600 {
+        format!("{}m", seconds / 60)
+    } else {
+        format!("{}h", seconds / 3600)
+    }
+}
+
+fn health_cell(live: &str, recorded: Option<&state::Health>, now: u64) -> String {
+    if live != "running" {
+        return "-".to_owned();
+    }
+    match recorded {
+        None => "-".to_owned(),
+        Some(health) => format!(
+            "{} ({} ago)",
+            health.status,
+            age(now.saturating_sub(health.checked_at))
+        ),
+    }
+}
+
+/// The last non-empty line of stderr (or stdout), stripped of control
+/// characters and bounded to 200 characters.
+fn snippet(stdout: &str, stderr: &str) -> String {
+    let pick = |text: &str| {
+        text.lines()
+            .rev()
+            .find(|line| !line.trim().is_empty())
+            .map(|line| line.trim().to_owned())
+    };
+    let raw = pick(stderr).or_else(|| pick(stdout)).unwrap_or_default();
+    let cleaned: String = raw.chars().filter(|c| !c.is_control()).collect();
+    if cleaned.chars().count() <= 200 {
+        cleaned
+    } else {
+        let mut out: String = cleaned.chars().take(199).collect();
+        out.push('…');
+        out
+    }
+}
+
+/// Services that transitively depend on `failed` and therefore never start.
+fn blocked_dependents(plan: &plan::Plan, failed: &str) -> Vec<String> {
+    let mut blocked: BTreeSet<String> = BTreeSet::new();
+    blocked.insert(failed.to_owned());
+    loop {
+        let before = blocked.len();
+        for service in &plan.services {
+            if blocked.contains(&service.service) {
+                continue;
+            }
+            if service
+                .dependencies
+                .iter()
+                .any(|dependency| blocked.contains(&dependency.service))
+            {
+                blocked.insert(service.service.clone());
+            }
+        }
+        if blocked.len() == before {
+            break;
+        }
+    }
+    plan.services
+        .iter()
+        .filter(|service| service.service != failed && blocked.contains(&service.service))
+        .map(|service| service.service.clone())
+        .collect()
+}
+
+fn blocked_sentence(dependents: &[String]) -> String {
+    match dependents {
+        [] => String::new(),
+        [one] => format!("Service {one} was not started."),
+        many => format!("Services {} were not started.", many.join(", ")),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn wait_healthy(
+    plan: &plan::Plan,
+    service: &plan::ServicePlan,
+    check: &Healthcheck,
+    current: &mut state::State,
+    index: usize,
+    home: &Path,
+    lines: &mut Vec<String>,
+    project_deadline: Instant,
+) -> Result<()> {
+    let test = check.test.as_ref().context("A health gate needs a test")?;
+    let start = Instant::now();
+    let budget = Duration::from_secs(check.budget().min(MAX_HEALTH_WAIT));
+    let service_deadline = start + budget;
+    let container = service.name.clone();
+    let dependents = blocked_dependents(plan, &service.service);
+
+    current.containers[index].health = Some(state::Health {
+        status: "starting".to_owned(),
+        attempts: 0,
+        last_exit: 0,
+        checked_at: now_unix(),
+    });
+    state::save(home, current)?;
+    let start_suffix = if check.start_period > 0 {
+        format!(" (start period {}s)", check.start_period)
+    } else {
+        String::new()
+    };
+    lines.push(format!(
+        "health {}: starting{start_suffix}",
+        service.service
+    ));
+
+    let start_period = Duration::from_secs(u64::from(check.start_period));
+    let interval = Duration::from_secs(u64::from(check.interval));
+    let mut failures = 0u32;
+    let mut start_probes = 0u32;
+    let mut last_exit = 0u32;
+
+    loop {
+        let now = Instant::now();
+        if now >= service_deadline || now >= project_deadline {
+            let limit = if project_deadline <= service_deadline {
+                format!("the {MAX_UP_HEALTH_WAIT}s project limit")
+            } else {
+                format!("the {MAX_HEALTH_WAIT}s service limit")
+            };
+            current.containers[index].health = Some(state::Health {
+                status: "unhealthy".to_owned(),
+                attempts: failures,
+                last_exit,
+                checked_at: now_unix(),
+            });
+            state::save(home, current)?;
+            lines.push(format!(
+                "health {}: unhealthy after {}s (attempt {}/{})",
+                service.service,
+                start.elapsed().as_secs(),
+                failures,
+                check.retries
+            ));
+            bail!(
+                "Service {} ({container}) was still not healthy at {limit} after {} attempts (last exit {last_exit}).\n{} Run down to clean up the project.",
+                service.service,
+                failures,
+                blocked_sentence(&dependents)
+            );
+        }
+
+        let probe_start = Instant::now();
+        let args = probe_args(&container, test);
+        let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        let mut command = super::command(false, &refs)?;
+        let probe_timeout = Duration::from_secs(u64::from(check.timeout));
+        let captured = capture(&mut command, probe_timeout)?;
+        let elapsed = start.elapsed().as_secs();
+        let timed_out = captured.timed_out;
+        last_exit = if timed_out {
+            124
+        } else {
+            captured.code.map(|code| code.max(0) as u32).unwrap_or(137)
+        };
+
+        if !timed_out && captured.code == Some(0) {
+            current.containers[index].health = Some(state::Health {
+                status: "healthy".to_owned(),
+                attempts: 0,
+                last_exit: 0,
+                checked_at: now_unix(),
+            });
+            state::save(home, current)?;
+            lines.push(format!(
+                "health {}: healthy after {elapsed}s (attempt {}/{})",
+                service.service,
+                failures + 1,
+                check.retries
+            ));
+            return Ok(());
+        }
+
+        if let Some(code) = captured.code {
+            if !timed_out && (code == 126 || code == 127) {
+                let message = format!(
+                    "Service {} healthcheck could not run (exit {code}); check that the command exists in the image. {}",
+                    service.service,
+                    blocked_sentence(&dependents)
+                );
+                return Err(anyhow::anyhow!(message));
+            }
+        }
+        let stderr = captured.stderr.to_ascii_lowercase();
+        let gone = [
+            "no such container",
+            "not found",
+            "does not exist",
+            "not running",
+            "is stopped",
+            "already stopped",
+        ]
+        .iter()
+        .any(|needle| stderr.contains(needle));
+        if gone {
+            let message = format!(
+                "Service {} ({container}) stopped while waiting for its healthcheck. {}",
+                service.service,
+                blocked_sentence(&dependents)
+            );
+            return Err(anyhow::anyhow!(message));
+        }
+
+        let in_start = start.elapsed() < start_period;
+        let exit = if timed_out {
+            format!("timed out after {}s", check.timeout)
+        } else {
+            format!("exit {last_exit}")
+        };
+        if in_start {
+            start_probes += 1;
+            if should_log(start_probes) {
+                lines.push(format!(
+                    "health {}: start period check failed after {elapsed}s ({exit})",
+                    service.service
+                ));
+            }
+        } else {
+            failures += 1;
+            if should_log(failures) {
+                lines.push(format!(
+                    "health {}: attempt {}/{} failed after {elapsed}s ({exit})",
+                    service.service, failures, check.retries
+                ));
+            }
+            if failures >= check.retries {
+                current.containers[index].health = Some(state::Health {
+                    status: "unhealthy".to_owned(),
+                    attempts: failures,
+                    last_exit,
+                    checked_at: now_unix(),
+                });
+                state::save(home, current)?;
+                lines.push(format!(
+                    "health {}: unhealthy after {elapsed}s (attempt {}/{})",
+                    service.service, failures, check.retries
+                ));
+                let last = if timed_out {
+                    format!("(last attempt timed out after {}s)", check.timeout)
+                } else {
+                    format!("(last exit {last_exit})")
+                };
+                let output = snippet(&captured.stdout, &captured.stderr);
+                let detail = if output.is_empty() {
+                    String::new()
+                } else {
+                    format!("\nLast output: {output}")
+                };
+                bail!(
+                    "Service {} ({container}) did not become healthy after {elapsed}s and {failures} attempts {last}.{detail}\n{} Run down to clean up the project.",
+                    service.service,
+                    blocked_sentence(&dependents)
+                );
+            }
+        }
+
+        let next = probe_start + interval;
+        let now = Instant::now();
+        if next > now {
+            let wake = next.min(service_deadline).min(project_deadline);
+            std::thread::sleep(wake.saturating_duration_since(now));
+        }
+    }
 }
 
 fn inspect_status(raw: &str) -> Option<String> {
@@ -334,17 +695,24 @@ fn ps(project: &str, home: &Path) -> Result<String> {
     if current.containers.is_empty() {
         return Ok(format!("No Compose containers for project {project}"));
     }
-    let mut lines = vec!["SERVICE\tCONTAINER\tSTATUS".to_owned()];
+    let now = now_unix();
+    let mut lines = vec!["SERVICE\tCONTAINER\tSTATUS\tHEALTH".to_owned()];
+    let mut any_health = false;
     for container in &current.containers {
         let status = match runtime("inspect", &["inspect".to_owned(), container.name.clone()]) {
             Ok(raw) => inspect_status(&raw).unwrap_or_else(|| container.status.clone()),
             Err(error) if is_missing(&error) => "missing".to_owned(),
             Err(error) => return Err(error),
         };
+        let health = health_cell(&status, container.health.as_ref(), now);
+        any_health |= health != "-";
         lines.push(format!(
-            "{}\t{}\t{}",
-            container.service, container.name, status
+            "{}\t{}\t{}\t{}",
+            container.service, container.name, status, health
         ));
+    }
+    if any_health {
+        lines.push("# health is from the last up and is not re-checked by ps".to_owned());
     }
     Ok(lines.join("\n"))
 }
@@ -538,6 +906,146 @@ mod tests {
             value["commands"]["containerStart"][0]["argv"],
             json!(["start", "demo-web-1"])
         );
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    fn health(status: &str, checked_at: u64) -> state::Health {
+        state::Health {
+            status: status.to_owned(),
+            attempts: 2,
+            last_exit: 1,
+            checked_at,
+        }
+    }
+
+    #[test]
+    fn health_cells_only_show_for_a_running_container() {
+        let recorded = health("healthy", 100);
+        assert_eq!(
+            health_cell("running", Some(&recorded), 112),
+            "healthy (12s ago)"
+        );
+        assert_eq!(
+            health_cell("running", Some(&recorded), 340),
+            "healthy (4m ago)"
+        );
+        assert_eq!(
+            health_cell("running", Some(&recorded), 100 + 7200),
+            "healthy (2h ago)"
+        );
+        // A clock going backwards clamps at zero.
+        assert_eq!(
+            health_cell("running", Some(&recorded), 50),
+            "healthy (0s ago)"
+        );
+        assert_eq!(health_cell("running", None, 112), "-");
+        for live in ["created", "exited", "stopped", "missing"] {
+            assert_eq!(health_cell(live, Some(&recorded), 112), "-", "{live}");
+        }
+        assert_eq!(age(59), "59s");
+        assert_eq!(age(60), "1m");
+        assert_eq!(age(3599), "59m");
+        assert_eq!(age(3600), "1h");
+    }
+
+    #[test]
+    fn progress_is_bounded_and_output_is_snippeted() {
+        assert!(should_log(1) && should_log(3) && !should_log(4));
+        assert!(should_log(10) && !should_log(11) && should_log(20));
+        assert_eq!(
+            probe_args(
+                "demo-db-1",
+                &HealthTest::Cmd(vec!["curl".into(), "-f".into()])
+            ),
+            ["exec", "demo-db-1", "curl", "-f"]
+        );
+        assert_eq!(
+            probe_args("demo-db-1", &HealthTest::CmdShell("true || exit 1".into())),
+            ["exec", "demo-db-1", "sh", "-c", "true || exit 1"]
+        );
+        assert_eq!(snippet("", "first\nFATAL: boom\n"), "FATAL: boom");
+        assert_eq!(snippet("out only", ""), "out only");
+        let long = format!("{}\n", "x".repeat(500));
+        assert_eq!(snippet("", &long).chars().count(), 200);
+        assert!(!snippet("", "a\u{1}b").contains('\u{1}'));
+    }
+
+    #[test]
+    fn blocked_dependents_are_transitive() {
+        let home = std::env::temp_dir().join(format!("kiln-blocked-{}", std::process::id()));
+        let _ = fs::create_dir_all(&home);
+        let node = yaml::parse(
+            "\
+services:
+  db:
+    image: alpine
+    healthcheck:
+      test: [\"CMD\", \"true\"]
+  web:
+    image: alpine
+    depends_on:
+      db:
+        condition: service_healthy
+  api:
+    image: alpine
+    depends_on:
+      web:
+        condition: service_started
+  other:
+    image: alpine
+",
+        )
+        .unwrap();
+        let planned = plan::build(&model::parse(&node).unwrap(), "demo", &home, &home).unwrap();
+        assert_eq!(blocked_dependents(&planned, "db"), ["web", "api"]);
+        assert_eq!(blocked_dependents(&planned, "other"), Vec::<String>::new());
+        assert_eq!(
+            blocked_sentence(&["web".into()]),
+            "Service web was not started."
+        );
+        assert_eq!(
+            blocked_sentence(&["web".into(), "api".into()]),
+            "Services web, api were not started."
+        );
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn config_includes_health_and_conditions() {
+        let home = std::env::temp_dir().join(format!("kiln-config-health-{}", std::process::id()));
+        let _ = fs::create_dir_all(&home);
+        let node = yaml::parse(
+            "\
+services:
+  db:
+    image: alpine
+    healthcheck:
+      test: [\"CMD-SHELL\", \"true\"]
+      interval: 5s
+      retries: 2
+  web:
+    image: alpine
+    depends_on:
+      db:
+        condition: service_healthy
+",
+        )
+        .unwrap();
+        let planned = plan::build(&model::parse(&node).unwrap(), "demo", &home, &home).unwrap();
+        let text = config_json(&planned, Path::new("/tmp/demo.yaml")).unwrap();
+        let value: Value = serde_json::from_str(&text).unwrap();
+        let services = &value["commands"]["containerCreate"];
+        assert_eq!(services[0]["service"], "db");
+        assert_eq!(services[0]["healthcheck"]["mode"], "shell");
+        assert_eq!(services[0]["healthcheck"]["test"], json!(["true"]));
+        assert_eq!(services[0]["healthcheck"]["interval"], 5);
+        assert_eq!(services[0]["healthcheck"]["retries"], 2);
+        assert_eq!(services[1]["dependsOn"], json!(["db"]));
+        assert_eq!(
+            services[1]["dependsOnConditions"],
+            json!([{"service": "db", "condition": "service_healthy"}])
+        );
+        assert!(!text.contains("--rosetta"));
         let _ = fs::remove_dir_all(&home);
     }
 }

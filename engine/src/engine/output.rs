@@ -98,6 +98,22 @@ fn wait_with_timeout(
     child: &mut std::process::Child,
     timeout: Duration,
 ) -> Result<std::process::ExitStatus> {
+    let (status, timed_out) = wait_watched(child, timeout)?;
+    if timed_out {
+        bail!(
+            "Runtime command timed out after {} seconds",
+            timeout.as_secs_f64()
+        );
+    }
+    Ok(status)
+}
+
+/// The shared watchdog behind [`wait_with_timeout`] and [`capture`]. Returns
+/// the exit status and whether the watchdog killed the child at the deadline.
+fn wait_watched(
+    child: &mut std::process::Child,
+    timeout: Duration,
+) -> Result<(std::process::ExitStatus, bool)> {
     let pid = child.id();
     let guard = Arc::new((Mutex::new(Guard::default()), Condvar::new()));
     let watchdog = {
@@ -134,13 +150,40 @@ fn wait_with_timeout(
     }
     let _ = watchdog.join();
     let timed_out = guard.0.lock().unwrap_or_else(|e| e.into_inner()).timed_out;
-    if timed_out {
-        bail!(
-            "Runtime command timed out after {} seconds",
-            timeout.as_secs_f64()
-        );
-    }
-    Ok(status?)
+    Ok((status?, timed_out))
+}
+
+/// One runtime probe's outcome. A nonzero exit is data, not a Rust error, so
+/// the caller can decide whether it is a retryable failure or a hard stop.
+pub(crate) struct Captured {
+    pub code: Option<i32>,
+    pub stdout: String,
+    pub stderr: String,
+    pub timed_out: bool,
+}
+
+/// Run one command with a bounded timeout and keep its exit code and output
+/// tails instead of turning a nonzero exit into an error. Only a failure to
+/// spawn (or to wait) is an `Err`.
+pub(crate) fn capture(cmd: &mut Command, timeout: Duration) -> Result<Captured> {
+    const PROBE_CAP: usize = 16 * 1024;
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = cmd
+        .spawn()
+        .with_context(|| format!("Could not launch {:?}", cmd.get_program()))?;
+    let out = child.stdout.take().context("Missing runtime output")?;
+    let err = child.stderr.take().context("Missing runtime errors")?;
+    let out = thread::spawn(move || drain_tail(out, PROBE_CAP));
+    let err = thread::spawn(move || drain_tail(err, PROBE_CAP));
+    let (status, timed_out) = wait_watched(&mut child, timeout)?;
+    let stdout = text(out.join().unwrap_or_default());
+    let stderr = text(err.join().unwrap_or_default());
+    Ok(Captured {
+        code: if timed_out { None } else { status.code() },
+        stdout,
+        stderr,
+        timed_out,
+    })
 }
 
 pub(crate) fn checked(cmd: &mut Command) -> Result<String> {
@@ -300,6 +343,25 @@ mod tests {
         let big = vec![b'x'; 1024 * 1024];
         let error = checked_with_input(&mut cmd, &big).unwrap_err();
         assert!(format!("{error:#}").contains("exit status"), "{error:#}");
+    }
+
+    #[test]
+    fn capture_keeps_the_exit_code_and_reports_timeouts() {
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", "echo out; echo bad >&2; exit 7"]);
+        let captured = capture(&mut cmd, Duration::from_secs(5)).unwrap();
+        assert_eq!(captured.code, Some(7));
+        assert!(!captured.timed_out);
+        assert_eq!(captured.stdout.trim(), "out");
+        assert_eq!(captured.stderr.trim(), "bad");
+
+        let mut cmd = Command::new("sleep");
+        cmd.arg("30");
+        let start = Instant::now();
+        let captured = capture(&mut cmd, Duration::from_millis(100)).unwrap();
+        assert!(captured.timed_out);
+        assert_eq!(captured.code, None);
+        assert!(start.elapsed() < Duration::from_secs(10));
     }
 
     #[test]
