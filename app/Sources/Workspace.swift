@@ -192,6 +192,7 @@ struct Workspace: View {
                 onSocket: { act("Docker socket", ["socket"]) },
                 onSocketStop: { act("Stop Docker socket", ["socket-stop"]) },
                 onGuestShell: { guestShellShown = true },
+                onTrim: { act("Trim disk", ["trim"]) },
                 onK8sStart: { act("Kubernetes", ["k8s-start"]) },
                 onK8sStop: { act("Kubernetes", ["k8s-stop"]) },
                 onStart: { act("Start", ["boot"]) },
@@ -301,6 +302,7 @@ struct Workspace: View {
         }
         .sheet(isPresented: $showCompose) {
             ComposeSheet(
+                runtime: runtime,
                 composeFile: $composeFile,
                 project: $project,
                 isPresented: $showCompose,

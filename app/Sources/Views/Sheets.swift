@@ -169,12 +169,15 @@ struct ComposeSheet: View {
         Verb(id: "pull", title: "Pull", engineVerb: "pull", confirmation: nil),
         Verb(id: "up", title: "Up", engineVerb: "up", confirmation: nil),
         Verb(id: "ps", title: "Ps", engineVerb: "ps", confirmation: nil),
+        Verb(id: "top", title: "Top", engineVerb: "top", confirmation: nil),
+        Verb(id: "images", title: "Images", engineVerb: "images", confirmation: nil),
         Verb(id: "stop", title: "Stop…", engineVerb: "stop", confirmation: .stop),
         Verb(id: "down", title: "Down…", engineVerb: "down", confirmation: .down),
         Verb(id: "down-keep", title: "Down (keep volumes)…", engineVerb: "down",
              confirmation: .downKeepVolumes),
     ]
 
+    let runtime: Runtime
     @Binding var composeFile: String
     @Binding var project: String
     @Binding var isPresented: Bool
@@ -281,7 +284,9 @@ struct ComposeSheet: View {
                     columns: [GridItem(.adaptive(minimum: 140), spacing: 8)],
                     alignment: .leading, spacing: 8
                 ) {
-                    ForEach(Self.verbs) { verb in
+                    ForEach(Self.verbs.filter {
+                        runtime == .docker || !["top", "images"].contains($0.id)
+                    }) { verb in
                         Button(verb.title) {
                             if let confirmation = verb.confirmation {
                                 self.confirmation = confirmation

@@ -446,6 +446,15 @@ fn run(args: &[String]) -> Result<Outcome> {
             }
             call("system df", &["system", "df"])?
         }
+        // Discard blocks the guest no longer uses so the sparse qcow2 can
+        // reuse them instead of only growing. Safe: fstrim only touches blocks
+        // the filesystem already reports free.
+        "trim" if d => {
+            let mut cmd = vm::ssh()?;
+            cmd.arg("sudo -n fstrim -av");
+            checked(&mut cmd)?
+        }
+        "trim" => bail!("Disk reclamation is only available with the Kiln Docker VM"),
         "restart" => {
             let id = arg(0)?;
             if d {

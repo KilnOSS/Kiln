@@ -28,7 +28,7 @@ pub(crate) const MAX_PROJECT_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 const MAX_PROJECT_NAME: usize = 63;
 /// Verbs Kiln will run. Anything else could delete unrelated resources.
 const VERBS: &[&str] = &[
-    "up", "stop", "ps", "config", "pull", "down", "logs", "build",
+    "up", "stop", "ps", "config", "pull", "down", "logs", "build", "top", "images", "port",
 ];
 /// Lines `logs` returns, so a chatty service cannot fill the reply.
 const LOG_TAIL: u16 = 200;
@@ -104,6 +104,7 @@ fn verb_args(verb: &str, args: &[String]) -> Result<Vec<String>> {
     let allowed = flag_allowlist(verb);
     let mut out = Vec::new();
     let mut service: Option<&str> = None;
+    let mut positionals: Vec<String> = Vec::new();
     for arg in args {
         if arg.starts_with('-') {
             ensure!(
@@ -122,6 +123,9 @@ fn verb_args(verb: &str, args: &[String]) -> Result<Vec<String>> {
                 "Expected at most one service for compose {verb}"
             );
             service = Some(validate_service(arg)?);
+        } else if verb == "port" {
+            ensure!(positionals.len() < 2, "Expected a service and a port");
+            positionals.push(arg.clone());
         } else {
             bail!("Unsupported argument for compose {verb}: {arg}");
         }
@@ -129,6 +133,18 @@ fn verb_args(verb: &str, args: &[String]) -> Result<Vec<String>> {
     if verb == "logs" {
         out.push("--tail".to_owned());
         out.push(LOG_TAIL.to_string());
+    }
+    if verb == "port" {
+        ensure!(
+            positionals.len() == 2,
+            "compose port needs a service and a port"
+        );
+        out.push(validate_service(&positionals[0])?.to_owned());
+        let port: u16 = positionals[1]
+            .parse()
+            .context("The port must be a number")?;
+        ensure!(port > 0, "The port must be between 1 and 65535");
+        out.push(port.to_string());
     }
     if let Some(service) = service {
         out.push(service.to_owned());
@@ -920,6 +936,19 @@ mod tests {
         assert!(verb_args("logs", &args(&["web", "db"])).is_err());
         assert!(verb_args("logs", &args(&["../escape"])).is_err());
         assert!(verb_args("build", &args(&["-x"])).is_err());
+
+        // Read-only inspection verbs take no arguments...
+        assert!(verb_args("top", &args(&[])).unwrap().is_empty());
+        assert!(verb_args("images", &args(&[])).unwrap().is_empty());
+        // ...except port, which needs a safe service and a real port.
+        assert_eq!(
+            verb_args("port", &args(&["web", "8080"])).unwrap(),
+            ["web", "8080"]
+        );
+        assert!(verb_args("port", &args(&["web"])).is_err());
+        assert!(verb_args("port", &args(&["web", "0"])).is_err());
+        assert!(verb_args("port", &args(&["web", "notaport"])).is_err());
+        assert!(verb_args("port", &args(&["../escape", "80"])).is_err());
     }
 
     #[test]
