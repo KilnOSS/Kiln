@@ -148,6 +148,20 @@ runcmd:
         fi
       fi
     fi
+    # host.docker.internal must reach the Mac: Docker's host-gateway has to
+    # point at slirp's host address (10.0.2.2), and the guest shell gets the
+    # same name. Idempotent, and rolled back if the daemon rejects the change.
+    if ! grep -q host-gateway-ip /etc/docker/daemon.json; then
+      cp /etc/docker/daemon.json /etc/docker/daemon.json.kiln
+      python3 -c 'import json; p="/etc/docker/daemon.json"; d=json.load(open(p)); d.setdefault("host-gateway-ip","10.0.2.2"); json.dump(d, open(p,"w"), indent=2)'
+      if systemctl restart docker && docker info >/dev/null 2>&1; then
+        rm -f /etc/docker/daemon.json.kiln
+      else
+        mv /etc/docker/daemon.json.kiln /etc/docker/daemon.json
+        systemctl restart docker || true
+      fi
+    fi
+    grep -qs host.docker.internal /etc/hosts || echo "10.0.2.2 host.docker.internal" >> /etc/hosts
   # Reclaim qcow2 clusters freed by deleted files. fstrim only discards blocks
   # the filesystem already reports free, so it never touches live data. The
   # weekly timer batches discards; a oneshot at boot catches space freed while

@@ -301,7 +301,17 @@ fn run(args: &[String]) -> Result<Outcome> {
                 // same number the UI typed.
                 let published = format!("{guest}:{guest}");
                 let (options, tail) = share::split_docker_args(&extra);
-                let mut cmd = vec!["run", "-d", "--name", name, "-p", published.as_str()];
+                let mut cmd = vec![
+                    "run",
+                    "-d",
+                    "--name",
+                    name,
+                    "-p",
+                    published.as_str(),
+                    // The guest's daemon maps this to slirp's host address.
+                    "--add-host",
+                    "host.docker.internal:host-gateway",
+                ];
                 cmd.extend(options.iter().map(String::as_str));
                 cmd.push(image);
                 cmd.extend(tail.iter().map(String::as_str));
@@ -335,7 +345,14 @@ fn run(args: &[String]) -> Result<Outcome> {
                     }
                 }
             }
-            let mut cmd = vec!["run", "-d", "--name", name];
+            let mut cmd = vec![
+                "run",
+                "-d",
+                "--name",
+                name,
+                "--add-host",
+                "host.docker.internal:host-gateway",
+            ];
             let mut offset = 2;
             let binding;
             if action == "run-published" {
