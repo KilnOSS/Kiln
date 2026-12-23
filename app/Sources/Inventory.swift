@@ -449,6 +449,54 @@ enum ComposeProjectStore {
     }
 }
 
+/// Parsed `Host` value for the loopback Kiln domain proxy.
+///
+/// Kept in this file because the inventory test binary compiles only
+/// Inventory.swift and InventoryTests.swift. Parsing is deliberately strict:
+/// lowercase ASCII, exactly one optional numeric port, and a name that ends in
+/// `.kiln.local`. Anything else returns nil, so a forged Host can never select
+/// an upstream.
+struct DomainHost: Equatable, Sendable {
+    static let base = "kiln.local"
+
+    let label: String
+    let port: UInt16?
+
+    static func parse(_ raw: String) -> DomainHost? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.utf8.count <= 253,
+              trimmed.utf8.allSatisfy({ $0 < 0x80 })
+        else { return nil }
+        let lowered = trimmed.lowercased()
+        guard !lowered.contains(where: { " \t\r\n@/\\[]%".contains($0) }) else { return nil }
+
+        var name = lowered
+        var port: UInt16?
+        if let colon = name.lastIndex(of: ":") {
+            let text = name[name.index(after: colon)...]
+            guard !text.isEmpty, text.allSatisfy(\.isNumber),
+                  let value = UInt16(text), value > 0
+            else { return nil }
+            port = value
+            name = String(name[..<colon])
+            // A second colon means an IPv6 literal or a malformed authority.
+            guard !name.contains(":") else { return nil }
+        }
+        if name.hasSuffix(".") { name.removeLast() }
+
+        let suffix = "." + base
+        guard name.hasSuffix(suffix) else { return nil }
+        let label = String(name.dropLast(suffix.count))
+        guard !label.isEmpty, label.utf8.count <= 63,
+              label.first != ".", label.last != ".",
+              label.allSatisfy({
+                  $0.isLowercase || $0.isNumber || $0 == "-" || $0 == "_" || $0 == "."
+              })
+        else { return nil }
+        return DomainHost(label: label, port: port)
+    }
+}
+
 struct Item: Decodable, Identifiable, Sendable {
     let key, name, source, state, detail: String
     /// Set by engines that know which Compose project a container belongs to.

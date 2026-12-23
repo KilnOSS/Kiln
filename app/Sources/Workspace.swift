@@ -312,6 +312,9 @@ struct Workspace: View {
             }
             if !Task.isCancelled {
                 snapshot = reply
+                if section == .containers, let items = reply.items {
+                    DomainsProxy.shared.update(containers: items)
+                }
                 reconcilePending()
                 rebuildRows()
             }

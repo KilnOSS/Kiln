@@ -610,6 +610,21 @@ final class Payload {}
         precondition(ProviderStatus(runtime: .apple, reply: Reply(error: "container: command not found")) == .failed)
         precondition(ProviderStatus(runtime: .apple, reply: Reply(error: "Start the Docker VM first")) == .failed)
 
+        // Host parsing for the loopback domain proxy: only
+        // <container>.kiln.local with one optional numeric port is routed.
+        precondition(DomainHost.parse("web.kiln.local") == DomainHost(label: "web", port: nil))
+        precondition(DomainHost.parse("Web.Kiln.Local.") == DomainHost(label: "web", port: nil))
+        precondition(DomainHost.parse("  web.kiln.local  ") == DomainHost(label: "web", port: nil))
+        precondition(DomainHost.parse("web.kiln.local:18080") == DomainHost(label: "web", port: 18080))
+        precondition(DomainHost.parse("my.web.kiln.local") == DomainHost(label: "my.web", port: nil))
+        for invalid in ["", "kiln.local", "web.kiln.local.evil.com", "web@kiln.local",
+                        "web/kiln.local", "web\\kiln.local", "web.kiln.local:0",
+                        "web.kiln.local:abc", "web.kiln.local:80:90", "[::1]:18080",
+                        "web..kiln.local", "web.kiln.local:", "web.kiln.local:70000",
+                        "wéb.kiln.local", "web.kiln.local: 80"] {
+            precondition(DomainHost.parse(invalid) == nil, "must reject \(invalid)")
+        }
+
         guard CommandLine.arguments.contains("--apple") else { return }
         for cached in [false, true] {
             cache.invalidate(.apple)

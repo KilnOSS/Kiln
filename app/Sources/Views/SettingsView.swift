@@ -19,6 +19,15 @@ struct SettingsView: View {
     @State private var status = ""
     @State private var configExists = false
     @State private var updateState = UpdateState.idle
+    @AppStorage("kiln.domainsProxy.enabled") private var domainsProxyEnabled = false
+    @AppStorage("kiln.domainsProxy.port") private var domainsProxyPort = Int(DomainsProxy.defaultPort)
+    @ObservedObject private var domainsProxy = DomainsProxy.shared
+
+    /// The stored port is user-editable text, so clamp it before it reaches the
+    /// listener instead of trusting the defaults database.
+    private var proxyPort: UInt16 {
+        UInt16(min(max(domainsProxyPort, 1), Int(UInt16.max)))
+    }
 
     private var configURL: URL {
         FileManager.default.homeDirectoryForCurrentUser
@@ -75,6 +84,32 @@ struct SettingsView: View {
                     .font(.caption).foregroundStyle(.secondary)
             }
 
+            Section("Local Domains") {
+                Toggle("Route Host-header requests to containers", isOn: $domainsProxyEnabled)
+                    .accessibilityLabel("Local domains proxy")
+                    .accessibilityHint("Listens on loopback and routes container.kiln.local names to published container ports")
+                HStack {
+                    TextField("Port", value: $domainsProxyPort, format: .number)
+                        .frame(width: 80)
+                        .disabled(domainsProxyEnabled)
+                        .accessibilityLabel("Local domains proxy port")
+                        .accessibilityValue("\(proxyPort)")
+                    Spacer()
+                    Text(domainsProxy.status.text)
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .accessibilityLabel("Local domains proxy status")
+                        .accessibilityValue(domainsProxy.status.text)
+                }
+                Text("curl -H 'Host: web.kiln.local' http://127.0.0.1:\(proxyPort)")
+                    .font(.caption.monospaced())
+                    .textSelection(.enabled)
+                    .accessibilityLabel("Test command for local domains")
+                    .accessibilityValue("curl with a Host header for web dot kiln dot local")
+                Text("The proxy listens on 127.0.0.1 only and forwards only to ports a running container already publishes. No DNS change or administrator rights are needed; replace web with the container name.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+
             Section("Updates") {
                 HStack(alignment: .top, spacing: 12) {
                     updateStatus
@@ -98,7 +133,24 @@ struct SettingsView: View {
         }
         .formStyle(.grouped)
         .frame(width: 520, height: 580)
-        .onAppear { load() }
+        .onChange(of: domainsProxyEnabled) { _, enabled in
+            if enabled {
+                domainsProxy.start(port: proxyPort)
+            } else {
+                domainsProxy.stop()
+            }
+        }
+        .onChange(of: domainsProxyPort) { _, _ in
+            guard domainsProxyEnabled else { return }
+            domainsProxy.stop()
+            domainsProxy.start(port: proxyPort)
+        }
+        .onAppear {
+            load()
+            if domainsProxyEnabled, domainsProxy.status == .stopped {
+                domainsProxy.start(port: proxyPort)
+            }
+        }
     }
 
     @ViewBuilder
