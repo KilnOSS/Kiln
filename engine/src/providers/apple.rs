@@ -2,6 +2,36 @@ use crate::engine::model::{human_bytes, publish, target};
 use anyhow::{bail, ensure, Context, Result};
 use serde_json::{json, Value};
 
+/// Build a local image with Apple's runtime. The platform is pinned to
+/// arm64 so x86 emulation can never be requested.
+pub(crate) fn build_command(
+    tag: &str,
+    context: &str,
+    dockerfile: Option<&str>,
+) -> Result<Vec<String>> {
+    let tag = target(tag)?;
+    let context_path = std::path::Path::new(context);
+    ensure!(
+        context_path.is_dir(),
+        "Choose an existing build context directory"
+    );
+    let mut cmd = vec![
+        "build".to_owned(),
+        "--platform".to_owned(),
+        "linux/arm64".to_owned(),
+        "-t".to_owned(),
+        tag.to_owned(),
+    ];
+    if let Some(file) = dockerfile {
+        let file_path = std::path::Path::new(file);
+        ensure!(file_path.is_file(), "Choose an existing Dockerfile");
+        cmd.push("-f".to_owned());
+        cmd.push(file_path.display().to_string());
+    }
+    cmd.push(context_path.display().to_string());
+    Ok(cmd)
+}
+
 pub(crate) fn tail(limit: Option<&str>) -> Result<u32> {
     let Some(raw) = limit else {
         return Ok(200);
@@ -269,6 +299,23 @@ pub(crate) fn launch<S: AsRef<str>>(args: &[S]) -> Result<Vec<String>> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn build_arguments() {
+        assert_eq!(
+            build_command("kiln-check:1", "/tmp", None).unwrap(),
+            [
+                "build",
+                "--platform",
+                "linux/arm64",
+                "-t",
+                "kiln-check:1",
+                "/tmp"
+            ]
+        );
+        assert!(build_command("--bad", "/tmp", None).is_err());
+        assert!(build_command("x", "/definitely/missing", None).is_err());
+        assert!(build_command("x", "/tmp", Some("/definitely/missing/Dockerfile")).is_err());
+    }
     use super::*;
 
     #[test]

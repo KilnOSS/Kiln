@@ -4,8 +4,8 @@ mod providers;
 use crate::engine::model::{ports, publish, target};
 use crate::engine::output::checked;
 use crate::providers::apple::{
-    copy_paths, disk_rows, disk_summary, launch, log_command, rejects_json_format, stats_line,
-    stop_time,
+    build_command, copy_paths, disk_rows, disk_summary, launch, log_command, rejects_json_format,
+    stats_line, stop_time,
 };
 use crate::providers::{
     apple_compose, command, compose, forward, remove_command, share, socket, vm,
@@ -102,8 +102,16 @@ fn run(args: &[String]) -> Result<Value> {
         }
         "shutdown" => call("system stop", &["system", "stop"])?,
         "pull" => call("image pull", &["image", "pull", arg(0)?])?,
+        "build" if d => bail!("Image builds are only available with Apple Container"),
+        "build" => {
+            ensure!(
+                (2..=3).contains(&rest.len()),
+                "Expected a tag, a context and an optional Dockerfile"
+            );
+            let cmd = build_command(&rest[0], &rest[1], rest.get(2).map(String::as_str))?;
+            call("build", &cmd.iter().map(String::as_str).collect::<Vec<_>>())?
+        }
         "create-volume" => call("volume create", &["volume", "create", arg(0)?])?,
-        "create-network" => call("network create", &["network", "create", arg(0)?])?,
         "launch" if !d => {
             let flags = launch(rest)?;
             call("run", &flags.iter().map(String::as_str).collect::<Vec<_>>())?
