@@ -62,6 +62,7 @@ struct Workspace: View {
     @State private var selection: Item.ID?
     @State private var statsTarget: Item?
     @State private var logsTarget: Item?
+    @State private var shellTarget: Item?
     @FocusState private var focused: WorkspaceField?
     @State private var image = ""
     @State private var name = ""
@@ -177,11 +178,11 @@ struct Workspace: View {
                     )
                 }
         }
-        .confirmationDialog("Stop " + runtime.title + " and interrupt its workloads?", isPresented: $confirmStop, titleVisibility: .visible) {
+        .confirmationDialog(stopTitle, isPresented: $confirmStop, titleVisibility: .visible) {
             Button("Stop runtime", role: .destructive) { act("Stop", ["shutdown"]) }
         }
         .confirmationDialog(
-            "Remove \(removal?.item.name ?? "resource")?",
+            removalTitle,
             isPresented: $confirmDelete,
             titleVisibility: .visible,
             presenting: removal
@@ -281,6 +282,9 @@ struct Workspace: View {
         .sheet(item: $logsTarget) { item in
             LogSheet(runtime: runtime, item: item)
         }
+        .sheet(item: $shellTarget) { item in
+            TerminalSheet(runtime: runtime, item: item)
+        }
         .sheet(isPresented: $showStorage) {
             StorageSheet(runtime: runtime, isPresented: $showStorage)
         }
@@ -361,7 +365,7 @@ struct Workspace: View {
             subject: commandSubject,
             blockingSheetPresented: showResult || showRun || showCreate
                 || showCompose || showUpdate || showStorage
-                || statsTarget != nil || logsTarget != nil,
+                || statsTarget != nil || logsTarget != nil || shellTarget != nil,
             paletteVisible: showPalette
         )
     }
@@ -536,6 +540,14 @@ struct Workspace: View {
                 confirmDelete = true
             }
         }
+    }
+
+    private var stopTitle: String {
+        "Stop " + runtime.title + " and interrupt its workloads?"
+    }
+
+    private var removalTitle: String {
+        "Remove \(removal?.item.name ?? "resource")?"
     }
 
     private func resetForResource() {
@@ -734,8 +746,10 @@ struct Workspace: View {
         }
     }
 
+    /// Opens the interactive terminal. One-shot engine `exec` still exists for
+    /// callers that want a captured reply; the shell sheet is the user path.
     private func console(_ item: Item) {
-        selected = item; command = ""; message = ""; title = item.name; showResult = true
+        shellTarget = item
     }
 
     private func copyResult() {

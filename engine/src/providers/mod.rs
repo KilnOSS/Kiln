@@ -1,4 +1,4 @@
-use anyhow::{bail, Result};
+use anyhow::{bail, ensure, Result};
 use std::process::Command;
 
 pub(crate) mod apple;
@@ -41,6 +41,60 @@ pub(crate) fn command(docker: bool, args: &[&str]) -> Result<Command> {
     } else {
         let mut c = Command::new("/usr/local/bin/container");
         c.args(args);
+        Ok(c)
+    }
+}
+
+/// The remote command for an interactive Docker shell, with the guest Docker
+/// prefix already resolved by the caller.
+///
+/// This is the honest non-PTY fallback: stacking the local PTY, ssh's remote
+/// TTY and `docker exec`'s container TTY is unverified, so neither hop asks
+/// for a TTY (`ssh` without `-t`, `docker exec -i`). The container shell still
+/// reads commands and returns output and an exit status through the same
+/// frames; it just has no prompt, echo or job control of its own.
+fn interactive_remote(prefix: &str, id: &str, command: Option<&str>) -> String {
+    let mut remote = String::with_capacity(prefix.len() + id.len() + 48);
+    remote.push_str(prefix);
+    remote.push_str(" exec -i ");
+    push_quoted(&mut remote, id);
+    match command {
+        Some(command) => {
+            remote.push_str(" sh -lc ");
+            push_quoted(&mut remote, command);
+        }
+        None => remote.push_str(" sh"),
+    }
+    remote
+}
+
+/// The runtime child for an interactive shell. The id and optional command are
+/// validated here, before any PTY exists. Apple runs `container exec -it` on a
+/// real TTY; Docker goes through the guest SSH fallback above.
+pub(crate) fn interactive_command(
+    docker: bool,
+    id: &str,
+    command: Option<&str>,
+) -> Result<Command> {
+    let id = crate::engine::model::target(id)?;
+    if let Some(command) = command {
+        ensure!(!command.trim().is_empty(), "Missing command");
+        ensure!(
+            !command.contains('\0'),
+            "The command contains an invalid character"
+        );
+        ensure!(command.len() <= 8 * 1024, "The command is too long");
+    }
+    if docker {
+        let mut c = vm::ssh()?;
+        c.arg(interactive_remote(vm::docker_prefix(), id, command));
+        Ok(c)
+    } else {
+        let mut c = Command::new("/usr/local/bin/container");
+        c.args(["exec", "-it", id, "sh"]);
+        if let Some(command) = command {
+            c.args(["-lc", command]);
+        }
         Ok(c)
     }
 }
@@ -169,6 +223,48 @@ mod tests {
         );
         for kind in ["runtime", "", "--force"] {
             assert!(remove_command(false, kind, "x").is_err());
+        }
+    }
+
+    #[test]
+    fn interactive_commands() {
+        let apple = interactive_command(false, "web", None).unwrap();
+        assert_eq!(apple.get_program(), "/usr/local/bin/container");
+        assert_eq!(
+            apple
+                .get_args()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect::<Vec<_>>(),
+            ["exec", "-it", "web", "sh"]
+        );
+        let apple = interactive_command(false, "web", Some("echo hi")).unwrap();
+        assert_eq!(
+            apple
+                .get_args()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect::<Vec<_>>(),
+            ["exec", "-it", "web", "sh", "-lc", "echo hi"]
+        );
+        // The Docker fallback asks for no TTY on either hop and quotes every
+        // word into the single remote command string.
+        assert_eq!(
+            interactive_remote("docker", "web", None),
+            "docker exec -i 'web' sh"
+        );
+        assert_eq!(
+            interactive_remote("sudo -n docker", "web", Some("echo 'hi'")),
+            "sudo -n docker exec -i 'web' sh -lc 'echo '\"'\"'hi'\"'\"''"
+        );
+        for (id, command) in [
+            ("", None),
+            ("--bad", None),
+            ("web", Some("  ")),
+            ("web", Some("a\0b")),
+        ] {
+            assert!(
+                interactive_command(false, id, command).is_err(),
+                "{id:?} {command:?} should be rejected"
+            );
         }
     }
 

@@ -31,6 +31,9 @@ fn delete_target(args: &[String]) -> Result<(&str, &str)> {
 enum Outcome {
     Reply(Value),
     Streamed,
+    /// An interactive session already wrote its frames; carry the child's
+    /// exit status so `main` exits like the shell did and prints no JSON.
+    Session(i32),
 }
 
 fn run(args: &[String]) -> Result<Outcome> {
@@ -322,9 +325,25 @@ fn run(args: &[String]) -> Result<Outcome> {
         }
         "stats" => call("stats", &["stats", "--no-stream", arg(0)?])?,
         "exec" => {
+            // `exec -it <id> [command]` is the interactive form; every other
+            // shape keeps the one-shot JSON contract below.
+            if rest.first().map(String::as_str) == Some("-it") {
+                let id = target(rest.get(1).context("Missing argument")?)?;
+                let command = rest.get(2).map(String::as_str);
+                ensure!(rest.len() <= 3, "Expected at most one command string");
+                return Ok(Outcome::Session(crate::engine::pty::run(d, id, command)?));
+            }
             ensure!(rest.len() == 2, "Expected exactly one command string");
             ensure!(!rest[1].trim().is_empty(), "Missing command");
             call("exec", &["exec", arg(0)?, "sh", "-c", rest[1].as_str()])?
+        }
+        // Explicit alias for the interactive shell, so the UI does not have to
+        // know that `exec` has a flag-shaped second form.
+        "exec-shell" => {
+            let id = arg(0)?;
+            ensure!(rest.len() <= 2, "Expected at most one command string");
+            let command = rest.get(1).map(String::as_str);
+            return Ok(Outcome::Session(crate::engine::pty::run(d, id, command)?));
         }
         "compose" if d => {
             let file = rest.first().context("Select a Compose file")?;
@@ -344,6 +363,7 @@ fn main() {
     match run(&args) {
         Ok(Outcome::Reply(v)) => println!("{v}"),
         Ok(Outcome::Streamed) => {}
+        Ok(Outcome::Session(code)) => std::process::exit(code),
         Err(e) => {
             let message = format!("{e:#}");
             let code = crate::providers::error_code(&message);
