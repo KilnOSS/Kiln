@@ -7,7 +7,9 @@ use crate::providers::apple::{
     copy_paths, disk_rows, disk_summary, launch, log_command, rejects_json_format, stats_line,
     stop_time,
 };
-use crate::providers::{command, compose, forward, remove_command, share, socket, vm};
+use crate::providers::{
+    apple_compose, command, compose, forward, remove_command, share, socket, vm,
+};
 use anyhow::{bail, ensure, Context, Result};
 use serde_json::{json, Value};
 use std::env;
@@ -295,6 +297,10 @@ fn run(args: &[String]) -> Result<Value> {
         "compose" if d => {
             let file = rest.first().context("Select a Compose file")?;
             compose::run(file, arg(1)?, arg(2)?)?
+        }
+        "compose" => {
+            let file = rest.first().context("Select a Compose file")?;
+            apple_compose::run(file, arg(1)?, arg(2)?, rest.get(3..).unwrap_or_default())?
         }
         _ => bail!("Unsupported action"),
     };
