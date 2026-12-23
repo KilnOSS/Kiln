@@ -7,6 +7,7 @@ pub(crate) mod build;
 pub(crate) mod compose;
 pub(crate) mod forward;
 pub(crate) mod k8s;
+pub(crate) mod machine;
 pub(crate) mod share;
 pub(crate) mod socket;
 pub(crate) mod vm;

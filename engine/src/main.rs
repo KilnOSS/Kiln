@@ -8,7 +8,8 @@ use crate::providers::apple::{
     stats_line, stop_time,
 };
 use crate::providers::{
-    apple_compose, build, command, compose, forward, k8s, remove_command, share, socket, vm,
+    apple_compose, build, command, compose, forward, k8s, machine, remove_command, share, socket,
+    vm,
 };
 use anyhow::{bail, ensure, Context, Result};
 use serde_json::{json, Value};
@@ -40,6 +41,11 @@ fn run(args: &[String]) -> Result<Outcome> {
     let [provider, action, rest @ ..] = args else {
         bail!("Expected engine and action")
     };
+    // Machines are their own backend and are independent of the container
+    // runtime picker, so they dispatch before the Apple/Docker boolean.
+    if provider == "machine" {
+        return machine::run(action, rest).map(Outcome::Reply);
+    }
     let d = match provider.as_str() {
         "docker" => true,
         "apple" => false,
@@ -382,7 +388,11 @@ fn main() {
         Ok(Outcome::Session(code)) => std::process::exit(code),
         Err(e) => {
             let message = format!("{e:#}");
-            let code = crate::providers::error_code(&message);
+            let code = if args.first().map(String::as_str) == Some("machine") {
+                crate::providers::machine::error_code(&message)
+            } else {
+                crate::providers::error_code(&message)
+            };
             println!("{}", json!({"error": message, "code": code}));
             std::process::exit(1)
         }
