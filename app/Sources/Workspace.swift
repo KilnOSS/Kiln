@@ -26,9 +26,9 @@ struct Workspace: View {
     /// Derived table rows. Rebuilt only when snapshot, query or sort changes, so
     /// unrelated state (busy, sheets, message) never re-filters or re-sorts.
     @State private var rows: [Row] = []
-    /// Global work only: runtime boot/shutdown, pulls, runs and Compose. Row
-    /// lifecycle actions use `pending` instead so the rest of the window stays
-    /// responsive.
+    /// Global work only: runtime boot/shutdown, pulls and runs. Row lifecycle
+    /// actions and Compose use their own scoped progress instead so the rest of
+    /// the window stays responsive.
     @State private var busy = false
     /// Optimistic per-row overlays, keyed by `Item.key`.
     @State private var pending: [String: PendingAction] = [:]
@@ -67,6 +67,18 @@ struct Workspace: View {
     @State private var command = ""
     @State private var composeFile = ""
     @State private var project = ""
+    /// Recent (file, project name) pairs, persisted under Application Support.
+    @State private var composeProjects: [ComposeProject] = []
+    /// The Compose verb currently running, if any. Scoped to the Compose sheet
+    /// instead of the global `busy` flag, so the rest of the workspace stays
+    /// interactive.
+    @State private var composeBusy: String?
+    @State private var composeError: String?
+    @State private var composeOutput: String?
+    /// Last `ps` text per (name, file), shown when the engine does not label
+    /// container rows with a Compose project.
+    @State private var composePS: [String: String] = [:]
+    @State private var composeFilter: String?
     @State private var showPalette = false
     @State private var pendingCommand: CommandInvocation?
 
@@ -74,7 +86,14 @@ struct Workspace: View {
     /// this: snapshot assignment, query, sortColumn and sortAscending.
     private func rebuildRows() {
         let all = (snapshot?.items ?? []).map { Row($0, pending: pending[$0.key]) }
-        let filtered = query.isEmpty ? all : all.filter { $0.matches(query) }
+        var filtered = query.isEmpty ? all : all.filter { $0.matches(query) }
+        // Filter by Compose project only when this engine actually labels
+        // container rows with one; otherwise the sheet's last `ps` output is
+        // the honest source and rows are left untouched.
+        if resource == .containers, let composeFilter,
+           all.contains(where: { $0.item.project != nil }) {
+            filtered = filtered.filter { $0.item.project == composeFilter }
+        }
         rows = filtered.sorted(using: sortOrder)
     }
 
@@ -239,11 +258,20 @@ struct Workspace: View {
         }
         .sheet(isPresented: $showCompose) {
             ComposeSheet(
-                composeFile: composeFile,
+                composeFile: $composeFile,
                 project: $project,
                 isPresented: $showCompose,
+                projects: composeProjects,
+                busyVerb: composeBusy,
+                psOutput: composePS[composeKey],
+                actionOutput: composeOutput,
+                error: composeError,
+                containerCount: composeContainerCount,
                 focused: $focused,
-                onAction: { runCompose($0) }
+                onAction: { runCompose($0) },
+                onRemove: { removeCompose($0) },
+                onFilterContainers: { filterComposeContainers() },
+                onDismissError: { composeError = nil }
             )
         }
         .sheet(item: $statsTarget) { item in
@@ -273,7 +301,10 @@ struct Workspace: View {
             inventory.invalidate(new)
             query = ""; snapshot = nil; rows = []
             pending = [:]; settled = []; inFlight = []
+            composeFilter = nil; composeError = nil; composeOutput = nil
         }
+        .onChange(of: composeFile) { composeError = nil; composeOutput = nil }
+        .onChange(of: project) { composeError = nil; composeOutput = nil }
         .task(id: runtime.rawValue + resource.rawValue + refresh.uuidString) {
             let provider = runtime, section = resource
             let reply = await inventory.load(provider, section) {
@@ -285,6 +316,7 @@ struct Workspace: View {
                 rebuildRows()
             }
         }
+        .onAppear { composeProjects = ComposeProjectStore.load() }
     }
 
     /// The one closure bag still injected through `FocusedValues`, so the menu,
@@ -422,22 +454,41 @@ struct Workspace: View {
                     onClear: { query = "" }
                 )
             } else {
-                ResourceTable(
-                    rows: rows,
-                    resource: resource,
-                    selection: $selection,
-                    sortOrder: sortBinding,
-                    differentiateWithoutColor: differentiateWithoutColor,
-                    onDelete: { deleteSelected() },
-                    onRunImage: { row in prepareRun(runtime == .apple ? row.name : row.item.key) },
-                    onPrimary: { row in
-                        guard resource == .containers else { return }
-                        if row.running { console(row.item) }
-                        else { act("Logs", ["logs", row.item.key]) }
-                    },
-                    rowMenu: { row in rowActions(row) },
-                    contextMenu: { row in contextActions(row) }
-                )
+                VStack(spacing: 0) {
+                    if resource == .containers, let composeFilter {
+                        HStack(spacing: 8) {
+                            Label("Compose project: \(composeFilter)", systemImage: "square.stack.3d.up")
+                                .font(.callout)
+                                .accessibilityLabel("Filtering containers for Compose project \(composeFilter)")
+                            Spacer()
+                            Button("Show All Containers") {
+                                self.composeFilter = nil
+                                rebuildRows()
+                            }
+                            .accessibilityHint("Clears the Compose project filter")
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
+                        .background(.quaternary)
+                        Divider()
+                    }
+                    ResourceTable(
+                        rows: rows,
+                        resource: resource,
+                        selection: $selection,
+                        sortOrder: sortBinding,
+                        differentiateWithoutColor: differentiateWithoutColor,
+                        onDelete: { deleteSelected() },
+                        onRunImage: { row in prepareRun(runtime == .apple ? row.name : row.item.key) },
+                        onPrimary: { row in
+                            guard resource == .containers else { return }
+                            if row.running { console(row.item) }
+                            else { act("Logs", ["logs", row.item.key]) }
+                        },
+                        rowMenu: { row in rowActions(row) },
+                        contextMenu: { row in contextActions(row) }
+                    )
+                }
             }
         } else {
             LoadingView(resource: resource, reduceMotion: reduceMotion)
@@ -524,16 +575,136 @@ struct Workspace: View {
     }
 
     private func pickCompose() {
-        let panel = NSOpenPanel()
-        panel.allowedContentTypes = [.yaml]
-        guard panel.runModal() == .OK, let url = panel.url else { return }
-        composeFile = url.path; project = ""; showCompose = true
+        composeError = nil
+        composeOutput = nil
+        showCompose = true
     }
 
-    private func runCompose(_ action: String) {
+    /// Identity of the project currently in the sheet.
+    private var composeKey: String { project + "\u{0}" + composeFile }
+
+    /// Rows the engine already labels with this project, so the table can filter
+    /// without guessing from container names.
+    private var composeContainerCount: Int? {
+        guard resource == .containers, !project.isEmpty else { return nil }
+        let matching = (snapshot?.items ?? []).filter { $0.project == project }
+        return matching.isEmpty ? nil : matching.count
+    }
+
+    /// Container rows touched by a Compose verb, used for the same optimistic
+    /// overlay as single-container actions. Prefers the engine's project label
+    /// and falls back to Compose's name prefixes.
+    private func composeRowKeys(project name: String) -> [String] {
+        guard resource == .containers else { return [] }
+        let prefixes = [name + "-", name + "_"]
+        return rows.filter { row in
+            if let labelled = row.item.project { return labelled == name }
+            return prefixes.contains {
+                row.item.name.hasPrefix($0) || row.item.key.hasPrefix($0)
+            }
+        }.map(\.item.key)
+    }
+
+    private func rollbackComposeRows(_ keys: [String]) {
+        guard !keys.isEmpty else { return }
+        for key in keys {
+            pending[key] = nil
+            inFlight.remove(key)
+            settled.remove(key)
+        }
+        rebuildRows()
+    }
+
+    private func rememberCompose(file: String, name: String) {
+        let entry = ComposeProject(file: file, name: name)
+        composeProjects = ComposeProjectStore.adding(entry, to: composeProjects)
+        try? ComposeProjectStore.save(composeProjects)
+    }
+
+    private func removeCompose(_ entry: ComposeProject) {
+        composeProjects = ComposeProjectStore.removing(entry.id, from: composeProjects)
+        try? ComposeProjectStore.save(composeProjects)
+        composePS.removeValue(forKey: entry.name + "\u{0}" + entry.file)
+        if composeFilter == entry.name {
+            composeFilter = nil
+            rebuildRows()
+        }
+        if composeFile == entry.file && project == entry.name {
+            composeFile = ""
+            project = ""
+        }
+    }
+
+    private func filterComposeContainers() {
         guard !project.isEmpty else { return }
+        composeFilter = project
+        resource = .containers
         showCompose = false
-        act("Compose", ["compose", composeFile, project, action])
+    }
+
+    /// Runs one engine verb for the project in the sheet. Kept separate from
+    /// `act` so progress and errors stay in the sheet instead of a modal result
+    /// window, and so other rows remain interactive.
+    private func runCompose(_ action: String) {
+        let file = composeFile
+        let name = project
+        guard !file.isEmpty, !name.isEmpty, composeBusy == nil else { return }
+        guard !busy else {
+            composeError = "Another workspace action is running. Try again when it finishes."
+            return
+        }
+        rememberCompose(file: file, name: name)
+        composeBusy = action
+        composeError = nil
+        composeOutput = nil
+        let key = name + "\u{0}" + file
+        if action == "ps" { composePS.removeValue(forKey: key) }
+
+        let provider = runtime
+        let readOnly = action == "ps" || action == "config"
+        let overlay = PendingAction.forComposeAction(action)
+        let keys = overlay == nil ? [] : composeRowKeys(project: name)
+        if !keys.isEmpty {
+            for key in keys {
+                inFlight.insert(key)
+                if let overlay { pending[key] = overlay }
+            }
+            rebuildRows()
+        }
+        AccessibilityNotification.Announcement(overlay?.label ?? "Running Compose \(action)").post()
+
+        Task {
+            let reply = await Reply.request(
+                provider, ["compose", file, name, action],
+                timeout: readOnly ? Reply.listingTimeout : Reply.actionTimeout
+            )
+            composeBusy = nil
+            if let error = reply.error {
+                composeError = error
+                rollbackComposeRows(keys)
+                AccessibilityNotification.Announcement(
+                    "Compose \(action) failed. " + String(error.suffix(200))
+                ).post()
+            } else {
+                let output = reply.output ?? ""
+                if action == "ps" {
+                    composePS[key] = output.isEmpty ? "No containers reported." : output
+                } else {
+                    composeOutput = output.isEmpty ? "\(action.capitalized) finished." : output
+                }
+                settled.formUnion(keys)
+                AccessibilityNotification.Announcement("Compose \(action) finished").post()
+            }
+            if !readOnly {
+                inventory.invalidate(provider)
+                if runtime == provider {
+                    refresh = UUID()
+                } else {
+                    // The overlays belong to another runtime's page.
+                    rollbackComposeRows(keys)
+                }
+            }
+        }
     }
 
     private func console(_ item: Item) {

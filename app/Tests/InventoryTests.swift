@@ -547,6 +547,53 @@ final class Payload {}
         precondition(containerReply?.items?.first?.source == "nginx")
         precondition(containerReply?.items?.first?.total == nil)
         precondition(containerReply?.items?.first?.sizeText == nil)
+        precondition(containerReply?.items?.first?.project == nil)
+
+        // A Compose-labelled row decodes its optional project; rows from an
+        // engine that does not label them keep decoding with nil.
+        let composeRowJSON = Data(
+            #"{"items":[{"key":"abc","name":"supabase-db-1","project":"supabase","state":"running"}]}"#.utf8)
+        let composeRowReply = try? JSONDecoder().decode(Reply.self, from: composeRowJSON)
+        precondition(composeRowReply?.items?.first?.project == "supabase")
+
+        // Recent Compose projects round-trip through Application Support JSON,
+        // stay most-recent-first without duplicates, are bounded, and a corrupt
+        // file degrades to an empty list instead of crashing.
+        let temporary = FileManager.default.temporaryDirectory
+            .appending(path: "kiln-compose-tests-\(UUID().uuidString)")
+        let storeURL = temporary.appending(path: "compose-projects.json")
+        defer { try? FileManager.default.removeItem(at: temporary) }
+        let alpha = ComposeProject(
+            file: "/tmp/a/compose.yaml", name: "alpha",
+            addedAt: Date(timeIntervalSince1970: 1)
+        )
+        let beta = ComposeProject(
+            file: "/tmp/b/compose.yaml", name: "beta",
+            addedAt: Date(timeIntervalSince1970: 2)
+        )
+        var saved = ComposeProjectStore.adding(alpha, to: [])
+        saved = ComposeProjectStore.adding(beta, to: saved)
+        precondition(saved.map(\.name) == ["beta", "alpha"])
+        saved = ComposeProjectStore.adding(alpha, to: saved)
+        precondition(saved.map(\.name) == ["alpha", "beta"], "re-adding must not duplicate")
+        try? ComposeProjectStore.save(saved, to: storeURL)
+        let loaded = ComposeProjectStore.load(from: storeURL)
+        precondition(loaded.map(\.id) == saved.map(\.id))
+        precondition(loaded.first?.addedAt == saved.first?.addedAt)
+        let remaining = ComposeProjectStore.removing(alpha.id, from: loaded)
+        precondition(remaining.map(\.name) == ["beta"])
+        try? Data("not json".utf8).write(to: storeURL)
+        precondition(ComposeProjectStore.load(from: storeURL).isEmpty)
+        let many = (0..<(ComposeProjectStore.limit + 5)).map {
+            ComposeProject(file: "/tmp/\($0)/compose.yaml", name: "p\($0)")
+        }
+        try? ComposeProjectStore.save(many, to: storeURL)
+        precondition(ComposeProjectStore.load(from: storeURL).count == ComposeProjectStore.limit)
+
+        // A suggested project name is always legal for the engine.
+        precondition(ComposeProject.suggestedName(forFile: "/tmp/My Project/compose.yaml") == "my-project")
+        precondition(ComposeProject.suggestedName(forFile: "/tmp/---/compose.yaml") == "compose")
+        precondition(ComposeProject.suggestedName(forFile: "/tmp/9 Lives/compose.yaml") == "9-lives")
 
         // Provider status is classified from the last reply only: no probe,
         // no polling, and a stopped VM is separated from an SSH failure by the

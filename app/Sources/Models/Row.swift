@@ -15,6 +15,8 @@ struct PendingAction: Equatable {
     static let restarting = PendingAction(label: "Restarting…", running: true)
     static let removing = PendingAction(label: "Removing…", running: nil)
 
+    static let pulling = PendingAction(label: "Pulling…", running: nil)
+
     /// The overlay for a lifecycle verb, or nil for read-only work.
     static func forAction(_ verb: String) -> PendingAction? {
         switch verb {
@@ -22,6 +24,18 @@ struct PendingAction: Equatable {
         case "stop": .stopping
         case "restart": .restarting
         case "delete": .removing
+        default: nil
+        }
+    }
+
+    /// Compose verbs reuse the same overlay vocabulary. `ps` and `config` are
+    /// read-only and never change a row.
+    static func forComposeAction(_ verb: String) -> PendingAction? {
+        switch verb {
+        case "up": .starting
+        case "stop": .stopping
+        case "down": .removing
+        case "pull": .pulling
         default: nil
         }
     }
@@ -49,7 +63,7 @@ struct Row: Identifiable {
     init(_ item: Item, pending: PendingAction? = nil) {
         self.item = item
         self.id = item.id
-        self.searchFields = [item.name, item.source, item.key, item.detail, item.state]
+        self.searchFields = [item.name, item.source, item.key, item.detail, item.state, item.project ?? ""]
         self.portLinks = (item.localPorts ?? []).compactMap { port in
             URL(string: "http://127.0.0.1:\(port)").map { PortLink(port: port, url: $0) }
         }

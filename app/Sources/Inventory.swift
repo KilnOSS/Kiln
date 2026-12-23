@@ -355,8 +355,105 @@ enum Resource: String, CaseIterable, Identifiable {
     }
 }
 
+/// A Compose project remembered between launches. The file path identifies the
+/// YAML and the name is Compose's own project identity (`-p`), so the same file
+/// can be remembered under more than one name and one name can point at another
+/// file. Only paths and names are stored; never environment values or logs.
+struct ComposeProject: Codable, Identifiable, Hashable, Sendable {
+    let file: String
+    let name: String
+    var addedAt: Date
+
+    init(file: String, name: String, addedAt: Date = .now) {
+        self.file = file
+        self.name = name
+        self.addedAt = addedAt
+    }
+
+    /// One entry per (name, file) pair, stable across launches.
+    var id: String { name + "\u{0}" + file }
+    var fileName: String { URL(fileURLWithPath: file).lastPathComponent }
+
+    private enum CodingKeys: String, CodingKey { case file, name, addedAt }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        file = try container.decode(String.self, forKey: .file)
+        name = try container.decode(String.self, forKey: .name)
+        // Older files may omit the timestamp; order is still the array order.
+        addedAt = try container.decodeIfPresent(Date.self, forKey: .addedAt) ?? .distantPast
+    }
+
+    /// A Compose-legal project name proposed from the directory that holds the
+    /// file. It is only a suggestion; the user can edit it before running.
+    static func suggestedName(forFile file: String) -> String {
+        let directory = URL(fileURLWithPath: file).deletingLastPathComponent().lastPathComponent
+        var name = directory.lowercased()
+        name = name.replacingOccurrences(of: "[^a-z0-9_-]+", with: "-", options: .regularExpression)
+        name = name.trimmingCharacters(in: CharacterSet(charactersIn: "-_"))
+        if name.isEmpty { name = "compose" }
+        if let first = name.first, !(first.isLowercase || first.isNumber) {
+            name = "p-" + name
+        }
+        return String(name.prefix(63))
+    }
+}
+
+/// Durable list of recent Compose projects under Application Support. Written
+/// atomically with owner-only permissions, and bounded so a long history never
+/// grows without limit.
+enum ComposeProjectStore {
+    static let limit = 50
+
+    static var defaultURL: URL {
+        let support = FileManager.default.urls(
+            for: .applicationSupportDirectory, in: .userDomainMask
+        ).first ?? FileManager.default.homeDirectoryForCurrentUser
+            .appending(path: "Library/Application Support")
+        return support.appending(path: "Kiln", directoryHint: .isDirectory)
+            .appending(path: "compose-projects.json")
+    }
+
+    static func load(from url: URL = defaultURL) -> [ComposeProject] {
+        guard let data = try? Data(contentsOf: url),
+              let projects = try? JSONDecoder().decode([ComposeProject].self, from: data)
+        else { return [] }
+        return Array(projects.prefix(limit))
+    }
+
+    static func save(_ projects: [ComposeProject], to url: URL = defaultURL) throws {
+        let directory = url.deletingLastPathComponent()
+        try FileManager.default.createDirectory(
+            at: directory, withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700]
+        )
+        try? FileManager.default.setAttributes(
+            [.posixPermissions: 0o700], ofItemAtPath: directory.path
+        )
+        let data = try JSONEncoder().encode(Array(projects.prefix(limit)))
+        try data.write(to: url, options: .atomic)
+        try FileManager.default.setAttributes(
+            [.posixPermissions: 0o600], ofItemAtPath: url.path
+        )
+    }
+
+    /// Most recent first, one entry per (name, file), bounded.
+    static func adding(_ project: ComposeProject, to projects: [ComposeProject]) -> [ComposeProject] {
+        var result = projects.filter { $0.id != project.id }
+        result.insert(project, at: 0)
+        return Array(result.prefix(limit))
+    }
+
+    static func removing(_ id: ComposeProject.ID, from projects: [ComposeProject]) -> [ComposeProject] {
+        projects.filter { $0.id != id }
+    }
+}
+
 struct Item: Decodable, Identifiable, Sendable {
     let key, name, source, state, detail: String
+    /// Set by engines that know which Compose project a container belongs to.
+    /// Optional so older engines keep decoding.
+    let project: String?
     let limits: String?
     let localPorts: [UInt16]?
     /// Storage rows from `disk json` reuse this model. They have no
@@ -374,12 +471,13 @@ struct Item: Decodable, Identifiable, Sendable {
     let id: String
 
     enum CodingKeys: String, CodingKey {
-        case key, name, source, state, detail, limits, localPorts
+        case key, name, source, state, detail, project, limits, localPorts
         case total, active, size, reclaimable, sizeText, reclaimableText
     }
 
     init(key: String, name: String, source: String = "", state: String = "",
-         detail: String = "", limits: String? = nil, localPorts: [UInt16]? = nil,
+         detail: String = "", project: String? = nil, limits: String? = nil,
+         localPorts: [UInt16]? = nil,
          total: UInt64? = nil, active: UInt64? = nil, size: UInt64? = nil,
          reclaimable: UInt64? = nil, sizeText: String? = nil,
          reclaimableText: String? = nil) {
@@ -388,6 +486,7 @@ struct Item: Decodable, Identifiable, Sendable {
         self.source = source
         self.state = state
         self.detail = detail
+        self.project = project
         self.limits = limits
         self.localPorts = localPorts
         self.total = total
@@ -411,6 +510,7 @@ struct Item: Decodable, Identifiable, Sendable {
             source: try container.decodeIfPresent(String.self, forKey: .source) ?? "",
             state: try container.decodeIfPresent(String.self, forKey: .state) ?? "",
             detail: try container.decodeIfPresent(String.self, forKey: .detail) ?? "",
+            project: try container.decodeIfPresent(String.self, forKey: .project),
             limits: try container.decodeIfPresent(String.self, forKey: .limits),
             localPorts: try container.decodeIfPresent([UInt16].self, forKey: .localPorts),
             total: try container.decodeIfPresent(UInt64.self, forKey: .total),

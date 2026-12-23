@@ -28,6 +28,12 @@ struct ResourceTable<RowMenu: View, ContextMenu: View>: View {
                         Text(row.name).fontWeight(.medium).lineLimit(1).help(row.name)
                             .accessibilityLabel(row.name)
                             .accessibilityValue(row.state.isEmpty ? "Unknown state" : row.state)
+                        if let project = row.item.project, !project.isEmpty, !row.isPending {
+                            Text("Compose · \(project)")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .accessibilityLabel("Compose project \(project)")
+                        }
                         if let limits = row.limits, !limits.isEmpty, !row.isPending {
                             Text(limits).font(.caption).foregroundStyle(.secondary)
                         }

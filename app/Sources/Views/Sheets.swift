@@ -1,5 +1,6 @@
 import SwiftUI
 import AppKit
+import UniformTypeIdentifiers
 struct CreateSheet: View {
     let resource: Resource
     @Binding var name: String
@@ -121,56 +122,326 @@ struct RunSheet: View {
     }
 }
 
+/// First-class Compose project sheet: remembered projects, per-project verbs,
+/// in-sheet progress, a non-modal error banner and the last `ps` output.
 struct ComposeSheet: View {
-    /// Built once instead of recreating the array literal and calling
-    /// `.capitalized` for every action on every body pass.
-    private struct ComposeAction: Identifiable {
+    /// Stop, Down and Down-with-volumes are three separate confirmations.
+    private enum Confirmation: String, Identifiable {
+        case stop, down, downKeepVolumes
+        var id: String { rawValue }
+
+        var title: String {
+            switch self {
+            case .stop: "Stop the Compose project?"
+            case .down: "Down the Compose project?"
+            case .downKeepVolumes: "Down and keep named volumes?"
+            }
+        }
+        var message: String {
+            switch self {
+            case .stop:
+                "Its containers are stopped but kept, along with networks, volumes and images."
+            case .down:
+                "This removes the project's containers and networks. Named volumes and images are kept."
+            case .downKeepVolumes:
+                "This removes the project's containers and networks and explicitly keeps every named volume. No stored data is deleted."
+            }
+        }
+        var button: String {
+            switch self {
+            case .stop: "Stop Project"
+            case .down: "Down Project"
+            case .downKeepVolumes: "Down and Keep Volumes"
+            }
+        }
+        var role: ButtonRole? { self == .stop ? nil : .destructive }
+        var verb: String { self == .stop ? "stop" : "down" }
+    }
+
+    private struct Verb: Identifiable {
         let id: String
         let title: String
+        let engineVerb: String
+        let confirmation: Confirmation?
     }
-    private static let actions = [
-        ComposeAction(id: "config", title: "Config"),
-        ComposeAction(id: "pull", title: "Pull"),
-        ComposeAction(id: "up", title: "Up"),
-        ComposeAction(id: "ps", title: "Ps"),
-        ComposeAction(id: "stop", title: "Stop"),
-        ComposeAction(id: "down", title: "Down"),
+    private static let verbs: [Verb] = [
+        Verb(id: "config", title: "Config", engineVerb: "config", confirmation: nil),
+        Verb(id: "pull", title: "Pull", engineVerb: "pull", confirmation: nil),
+        Verb(id: "up", title: "Up", engineVerb: "up", confirmation: nil),
+        Verb(id: "ps", title: "Ps", engineVerb: "ps", confirmation: nil),
+        Verb(id: "stop", title: "Stop…", engineVerb: "stop", confirmation: .stop),
+        Verb(id: "down", title: "Down…", engineVerb: "down", confirmation: .down),
+        Verb(id: "down-keep", title: "Down (keep volumes)…", engineVerb: "down",
+             confirmation: .downKeepVolumes),
     ]
 
-    let composeFile: String
+    @Binding var composeFile: String
     @Binding var project: String
     @Binding var isPresented: Bool
+    let projects: [ComposeProject]
+    let busyVerb: String?
+    let psOutput: String?
+    let actionOutput: String?
+    let error: String?
+    let containerCount: Int?
     let focused: FocusState<WorkspaceField?>.Binding
     let onAction: (String) -> Void
+    let onRemove: (ComposeProject) -> Void
+    let onFilterContainers: () -> Void
+    let onDismissError: () -> Void
+
+    @State private var recentID = ""
+    @State private var showImporter = false
+    @State private var confirmation: Confirmation?
 
     var body: some View {
-        let missingProject = project.isEmpty
+        let missing = composeFile.isEmpty || project.isEmpty
+        let busy = busyVerb != nil
         Form {
-            Text("Docker Compose").font(.title2.bold())
-            Text(composeFile).lineLimit(2).truncationMode(.middle)
-            Text("Only use trusted, self-contained projects. Kiln validates paths and stages local files; unsupported keys stop with an error.").foregroundStyle(.secondary)
-            TextField("Project name", text: $project)
-                .focused(focused, equals: .project)
-                .onSubmit { onAction("up") }
-            HStack {
-                Button("Cancel") { isPresented = false }.keyboardShortcut(.cancelAction)
-                Spacer()
-                ForEach(Self.actions) { action in
-                    let hint = missingProject ? "Enter a project name to enable \(action.title)" : ""
-                    if action.id == "up" {
-                        Button(action.title) { onAction(action.id) }
-                            .keyboardShortcut(.defaultAction)
-                            .disabled(missingProject)
-                            .accessibilityHint(hint)
-                    } else {
-                        Button(action.title) { onAction(action.id) }
-                            .disabled(missingProject)
-                            .accessibilityHint(hint)
+            Section {
+                HStack(spacing: 12) {
+                    Image(systemName: "square.stack.3d.up")
+                        .font(.title2).foregroundStyle(.tint)
+                        .accessibilityHidden(true)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Docker Compose").font(.title2.bold())
+                        Text("A saved project runs against the same file and name every time.")
+                            .font(.callout).foregroundStyle(.secondary)
                     }
                 }
             }
-        }.padding(24).frame(width: 460)
-            .onAppear { focused.wrappedValue = .project }
+
+            if let error {
+                Section {
+                    ComposeErrorBanner(error: error, onDismiss: onDismissError)
+                }
+            }
+
+            Section("Project") {
+                if projects.isEmpty {
+                    Text("No saved projects yet. Choose a Compose file to start one.")
+                        .foregroundStyle(.secondary)
+                } else {
+                    HStack {
+                        Picker("Recent project", selection: $recentID) {
+                            Text("Choose…").tag("")
+                            ForEach(projects) { entry in
+                                Text("\(entry.name) · \(entry.fileName)").tag(entry.id)
+                            }
+                        }
+                        .accessibilityLabel("Recent Compose projects")
+                        .accessibilityHint("Selects a saved Compose file and project name")
+                        Button("Remove", role: .destructive) {
+                            guard let entry = projects.first(where: { $0.id == recentID })
+                            else { return }
+                            recentID = ""
+                            onRemove(entry)
+                        }
+                        .disabled(recentID.isEmpty || busy)
+                        .accessibilityLabel("Remove selected recent project")
+                        .accessibilityHint("Forgets the saved file and name; containers are not touched")
+                    }
+                }
+                HStack {
+                    Text(composeFile.isEmpty ? "No file selected" : composeFile)
+                        .lineLimit(1).truncationMode(.middle).help(composeFile)
+                        .foregroundStyle(composeFile.isEmpty ? .secondary : .primary)
+                        .accessibilityLabel("Compose file")
+                        .accessibilityValue(composeFile.isEmpty ? "None selected" : composeFile)
+                    Spacer()
+                    Button("Choose File…") { showImporter = true }
+                        .disabled(busy)
+                        .accessibilityHint("Opens a file picker for a YAML Compose file")
+                }
+                TextField("Project name", text: $project)
+                    .focused(focused, equals: .project)
+                    .disabled(busy)
+                    .accessibilityLabel("Compose project name")
+                    .accessibilityHint("Lowercase letters, digits, dashes and underscores")
+                if missing {
+                    Text("Choose a file and enter a project name to enable the actions.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            }
+
+            if let busyVerb {
+                Section("Progress") {
+                    HStack(spacing: 8) {
+                        ProgressView().controlSize(.small)
+                        Text(progressTitle(busyVerb))
+                    }
+                    .accessibilityElement(children: .combine)
+                    .accessibilityLabel("Compose \(busyVerb) in progress")
+                    .accessibilityValue(progressTitle(busyVerb))
+                }
+            }
+
+            Section("Actions") {
+                LazyVGrid(
+                    columns: [GridItem(.adaptive(minimum: 140), spacing: 8)],
+                    alignment: .leading, spacing: 8
+                ) {
+                    ForEach(Self.verbs) { verb in
+                        Button(verb.title) {
+                            if let confirmation = verb.confirmation {
+                                self.confirmation = confirmation
+                            } else {
+                                onAction(verb.engineVerb)
+                            }
+                        }
+                        .disabled(missing || busy)
+                        .accessibilityLabel(
+                            "\(verb.title.replacingOccurrences(of: "…", with: "")) "
+                                + (project.isEmpty ? "Compose project" : project)
+                        )
+                        .accessibilityHint(
+                            missing
+                                ? "Choose a Compose file and project name first"
+                                : "Runs docker compose \(verb.engineVerb) for this project"
+                        )
+                    }
+                }
+                Text("Down never deletes named volumes with this engine. The explicit variant states that guarantee before it runs.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+
+            if let containerCount, containerCount > 0 {
+                Section("Containers") {
+                    Button("Show \(containerCount) container\(containerCount == 1 ? "" : "s") in the table") {
+                        onFilterContainers()
+                    }
+                    .accessibilityHint("Filters the Containers page to this Compose project")
+                }
+            }
+
+            if let psOutput {
+                Section("Last ps") {
+                    ScrollView([.horizontal, .vertical]) {
+                        Text(verbatim: psOutput)
+                            .font(.body.monospaced())
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .frame(minHeight: 80, maxHeight: 180)
+                    .accessibilityLabel("Last Compose ps output")
+                    .accessibilityValue(psOutput)
+                }
+            }
+
+            if let actionOutput {
+                Section("Last output") {
+                    ScrollView([.horizontal, .vertical]) {
+                        Text(verbatim: actionOutput)
+                            .font(.body.monospaced())
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .frame(minHeight: 60, maxHeight: 140)
+                    .accessibilityLabel("Last Compose output")
+                }
+            }
+
+            Section {
+                HStack {
+                    Button("Done") { isPresented = false }
+                        .keyboardShortcut(.cancelAction)
+                        .accessibilityHint("Closes this sheet; a running action continues in the background")
+                    Spacer()
+                    if busy {
+                        Text("You can close this while the action runs.")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+            }
+        }
+        .formStyle(.grouped)
+        .padding(4)
+        .frame(width: 560, height: 640)
+        .onAppear {
+            focused.wrappedValue = .project
+            syncRecent()
+        }
+        .onChange(of: recentID) {
+            guard let entry = projects.first(where: { $0.id == recentID }) else { return }
+            composeFile = entry.file
+            project = entry.name
+        }
+        .onChange(of: composeFile) { syncRecent() }
+        .onChange(of: project) { syncRecent() }
+        .fileImporter(isPresented: $showImporter, allowedContentTypes: [.yaml]) { result in
+            guard case let .success(url) = result else { return }
+            composeFile = url.path
+            if project.isEmpty {
+                project = ComposeProject.suggestedName(forFile: url.path)
+            }
+        }
+        .confirmationDialog(
+            confirmation?.title ?? "Confirm",
+            isPresented: Binding(
+                get: { confirmation != nil },
+                set: { if !$0 { confirmation = nil } }
+            ),
+            titleVisibility: .visible,
+            presenting: confirmation
+        ) { action in
+            Button(action.button, role: action.role) { onAction(action.verb) }
+            Button("Cancel", role: .cancel) {}
+        } message: { action in
+            Text(action.message)
+        }
+    }
+
+    private func syncRecent() {
+        let match = projects.first { $0.file == composeFile && $0.name == project }
+        let id = match?.id ?? ""
+        if recentID != id { recentID = id }
+    }
+
+    private func progressTitle(_ verb: String) -> String {
+        switch verb {
+        case "up": "Starting containers…"
+        case "stop": "Stopping containers…"
+        case "down": "Removing containers and networks…"
+        case "pull": "Pulling images…"
+        case "ps": "Reading project status…"
+        case "config": "Rendering configuration…"
+        default: "Running \(verb)…"
+        }
+    }
+}
+
+/// Errors stay in the sheet as a dismissible banner instead of a modal alert.
+private struct ComposeErrorBanner: View {
+    let error: String
+    let onDismiss: () -> Void
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 8) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .foregroundStyle(.orange)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Compose action failed").font(.callout.weight(.semibold))
+                Text(error)
+                    .font(.callout)
+                    .lineLimit(4)
+                    .textSelection(.enabled)
+                    .help(error)
+            }
+            .accessibilityElement(children: .combine)
+            .accessibilityLabel("Compose error")
+            .accessibilityValue(error)
+            Spacer(minLength: 8)
+            Button {
+                onDismiss()
+            } label: {
+                Image(systemName: "xmark")
+            }
+            .buttonStyle(.borderless)
+            .accessibilityLabel("Dismiss Compose error")
+        }
+        .padding(10)
+        .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
     }
 }
 
