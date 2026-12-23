@@ -129,6 +129,32 @@ final class Payload {}
         }
         precondition(longCalls.count == 1, "long lifetime should cache")
 
+        // The tuned default lifetime serves warm entries, and an explicit
+        // invalidate (Refresh, runtime switch or mutation) bypasses them.
+        precondition(Inventory.defaultLifetime == .seconds(20))
+        let tuned = Inventory()
+        let tunedCalls = Counter()
+        for _ in 0..<2 {
+            _ = await tuned.load(.apple, .containers) {
+                tunedCalls.increment()
+                return Reply(items: [])
+            }
+        }
+        precondition(tunedCalls.count == 1, "default lifetime should cache")
+        tuned.invalidate(.apple)
+        _ = await tuned.load(.apple, .containers) {
+            tunedCalls.increment()
+            return Reply(items: [])
+        }
+        precondition(tunedCalls.count == 2, "invalidate must bypass a warm entry")
+        precondition(tuned.metrics.cacheHits == 1)
+        // Another runtime is a separate key and is never served from it.
+        _ = await tuned.load(.docker, .containers) {
+            tunedCalls.increment()
+            return Reply(items: [])
+        }
+        precondition(tunedCalls.count == 3, "runtimes must not share cache entries")
+
         // The entry cap evicts the least recently used completed key. A hit
         // refreshes recency, so the untouched key goes first.
         let bounded = Inventory(lifetime: .seconds(60), capacity: 2)

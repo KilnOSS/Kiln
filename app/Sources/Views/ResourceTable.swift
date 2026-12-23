@@ -4,7 +4,6 @@ struct ResourceTable<RowMenu: View, ContextMenu: View>: View {
     let resource: Resource
     @Binding var selection: Item.ID?
     let sortOrder: Binding<[KeyPathComparator<Row>]>
-    let busy: Bool
     let differentiateWithoutColor: Bool
     let onDelete: () -> Void
     let onRunImage: (Row) -> Void
@@ -29,8 +28,11 @@ struct ResourceTable<RowMenu: View, ContextMenu: View>: View {
                         Text(row.name).fontWeight(.medium).lineLimit(1).help(row.name)
                             .accessibilityLabel(row.name)
                             .accessibilityValue(row.state.isEmpty ? "Unknown state" : row.state)
-                        if let limits = row.limits, !limits.isEmpty {
+                        if let limits = row.limits, !limits.isEmpty, !row.isPending {
                             Text(limits).font(.caption).foregroundStyle(.secondary)
+                        }
+                        if row.isPending {
+                            Text(row.state).font(.caption).foregroundStyle(.secondary)
                         }
                     }
                 }
@@ -38,7 +40,12 @@ struct ResourceTable<RowMenu: View, ContextMenu: View>: View {
             TableColumn(sourceTitle, value: \.source)
             TableColumn(detailTitle, value: \.detail)
             TableColumn("Actions") { row in
-                if isContainers {
+                if row.isPending {
+                    // Scoped progress: only the affected row shows it.
+                    ProgressView()
+                        .controlSize(.small)
+                        .accessibilityLabel(row.state)
+                } else if isContainers {
                     Menu {
                         rowMenu(row)
                     } label: { Image(systemName: "ellipsis.circle") }
@@ -52,7 +59,6 @@ struct ResourceTable<RowMenu: View, ContextMenu: View>: View {
             }.width(56)
         }
         .tableStyle(.inset(alternatesRowBackgrounds: true))
-        .disabled(busy)
         .onDeleteCommand { onDelete() }
         .contextMenu(forSelectionType: Item.ID.self) { ids in
             if let row = rows.first(where: { ids.contains($0.id) }) {

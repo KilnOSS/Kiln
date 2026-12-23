@@ -1,6 +1,32 @@
 import Foundation
 enum WorkspaceField: Hashable { case name, image, project, command }
 
+/// A transient, optimistic overlay for one row while its engine call runs.
+/// It is display-only: nothing here is written back to the inventory, and the
+/// next refreshed snapshot replaces it.
+struct PendingAction: Equatable {
+    let label: String
+    /// The state the row should show immediately, or nil to keep the last
+    /// known running state (removal).
+    let running: Bool?
+
+    static let starting = PendingAction(label: "Starting…", running: true)
+    static let stopping = PendingAction(label: "Stopping…", running: false)
+    static let restarting = PendingAction(label: "Restarting…", running: true)
+    static let removing = PendingAction(label: "Removing…", running: nil)
+
+    /// The overlay for a lifecycle verb, or nil for read-only work.
+    static func forAction(_ verb: String) -> PendingAction? {
+        switch verb {
+        case "start": .starting
+        case "stop": .stopping
+        case "restart": .restarting
+        case "delete": .removing
+        default: nil
+        }
+    }
+}
+
 /// One table row with everything the view needs already computed. The values are
 /// derived once per (snapshot, query, sort) rebuild instead of on every body pass.
 struct Row: Identifiable {
@@ -9,21 +35,27 @@ struct Row: Identifiable {
     let searchFields: [String]
     let portLinks: [PortLink]
     let running: Bool
+    /// Non-nil while an optimistic action is in flight; shown instead of the
+    /// last known state until the refreshed inventory reconciles.
+    let pendingLabel: String?
 
     var name: String { item.name }
     var source: String { item.source }
     var detail: String { item.detail }
-    var state: String { item.state }
+    var state: String { pendingLabel ?? item.state }
     var limits: String? { item.limits }
+    var isPending: Bool { pendingLabel != nil }
 
-    init(_ item: Item) {
+    init(_ item: Item, pending: PendingAction? = nil) {
         self.item = item
         self.id = item.id
         self.searchFields = [item.name, item.source, item.key, item.detail, item.state]
         self.portLinks = (item.localPorts ?? []).compactMap { port in
             URL(string: "http://127.0.0.1:\(port)").map { PortLink(port: port, url: $0) }
         }
-        self.running = item.state.caseInsensitiveCompare("running") == .orderedSame
+        self.running = pending?.running
+            ?? (item.state.caseInsensitiveCompare("running") == .orderedSame)
+        self.pendingLabel = pending?.label
     }
 
     /// Same predicate as the old in-body filter: any of the five fields matches.

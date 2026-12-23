@@ -145,7 +145,12 @@ final class Inventory {
     /// so 8 is the natural maximum; tests use a smaller value.
     private let capacity: Int
     private var tick: UInt64 = 0
-    init(lifetime: Duration = .seconds(8), capacity: Int = 8) {
+    /// Inventory changes slowly between explicit actions, so a short-lived
+    /// cache only costs engine round trips when moving between pages. Every
+    /// deliberate refresh, runtime switch or mutation calls `invalidate`
+    /// first, so this lifetime never hides a change the user asked for.
+    nonisolated static let defaultLifetime: Duration = .seconds(20)
+    init(lifetime: Duration = Inventory.defaultLifetime, capacity: Int = 8) {
         self.lifetime = lifetime
         self.capacity = max(1, capacity)
     }

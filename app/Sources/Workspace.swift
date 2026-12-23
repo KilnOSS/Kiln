@@ -26,7 +26,18 @@ struct Workspace: View {
     /// Derived table rows. Rebuilt only when snapshot, query or sort changes, so
     /// unrelated state (busy, sheets, message) never re-filters or re-sorts.
     @State private var rows: [Row] = []
+    /// Global work only: runtime boot/shutdown, pulls, runs and Compose. Row
+    /// lifecycle actions use `pending` instead so the rest of the window stays
+    /// responsive.
     @State private var busy = false
+    /// Optimistic per-row overlays, keyed by `Item.key`.
+    @State private var pending: [String: PendingAction] = [:]
+    /// Keys with an engine call in flight. Prevents a duplicate destructive
+    /// call on the same row without locking every other row.
+    @State private var inFlight: Set<String> = []
+    /// Successful keys whose overlay is held until the refreshed inventory
+    /// arrives, so the row does not flicker back to its stale state.
+    @State private var settled: Set<String> = []
     @State private var checkingForUpdates = false
     @State private var updateStatus: UpdateStatus?
     @State private var showUpdate = false
@@ -55,9 +66,19 @@ struct Workspace: View {
     /// The single place that derives rows. Every mutation of its inputs must call
     /// this: snapshot assignment, query, sortColumn and sortAscending.
     private func rebuildRows() {
-        let all = (snapshot?.items ?? []).map(Row.init)
+        let all = (snapshot?.items ?? []).map { Row($0, pending: pending[$0.key]) }
         let filtered = query.isEmpty ? all : all.filter { $0.matches(query) }
         rows = filtered.sorted(using: sortOrder)
+    }
+
+    /// Drops overlays whose engine call succeeded once the refreshed snapshot
+    /// has been applied. Failures clear their overlay immediately instead.
+    private func reconcilePending() {
+        for key in settled {
+            pending[key] = nil
+            inFlight.remove(key)
+        }
+        settled.removeAll()
     }
 
     private var sortOrder: [KeyPathComparator<Row>] {
@@ -229,8 +250,18 @@ struct Workspace: View {
         .onChange(of: query) { rebuildRows() }
         .onChange(of: sortColumn) { rebuildRows() }
         .onChange(of: sortAscending) { rebuildRows() }
-        .onChange(of: resource) { query = ""; snapshot = nil; rows = [] }
-        .onChange(of: runtime) { query = ""; snapshot = nil; rows = [] }
+        .onChange(of: resource) {
+            query = ""; snapshot = nil; rows = []
+            pending = [:]; settled = []; inFlight = []
+        }
+        .onChange(of: runtime) { old, new in
+            // A runtime switch must never be served from a warm cache, and it
+            // cancels work aimed at the runtime being left behind.
+            inventory.invalidate(old)
+            inventory.invalidate(new)
+            query = ""; snapshot = nil; rows = []
+            pending = [:]; settled = []; inFlight = []
+        }
         .task(id: runtime.rawValue + resource.rawValue + refresh.uuidString) {
             let provider = runtime, section = resource
             let reply = await inventory.load(provider, section) {
@@ -238,6 +269,7 @@ struct Workspace: View {
             }
             if !Task.isCancelled {
                 snapshot = reply
+                reconcilePending()
                 rebuildRows()
             }
         }
@@ -383,7 +415,6 @@ struct Workspace: View {
                     resource: resource,
                     selection: $selection,
                     sortOrder: sortBinding,
-                    busy: busy,
                     differentiateWithoutColor: differentiateWithoutColor,
                     onDelete: { deleteSelected() },
                     onRunImage: { row in prepareRun(runtime == .apple ? row.name : row.item.key) },
@@ -506,16 +537,51 @@ struct Workspace: View {
         act("Remove " + request.item.name, ["delete", request.kind, request.item.key])
     }
 
+    /// The row a lifecycle verb targets, if any. Derived from the current rows
+    /// so every call site (toolbar, menu, palette, context menu) gets the same
+    /// optimistic treatment without repeating itself.
+    private func lifecycleSubject(_ args: [String]) -> Item? {
+        guard args.count >= 2,
+              PendingAction.forAction(args[0]) != nil else { return nil }
+        return rows.first(where: { $0.item.key == args[1] })?.item
+    }
+
     private func act(_ caption: String, _ args: [String]) {
-        guard !busy else { return }
-        busy = true
-        AccessibilityNotification.Announcement("Working").post()
+        let subject = lifecycleSubject(args)
+        let key = subject?.key
+        let overlay = key == nil ? nil : PendingAction.forAction(args[0])
+        if let key {
+            // One action per row at a time; other rows stay interactive.
+            guard !inFlight.contains(key) else { return }
+            inFlight.insert(key)
+            if let overlay {
+                pending[key] = overlay
+                rebuildRows()
+            }
+        } else {
+            guard !busy else { return }
+            busy = true
+        }
+        AccessibilityNotification.Announcement(overlay?.label ?? "Working").post()
         let provider = runtime
         let shell = args.first == "exec"
         if !shell { selected = nil }
         Task {
             let reply = await Reply.request(provider, args)
-            busy = false
+            if let key {
+                if reply.error != nil || pending[key] == nil {
+                    // Roll back to the last real snapshot and surface failure.
+                    pending[key] = nil
+                    inFlight.remove(key)
+                    settled.remove(key)
+                    rebuildRows()
+                } else {
+                    // Hold the overlay until the refreshed inventory lands.
+                    settled.insert(key)
+                }
+            } else {
+                busy = false
+            }
             if shell {
                 message += "$ " + command + "\n" + (reply.error ?? reply.output ?? "") + "\n"
                 command = ""
@@ -527,13 +593,23 @@ struct Workspace: View {
                 message = reply.error ?? reply.output ?? ""
                 if message.isEmpty { message = args[0] == "boot" ? "Runtime started" : "No output" }
                 showResult = true
-                AccessibilityNotification.Announcement("\(caption) finished").post()
+                AccessibilityNotification.Announcement(
+                    reply.error.map { "\(caption) failed. \($0)" } ?? "\(caption) finished"
+                ).post()
             }
             let readOnly = ["logs", "stats", "usage", "disk", "inspect"].contains(args[0])
                 || (args[0] == "compose" && ["ps", "config"].contains(args.last ?? ""))
             if !readOnly {
                 inventory.invalidate(provider)
-                if runtime == provider { refresh = UUID() }
+                if runtime == provider {
+                    refresh = UUID()
+                } else if let key {
+                    // The overlay belongs to another runtime's page; drop it now.
+                    pending[key] = nil
+                    inFlight.remove(key)
+                    settled.remove(key)
+                    rebuildRows()
+                }
             }
         }
     }
