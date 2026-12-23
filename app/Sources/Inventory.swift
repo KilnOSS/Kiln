@@ -144,9 +144,9 @@ final class Inventory {
     private var flights: [Key: Flight] = [:]
     private var counters = Metrics()
     private let lifetime: Duration
-    /// Upper bound on retained keys. Two runtimes share seven resources, so a
-    /// dozen entries cover a full page tour without keeping old work alive;
-    /// tests use a smaller value.
+    /// Upper bound on retained keys. Two runtimes across seven resources is
+    /// fourteen entries, plus a Kubernetes scope, so a full page tour never
+    /// evicts a warm entry; tests use a smaller value.
     private let capacity: Int
     private var tick: UInt64 = 0
     /// Inventory changes slowly between explicit actions, so a short-lived
@@ -154,7 +154,7 @@ final class Inventory {
     /// deliberate refresh, runtime switch or mutation calls `invalidate`
     /// first, so this lifetime never hides a change the user asked for.
     nonisolated static let defaultLifetime: Duration = .seconds(20)
-    init(lifetime: Duration = Inventory.defaultLifetime, capacity: Int = 12) {
+    init(lifetime: Duration = Inventory.defaultLifetime, capacity: Int = 15) {
         self.lifetime = lifetime
         self.capacity = max(1, capacity)
     }

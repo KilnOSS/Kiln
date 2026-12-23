@@ -380,7 +380,6 @@ struct Workspace: View {
             await loadSection()
         }
         .onAppear {
-            composeProjects = ComposeProjectStore.load()
             // Kubernetes pages are Docker-only; a restored selection must not
             // point at them when the Apple runtime is selected.
             if runtime == .apple && resource.isKubernetes { resource = .containers }
@@ -392,7 +391,10 @@ struct Workspace: View {
         let namespaceArgs = k8sNamespace.isEmpty
             ? ["--all-namespaces"] : ["--namespace", k8sNamespace]
         let scope = section.isKubernetes ? k8sNamespace : ""
-        let reply = await inventory.load(provider, section, scope: scope) {
+        // Machines come from one shared backend, so they are keyed under one
+        // runtime: switching the picker must not cache the listing twice.
+        let cacheRuntime: Runtime = section == .machines ? .apple : provider
+        let reply = await inventory.load(cacheRuntime, section, scope: scope) {
             if section == .machines {
                 // Machines dispatch under their own provider token; the
                 // runtime picker only decides which cached copy is shown.
@@ -927,6 +929,9 @@ struct Workspace: View {
     private func pickCompose() {
         composeError = nil
         composeOutput = nil
+        // Read the saved project list only when the sheet is about to show,
+        // instead of doing disk I/O on every window appearance.
+        composeProjects = ComposeProjectStore.load()
         showCompose = true
     }
 
