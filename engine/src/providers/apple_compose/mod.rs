@@ -688,6 +688,26 @@ fn inspect_status(raw: &str) -> Option<String> {
     None
 }
 
+/// Map every container name the runtime knows to its state from one listing.
+/// `ls --format json` reports the name as the top-level `id` (with the same
+/// value under `configuration.id`) and the state under `status.state`.
+fn listed_states(raw: &str) -> Option<Vec<(String, String)>> {
+    let value: Value = serde_json::from_str(raw).ok()?;
+    let items = value.as_array()?;
+    let mut states = Vec::with_capacity(items.len());
+    for item in items {
+        let name = item
+            .get("id")
+            .and_then(Value::as_str)
+            .or_else(|| item.pointer("/configuration/id").and_then(Value::as_str));
+        let state = item.pointer("/status/state").and_then(Value::as_str);
+        if let (Some(name), Some(state)) = (name, state) {
+            states.push((name.to_owned(), state.to_owned()));
+        }
+    }
+    Some(states)
+}
+
 fn ps(project: &str, home: &Path) -> Result<String> {
     let Some(current) = state::load(home, project)? else {
         return Ok(format!("No Compose project {project}"));
@@ -695,14 +715,35 @@ fn ps(project: &str, home: &Path) -> Result<String> {
     if current.containers.is_empty() {
         return Ok(format!("No Compose containers for project {project}"));
     }
+    // One listing answers every container's state; a per-container `inspect`
+    // would spawn one CLI process per service. If the listing shape is
+    // unexpected, fall back to inspect below.
+    let listed = runtime(
+        "ls",
+        &[
+            "ls".to_owned(),
+            "-a".to_owned(),
+            "--format".to_owned(),
+            "json".to_owned(),
+        ],
+    )
+    .ok()
+    .and_then(|raw| listed_states(&raw));
     let now = now_unix();
     let mut lines = vec!["SERVICE\tCONTAINER\tSTATUS\tHEALTH".to_owned()];
     let mut any_health = false;
     for container in &current.containers {
-        let status = match runtime("inspect", &["inspect".to_owned(), container.name.clone()]) {
-            Ok(raw) => inspect_status(&raw).unwrap_or_else(|| container.status.clone()),
-            Err(error) if is_missing(&error) => "missing".to_owned(),
-            Err(error) => return Err(error),
+        let status = match &listed {
+            Some(states) => states
+                .iter()
+                .find(|(name, _)| *name == container.name)
+                .map(|(_, state)| state.clone())
+                .unwrap_or_else(|| "missing".to_owned()),
+            None => match runtime("inspect", &["inspect".to_owned(), container.name.clone()]) {
+                Ok(raw) => inspect_status(&raw).unwrap_or_else(|| container.status.clone()),
+                Err(error) if is_missing(&error) => "missing".to_owned(),
+                Err(error) => return Err(error),
+            },
         };
         let health = health_cell(&status, container.health.as_ref(), now);
         any_health |= health != "-";
@@ -719,25 +760,63 @@ fn ps(project: &str, home: &Path) -> Result<String> {
 
 fn stop_containers(current: &mut state::State) -> Result<Vec<String>> {
     let mut lines = Vec::new();
-    for container in &mut current.containers {
+    // `stop` takes several containers, but `--time` applies to the whole
+    // invocation, so containers are grouped by their own grace period.
+    let mut groups: Vec<(Option<u32>, Vec<usize>)> = Vec::new();
+    for (index, container) in current.containers.iter().enumerate() {
         if container.status != "running" && container.status != "created" {
             continue;
         }
+        match groups
+            .iter_mut()
+            .find(|(grace, _)| *grace == container.stop_grace)
+        {
+            Some((_, indexes)) => indexes.push(index),
+            None => groups.push((container.stop_grace, vec![index])),
+        }
+    }
+    for (grace, indexes) in groups {
         let mut args = vec!["stop".to_owned()];
-        if let Some(grace) = container.stop_grace {
+        if let Some(grace) = grace {
             args.push("--time".to_owned());
             args.push(grace.to_string());
         }
-        args.push(container.name.clone());
+        args.extend(
+            indexes
+                .iter()
+                .map(|index| current.containers[*index].name.clone()),
+        );
         match runtime("stop", &args) {
             Ok(_) => {
-                container.status = "stopped".to_owned();
-                lines.push(format!("stop {}", container.name));
+                for index in &indexes {
+                    let container = &mut current.containers[*index];
+                    container.status = "stopped".to_owned();
+                    lines.push(format!("stop {}", container.name));
+                }
             }
-            Err(error) if is_missing(&error) || is_not_running(&error) => {
-                container.status = "stopped".to_owned();
+            // One failure must not hide which container caused it, so the
+            // batch falls back to the original per-container calls.
+            Err(_) => {
+                for index in &indexes {
+                    let container = &mut current.containers[*index];
+                    let mut args = vec!["stop".to_owned()];
+                    if let Some(grace) = container.stop_grace {
+                        args.push("--time".to_owned());
+                        args.push(grace.to_string());
+                    }
+                    args.push(container.name.clone());
+                    match runtime("stop", &args) {
+                        Ok(_) => {
+                            container.status = "stopped".to_owned();
+                            lines.push(format!("stop {}", container.name));
+                        }
+                        Err(error) if is_missing(&error) || is_not_running(&error) => {
+                            container.status = "stopped".to_owned();
+                        }
+                        Err(error) => return Err(error),
+                    }
+                }
             }
-            Err(error) => return Err(error),
         }
     }
     Ok(lines)
@@ -761,12 +840,29 @@ fn down(project: &str, home: &Path, extra: &[String]) -> Result<String> {
     };
     let mut lines = stop_containers(&mut current)?;
     state::save(home, &current)?;
-    for container in &current.containers {
-        let args = vec!["delete".to_owned(), container.name.clone()];
+    // `delete` accepts several containers, so the common case is one process
+    // instead of one per service. A batch failure is retried individually to
+    // keep the exact missing-container handling.
+    let names: Vec<String> = current
+        .containers
+        .iter()
+        .map(|container| container.name.clone())
+        .collect();
+    if !names.is_empty() {
+        let mut args = vec!["delete".to_owned()];
+        args.extend(names.iter().cloned());
         match runtime("delete", &args) {
-            Ok(_) => lines.push(format!("delete {}", container.name)),
-            Err(error) if is_missing(&error) => {}
-            Err(error) => return Err(error),
+            Ok(_) => lines.extend(names.iter().map(|name| format!("delete {name}"))),
+            Err(_) => {
+                for name in &names {
+                    let args = vec!["delete".to_owned(), name.clone()];
+                    match runtime("delete", &args) {
+                        Ok(_) => lines.push(format!("delete {name}")),
+                        Err(error) if is_missing(&error) => {}
+                        Err(error) => return Err(error),
+                    }
+                }
+            }
         }
     }
     current.containers.clear();
@@ -883,6 +979,25 @@ mod tests {
         );
         assert_eq!(inspect_status("{}"), None);
         assert_eq!(inspect_status("not json"), None);
+    }
+
+    #[test]
+    fn listed_states_reads_one_listing() {
+        let raw = r#"[
+          {"id":"api","configuration":{"id":"api"},"status":{"state":"running"}},
+          {"configuration":{"id":"db"},"status":{"state":"exited"}},
+          {"id":"broken"}
+        ]"#;
+        assert_eq!(
+            listed_states(raw),
+            Some(vec![
+                ("api".to_owned(), "running".to_owned()),
+                ("db".to_owned(), "exited".to_owned())
+            ])
+        );
+        // Not an array: the caller falls back to inspect.
+        assert_eq!(listed_states("{}"), None);
+        assert_eq!(listed_states("not json"), None);
     }
 
     #[test]

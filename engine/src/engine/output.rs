@@ -2,7 +2,6 @@ use anyhow::{bail, ensure, Context, Result};
 use std::{
     io::{ErrorKind, Read, Write},
     process::{Command, Stdio},
-    sync::{Arc, Condvar, Mutex},
     thread,
     time::{Duration, Instant},
 };
@@ -25,27 +24,79 @@ fn worker<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> thread::
         .expect("spawn worker thread")
 }
 
+/// Bounded accumulator for one stream. `tail` selects whether the first or
+/// the last bytes survive the cap.
+struct Sink {
+    kept: Vec<u8>,
+    cap: usize,
+    tail: bool,
+    truncated: bool,
+}
+
+impl Sink {
+    fn new(cap: usize, tail: bool) -> Self {
+        // Most replies are a few KiB; grow only when a chatty command needs it.
+        Self {
+            kept: Vec::with_capacity(cap.min(4 * 1024)),
+            cap,
+            tail,
+            truncated: false,
+        }
+    }
+
+    fn push(&mut self, chunk: &[u8]) {
+        if !self.tail {
+            let room = self.cap.saturating_sub(self.kept.len());
+            self.kept.extend_from_slice(&chunk[..chunk.len().min(room)]);
+            self.truncated |= chunk.len() > room;
+            return;
+        }
+        if chunk.len() >= self.cap {
+            self.kept.clear();
+            self.kept
+                .extend_from_slice(&chunk[chunk.len() - self.cap..]);
+            self.truncated = true;
+            return;
+        }
+        let overflow = (self.kept.len() + chunk.len()).saturating_sub(self.cap);
+        if overflow > 0 {
+            self.kept.drain(..overflow);
+            self.truncated = true;
+        }
+        self.kept.extend_from_slice(chunk);
+    }
+
+    fn finish(mut self) -> Vec<u8> {
+        if !self.truncated {
+            return self.kept;
+        }
+        if self.tail {
+            let mut marked = b"[output truncated by Kiln]\n".to_vec();
+            marked.extend_from_slice(&self.kept);
+            self.kept = marked;
+        } else {
+            self.kept
+                .extend_from_slice(b"\n[output truncated by Kiln]\n");
+        }
+        self.kept
+    }
+}
+
+/// Head-keeping drain. The runtime paths now use [`collect`], which keeps the
+/// head inline; this remains for the bounded-output tests.
+#[cfg(test)]
 pub(crate) fn drain<R: Read>(mut r: R, cap: usize) -> Vec<u8> {
-    // Most replies are a few KiB; grow only when a chatty command needs it.
-    let mut kept = Vec::with_capacity(cap.min(4 * 1024));
+    let mut sink = Sink::new(cap, false);
     let mut buf = [0u8; 16 * 1024];
-    let mut truncated = false;
     loop {
         match r.read(&mut buf) {
             Ok(0) => break,
-            Ok(n) => {
-                let room = cap.saturating_sub(kept.len());
-                kept.extend_from_slice(&buf[..n.min(room)]);
-                truncated |= n > room;
-            }
+            Ok(n) => sink.push(&buf[..n]),
             Err(e) if e.kind() == ErrorKind::Interrupted => continue,
             Err(_) => break,
         }
     }
-    if truncated {
-        kept.extend_from_slice(b"\n[output truncated by Kiln]\n");
-    }
-    kept
+    sink.finish()
 }
 
 /// Like [`drain`], but keeps the last `cap` bytes instead of the first.
@@ -54,37 +105,17 @@ pub(crate) fn drain<R: Read>(mut r: R, cap: usize) -> Vec<u8> {
 /// progress lines; keeping the head would hide exactly the useful part. The
 /// pipe is still drained completely so the child never blocks.
 pub(crate) fn drain_tail<R: Read>(mut r: R, cap: usize) -> Vec<u8> {
-    let mut kept = Vec::with_capacity(cap.min(4 * 1024));
+    let mut sink = Sink::new(cap, true);
     let mut buf = [0u8; 16 * 1024];
-    let mut truncated = false;
     loop {
         match r.read(&mut buf) {
             Ok(0) => break,
-            Ok(n) => {
-                let chunk = &buf[..n];
-                if chunk.len() >= cap {
-                    kept.clear();
-                    kept.extend_from_slice(&chunk[chunk.len() - cap..]);
-                    truncated = true;
-                } else {
-                    let overflow = (kept.len() + chunk.len()).saturating_sub(cap);
-                    if overflow > 0 {
-                        kept.drain(..overflow);
-                        truncated = true;
-                    }
-                    kept.extend_from_slice(chunk);
-                }
-            }
+            Ok(n) => sink.push(&buf[..n]),
             Err(e) if e.kind() == ErrorKind::Interrupted => continue,
             Err(_) => break,
         }
     }
-    if truncated {
-        let mut marked = b"[output truncated by Kiln]\n".to_vec();
-        marked.extend_from_slice(&kept);
-        kept = marked;
-    }
-    kept
+    sink.finish()
 }
 
 /// Convert child output without copying valid UTF-8.
@@ -95,72 +126,121 @@ pub(crate) fn text(bytes: Vec<u8>) -> String {
     }
 }
 
-#[derive(Default)]
-struct Guard {
-    finished: bool,
-    timed_out: bool,
-}
-
-/// Wait for the child to exit while a watchdog enforces `timeout`. The
-/// watchdog sleeps on a condvar instead of polling, and only signals the
-/// child when the deadline actually passes and the wait has not finished.
-fn wait_with_timeout(
-    child: &mut std::process::Child,
-    timeout: Duration,
-) -> Result<std::process::ExitStatus> {
-    let (status, timed_out) = wait_watched(child, timeout)?;
-    if timed_out {
-        bail!(
-            "Runtime command timed out after {} seconds",
-            timeout.as_secs_f64()
-        );
-    }
-    Ok(status)
-}
-
-/// The shared watchdog behind [`wait_with_timeout`] and [`capture`]. Returns
-/// the exit status and whether the watchdog killed the child at the deadline.
-fn wait_watched(
-    child: &mut std::process::Child,
-    timeout: Duration,
-) -> Result<(std::process::ExitStatus, bool)> {
-    let pid = child.id();
-    let guard = Arc::new((Mutex::new(Guard::default()), Condvar::new()));
-    let watchdog = {
-        let guard = Arc::clone(&guard);
-        worker(move || {
-            let (lock, cvar) = &*guard;
-            let deadline = Instant::now() + timeout;
-            let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
-            while !state.finished {
-                let now = Instant::now();
-                if now >= deadline {
-                    // Hold the lock across the kill so the waiting thread
-                    // cannot mark the child finished and release its pid
-                    // between the check and the signal.
-                    state.timed_out = true;
-                    let _ = Command::new("/bin/kill")
-                        .args(["-KILL", &pid.to_string()])
-                        .status();
-                    break;
-                }
-                let (next, _) = cvar
-                    .wait_timeout(state, deadline - now)
-                    .unwrap_or_else(|e| e.into_inner());
-                state = next;
+/// Read once into `sink`. Returns false when the stream is finished (EOF or a
+/// real error), so the caller stops polling that descriptor.
+fn read_once<R: Read>(stream: &mut R, sink: &mut Sink, buf: &mut [u8]) -> bool {
+    loop {
+        match stream.read(buf) {
+            Ok(0) => return false,
+            Ok(n) => {
+                sink.push(&buf[..n]);
+                return true;
             }
-        })
-    };
-    let status = child.wait();
-    {
-        let (lock, cvar) = &*guard;
-        let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
-        state.finished = true;
-        cvar.notify_all();
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == ErrorKind::WouldBlock => return true,
+            Err(_) => return false,
+        }
     }
-    let _ = watchdog.join();
-    let timed_out = guard.0.lock().unwrap_or_else(|e| e.into_inner()).timed_out;
-    Ok((status?, timed_out))
+}
+
+fn set_nonblocking(fd: i32) {
+    // SAFETY: plain fcntl flag reads/writes on a descriptor we own.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags >= 0 {
+        unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) };
+    }
+}
+
+/// Drain what is left after the child exited, without blocking: a grandchild
+/// may still hold the write end open, and the old drainer threads would have
+/// waited on it forever.
+fn drain_rest<R: Read>(stream: &mut R, fd: i32, sink: &mut Sink, buf: &mut [u8]) {
+    set_nonblocking(fd);
+    loop {
+        match stream.read(buf) {
+            Ok(0) => break,
+            Ok(n) => sink.push(&buf[..n]),
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+            Err(_) => break,
+        }
+    }
+}
+
+/// Run `child` to completion while one poll loop drains both pipes and
+/// enforces the deadline. This replaces two drainer threads plus a watchdog:
+/// the calling thread waits in `poll`, so nothing is copied in userspace
+/// between threads and an idle command costs one sleeping thread, not three.
+///
+/// Returns the exit status, stdout, stderr and whether the deadline killed it.
+fn collect(
+    child: &mut std::process::Child,
+    timeout: Duration,
+    stdout_cap: usize,
+    stderr_cap: usize,
+    stderr_tail: bool,
+) -> Result<(std::process::ExitStatus, Vec<u8>, Vec<u8>, bool)> {
+    use std::os::fd::AsRawFd;
+    let mut out = child.stdout.take().context("Missing runtime output")?;
+    let mut err = child.stderr.take().context("Missing runtime errors")?;
+    let (out_fd, err_fd) = (out.as_raw_fd(), err.as_raw_fd());
+    let mut out_sink = Sink::new(stdout_cap, false);
+    let mut err_sink = Sink::new(stderr_cap, stderr_tail);
+    let mut buf = [0u8; 16 * 1024];
+    let deadline = Instant::now() + timeout;
+    let (mut out_open, mut err_open) = (true, true);
+    let mut timed_out = false;
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            timed_out = true;
+            // Signal directly instead of spawning `/bin/kill`.
+            let _ = child.kill();
+            break child.wait()?;
+        }
+        let wait = (deadline - now).min(Duration::from_millis(200));
+        let mut fds = [
+            libc::pollfd {
+                fd: if out_open { out_fd } else { -1 },
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: if err_open { err_fd } else { -1 },
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        let millis = wait.as_millis().max(1).min(i32::MAX as u128) as i32;
+        // SAFETY: two valid pollfd entries, and poll only writes revents.
+        let ready = unsafe { libc::poll(fds.as_mut_ptr(), 2, millis) };
+        if ready < 0 {
+            let error = std::io::Error::last_os_error();
+            if error.kind() == ErrorKind::Interrupted {
+                continue;
+            }
+            bail!("Could not read runtime output: {error}");
+        }
+        if out_open && fds[0].revents != 0 {
+            out_open = read_once(&mut out, &mut out_sink, &mut buf);
+        }
+        if err_open && fds[1].revents != 0 {
+            err_open = read_once(&mut err, &mut err_sink, &mut buf);
+        }
+    };
+    drain_rest(&mut out, out_fd, &mut out_sink, &mut buf);
+    drain_rest(&mut err, err_fd, &mut err_sink, &mut buf);
+    Ok((status, out_sink.finish(), err_sink.finish(), timed_out))
+}
+
+fn timeout_error(timeout: Duration) -> anyhow::Error {
+    anyhow::anyhow!(
+        "Runtime command timed out after {} seconds",
+        timeout.as_secs_f64()
+    )
 }
 
 /// One runtime probe's outcome. A nonzero exit is data, not a Rust error, so
@@ -181,17 +261,12 @@ pub(crate) fn capture(cmd: &mut Command, timeout: Duration) -> Result<Captured> 
     let mut child = cmd
         .spawn()
         .with_context(|| format!("Could not launch {:?}", cmd.get_program()))?;
-    let out = child.stdout.take().context("Missing runtime output")?;
-    let err = child.stderr.take().context("Missing runtime errors")?;
-    let out = worker(move || drain_tail(out, PROBE_CAP));
-    let err = worker(move || drain_tail(err, PROBE_CAP));
-    let (status, timed_out) = wait_watched(&mut child, timeout)?;
-    let stdout = text(out.join().unwrap_or_default());
-    let stderr = text(err.join().unwrap_or_default());
+    let (status, stdout, stderr, timed_out) =
+        collect(&mut child, timeout, PROBE_CAP, PROBE_CAP, true)?;
     Ok(Captured {
         code: if timed_out { None } else { status.code() },
-        stdout,
-        stderr,
+        stdout: text(stdout),
+        stderr: text(stderr),
         timed_out,
     })
 }
@@ -224,15 +299,10 @@ fn checked_input_with_timeout(
     let writer = worker(move || {
         let _ = stdin.write_all(&input);
     });
-    let out = child.stdout.take().context("Missing runtime output")?;
-    let err = child.stderr.take().context("Missing runtime errors")?;
-    let out = worker(move || drain(out, OUTPUT_CAP));
-    let err = worker(move || drain(err, OUTPUT_CAP));
-    let status = wait_with_timeout(&mut child, timeout);
+    let (status, stdout, stderr, timed_out) =
+        collect(&mut child, timeout, OUTPUT_CAP, OUTPUT_CAP, false)?;
     let _ = writer.join();
-    let stdout = out.join().unwrap_or_default();
-    let stderr = err.join().unwrap_or_default();
-    let status = status?;
+    ensure!(!timed_out, timeout_error(timeout));
     ensure!(
         status.success(),
         "{} {}",
@@ -257,20 +327,9 @@ fn checked_with(cmd: &mut Command, timeout: Duration, keep_tail: bool) -> Result
     let mut child = cmd
         .spawn()
         .with_context(|| format!("Could not launch {:?}", cmd.get_program()))?;
-    let out = child.stdout.take().context("Missing runtime output")?;
-    let err = child.stderr.take().context("Missing runtime errors")?;
-    let out = worker(move || drain(out, OUTPUT_CAP));
-    let err = worker(move || {
-        if keep_tail {
-            drain_tail(err, OUTPUT_CAP)
-        } else {
-            drain(err, OUTPUT_CAP)
-        }
-    });
-    let status = wait_with_timeout(&mut child, timeout);
-    let stdout = out.join().unwrap_or_default();
-    let stderr = err.join().unwrap_or_default();
-    let status = status?;
+    let (status, stdout, stderr, timed_out) =
+        collect(&mut child, timeout, OUTPUT_CAP, OUTPUT_CAP, keep_tail)?;
+    ensure!(!timed_out, timeout_error(timeout));
     ensure!(
         status.success(),
         "{} {}",
