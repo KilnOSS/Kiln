@@ -38,6 +38,45 @@ pub(crate) fn drain<R: Read>(mut r: R, cap: usize) -> Vec<u8> {
     kept
 }
 
+/// Like [`drain`], but keeps the last `cap` bytes instead of the first.
+///
+/// A registry or daemon error is printed at the end of its output, after
+/// progress lines; keeping the head would hide exactly the useful part. The
+/// pipe is still drained completely so the child never blocks.
+pub(crate) fn drain_tail<R: Read>(mut r: R, cap: usize) -> Vec<u8> {
+    let mut kept = Vec::with_capacity(cap.min(4 * 1024));
+    let mut buf = [0u8; 16 * 1024];
+    let mut truncated = false;
+    loop {
+        match r.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                let chunk = &buf[..n];
+                if chunk.len() >= cap {
+                    kept.clear();
+                    kept.extend_from_slice(&chunk[chunk.len() - cap..]);
+                    truncated = true;
+                } else {
+                    let overflow = (kept.len() + chunk.len()).saturating_sub(cap);
+                    if overflow > 0 {
+                        kept.drain(..overflow);
+                        truncated = true;
+                    }
+                    kept.extend_from_slice(chunk);
+                }
+            }
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    if truncated {
+        let mut marked = b"[output truncated by Kiln]\n".to_vec();
+        marked.extend_from_slice(&kept);
+        kept = marked;
+    }
+    kept
+}
+
 /// Convert child output without copying valid UTF-8.
 pub(crate) fn text(bytes: Vec<u8>) -> String {
     match String::from_utf8(bytes) {
@@ -108,7 +147,17 @@ pub(crate) fn checked(cmd: &mut Command) -> Result<String> {
     checked_with_timeout(cmd, COMMAND_TIMEOUT)
 }
 
+/// [`checked`] with the stderr tail preserved. Use it when the failure reason
+/// arrives after a long stream of progress output, such as an image pull.
+pub(crate) fn checked_tail(cmd: &mut Command) -> Result<String> {
+    checked_with(cmd, COMMAND_TIMEOUT, true)
+}
+
 fn checked_with_timeout(cmd: &mut Command, timeout: Duration) -> Result<String> {
+    checked_with(cmd, timeout, false)
+}
+
+fn checked_with(cmd: &mut Command, timeout: Duration, keep_tail: bool) -> Result<String> {
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = cmd
         .spawn()
@@ -116,7 +165,13 @@ fn checked_with_timeout(cmd: &mut Command, timeout: Duration) -> Result<String> 
     let out = child.stdout.take().context("Missing runtime output")?;
     let err = child.stderr.take().context("Missing runtime errors")?;
     let out = thread::spawn(move || drain(out, OUTPUT_CAP));
-    let err = thread::spawn(move || drain(err, OUTPUT_CAP));
+    let err = thread::spawn(move || {
+        if keep_tail {
+            drain_tail(err, OUTPUT_CAP)
+        } else {
+            drain(err, OUTPUT_CAP)
+        }
+    });
     let status = wait_with_timeout(&mut child, timeout);
     let stdout = out.join().unwrap_or_default();
     let stderr = err.join().unwrap_or_default();
@@ -149,6 +204,43 @@ mod tests {
         let kept = drain(Cursor::new(big), 16);
         assert!(kept.starts_with(b"xxxxxxxxxxxxxxxx"));
         assert!(String::from_utf8_lossy(&kept).contains("truncated"));
+    }
+
+    #[test]
+    fn the_tail_is_kept() {
+        use std::io::Cursor;
+        // Short output is returned untouched, with no marker.
+        assert_eq!(drain_tail(Cursor::new(b"hello"), 16), b"hello");
+        // A long stream keeps its last bytes, where the error is.
+        let mut stream = Vec::new();
+        for index in 0..100u8 {
+            stream.extend_from_slice(format!("line {index:02}\n").as_bytes());
+        }
+        stream.extend_from_slice(b"registry error: manifest unknown\n");
+        let kept = drain_tail(Cursor::new(stream.clone()), 64);
+        let kept_text = String::from_utf8_lossy(&kept);
+        assert!(kept_text.starts_with("[output truncated by Kiln]\n"));
+        assert!(kept_text.ends_with("registry error: manifest unknown\n"));
+        assert!(kept_text.contains("line 99"));
+        assert!(!kept_text.contains("line 00"));
+        // The payload after the marker is never more than the cap.
+        assert!(kept.len() <= 64 + b"[output truncated by Kiln]\n".len());
+    }
+
+    #[test]
+    fn a_pull_error_tail_survives_the_cap() {
+        // More than the 512 KiB cap of progress noise, then the real error.
+        // Keeping the head would lose the last line; keeping the tail must not.
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args([
+            "-c",
+            "yes progress | head -c 600000 >&2; \
+             echo 'registry error: manifest unknown' >&2; exit 1",
+        ]);
+        let error = checked_tail(&mut cmd).unwrap_err();
+        let message = format!("{error:#}");
+        assert!(message.contains("manifest unknown"), "{message}");
+        assert!(message.contains("truncated"), "{message}");
     }
 
     #[test]

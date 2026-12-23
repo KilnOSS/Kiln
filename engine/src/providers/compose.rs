@@ -8,11 +8,12 @@
 //! `--project-directory` there so relative bind mounts and build contexts
 //! resolve against real files.
 
-use super::{push_quoted, vm};
-use crate::engine::output::checked;
+use super::{push_quoted, share, vm};
+use crate::engine::output::{checked, checked_tail};
 use anyhow::{bail, ensure, Context, Result};
 use std::{
     fs::{self, File, OpenOptions},
+    io::Write,
     os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
     process::Command,
@@ -89,16 +90,152 @@ fn host_path_reference(yaml: &str) -> Option<String> {
     })
 }
 
-fn check_host_paths(file: &Path) -> Result<()> {
-    let yaml =
-        fs::read_to_string(file).with_context(|| format!("Could not read {}", file.display()))?;
-    if let Some(line) = host_path_reference(&yaml) {
+fn check_host_paths(yaml: &str) -> Result<()> {
+    if let Some(line) = host_path_reference(yaml) {
         bail!(
             "Unsupported host path in the Compose file: {line}. \
-             Only paths inside the project directory exist in the Docker VM"
+             Only bind mount sources can be staged from the Mac"
         );
     }
     Ok(())
+}
+
+/// Strip one matching pair of surrounding quotes, returning the inner text and
+/// the quote character so a rewrite can preserve it.
+fn unquote(value: &str) -> (&str, Option<char>) {
+    let value = value.trim();
+    for quote in ['"', '\''] {
+        if value.len() >= 2 && value.starts_with(quote) && value.ends_with(quote) {
+            return (&value[1..value.len() - 1], Some(quote));
+        }
+    }
+    (value, None)
+}
+
+/// Drop a trailing `# comment` from an unquoted scalar.
+fn without_comment(value: &str) -> &str {
+    match value.find(" #") {
+        Some(index) => value[..index].trim_end(),
+        None => value,
+    }
+}
+
+/// Stage one absolute host path and return the guest path Docker sees.
+fn stage_source(source: &str, home: &Path) -> Result<String> {
+    let staged = share::stage_in(source, home)?;
+    share::guest_path(&staged, home)
+}
+
+/// Rewrite one short- or long-syntax mount entry (the text after `- `).
+fn rewrite_item(rest: &str, home: &Path, shared: &mut bool) -> Result<Option<String>> {
+    let (inner, quote) = unquote(rest);
+    let quote = quote.map(String::from).unwrap_or_default();
+    // Short syntax: `source:target[:options]`.
+    if inner.starts_with('/') {
+        if let Some((source, tail)) = inner.split_once(':') {
+            let guest = stage_source(source, home)?;
+            *shared = true;
+            return Ok(Some(format!("{quote}{guest}:{tail}{quote}")));
+        }
+        return Ok(None);
+    }
+    // Long syntax on the dash line: `- source: /host/path`.
+    if let Some((key, value)) = inner.split_once(':') {
+        if matches!(key.trim(), "source" | "src") {
+            let (value, quote) = unquote(value);
+            let value = if quote.is_some() {
+                value
+            } else {
+                without_comment(value)
+            };
+            if value.starts_with('/') {
+                let guest = stage_source(value, home)?;
+                *shared = true;
+                let quote = quote.map(String::from).unwrap_or_default();
+                return Ok(Some(format!("{}: {quote}{guest}{quote}", key.trim())));
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// Rewrite absolute host bind mount sources in a Compose file to their staged
+/// guest paths. Only lines inside a `volumes:` block are touched, so an
+/// `env_file` or `build.context` host path is still refused afterwards by
+/// [`check_host_paths`]. The input string is never modified: the caller sends
+/// the result to the guest copy only.
+fn rewrite_mounts(yaml: &str, home: &Path) -> Result<(String, bool)> {
+    let mut out = String::with_capacity(yaml.len());
+    let mut shared = false;
+    let mut volumes: Option<usize> = None;
+    let lines: Vec<&str> = yaml.split('\n').collect();
+    for (index, line) in lines.iter().enumerate() {
+        out.push_str(&rewrite_line(line, home, &mut volumes, &mut shared)?);
+        if index + 1 < lines.len() {
+            out.push('\n');
+        }
+    }
+    Ok((out, shared))
+}
+
+fn rewrite_line(
+    line: &str,
+    home: &Path,
+    volumes: &mut Option<usize>,
+    shared: &mut bool,
+) -> Result<String> {
+    let (text, ending) = match line.strip_suffix('\r') {
+        Some(text) => (text, "\r"),
+        None => (line, ""),
+    };
+    let trimmed = text.trim_start();
+    if trimmed.is_empty() || trimmed.starts_with('#') {
+        return Ok(line.to_owned());
+    }
+    let indent = text.len() - trimmed.len();
+    let item = trimmed.starts_with("- ");
+    // Leaving the block: a key at the same or a shallower indent. A sequence
+    // item may legally sit at the same indent as its `volumes:` key, so it
+    // keeps the block open.
+    if volumes.is_some_and(|level| indent < level || (indent == level && !item)) {
+        *volumes = None;
+    }
+    let entry = trimmed.trim_end();
+    if entry == "volumes:" || entry.starts_with("volumes: #") {
+        *volumes = Some(indent);
+        return Ok(line.to_owned());
+    }
+    if !volumes.is_some_and(|level| indent > level || (indent == level && item)) {
+        return Ok(line.to_owned());
+    }
+    let prefix = &text[..indent];
+    if let Some(rest) = trimmed.strip_prefix("- ") {
+        if let Some(rewritten) = rewrite_item(rest, home, shared)? {
+            return Ok(format!("{prefix}- {rewritten}{ending}"));
+        }
+        return Ok(line.to_owned());
+    }
+    // Long syntax on its own line: `source: /host/path`.
+    if let Some((key, value)) = trimmed.split_once(':') {
+        if matches!(key.trim(), "source" | "src") {
+            let (value, quote) = unquote(value);
+            let value = if quote.is_some() {
+                value
+            } else {
+                without_comment(value)
+            };
+            if value.starts_with('/') {
+                let guest = stage_source(value, home)?;
+                *shared = true;
+                let quote = quote.map(String::from).unwrap_or_default();
+                return Ok(format!(
+                    "{prefix}{}: {quote}{guest}{quote}{ending}",
+                    key.trim()
+                ));
+            }
+        }
+    }
+    Ok(line.to_owned())
 }
 
 /// Sum regular files under `root`, skipping `.git`, and stop as soon as the
@@ -137,8 +274,8 @@ fn directory_size(root: &Path, limit: u64) -> Result<u64> {
     Ok(total)
 }
 
-/// A unique owner-only tar under `~/.kiln/tmp`.
-fn temp_tar(home: &Path) -> Result<PathBuf> {
+/// A unique owner-only file under `~/.kiln/tmp`, with the label as a prefix.
+fn temp_path(home: &Path, label: &str) -> Result<(PathBuf, File)> {
     let dir = home.join(".kiln").join("tmp");
     fs::create_dir_all(&dir)?;
     vm::restrict(&dir, 0o700)?;
@@ -147,24 +284,26 @@ fn temp_tar(home: &Path) -> Result<PathBuf> {
         .map(|duration| duration.as_nanos())
         .unwrap_or(0);
     for attempt in 0..100 {
-        let path = dir.join(format!(
-            "compose-{}-{nanos}-{attempt}.tar.gz",
-            std::process::id()
-        ));
+        let path = dir.join(format!("{label}-{}-{nanos}-{attempt}", std::process::id()));
         match OpenOptions::new()
             .write(true)
             .create_new(true)
             .mode(0o600)
             .open(&path)
         {
-            Ok(_) => return Ok(path),
+            Ok(file) => return Ok((path, file)),
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(error) => {
                 return Err(error).with_context(|| format!("Could not create {}", path.display()))
             }
         }
     }
-    bail!("Could not create a temporary archive")
+    bail!("Could not create a temporary file")
+}
+
+/// A unique owner-only tar under `~/.kiln/tmp`.
+fn temp_tar(home: &Path) -> Result<PathBuf> {
+    Ok(temp_path(home, "compose")?.0)
 }
 
 /// Archive `dir` into `dest`, excluding every `.git` directory. The archive is
@@ -248,6 +387,54 @@ fn compose(remote: &str, name: &str, verb: &str) -> Result<String> {
     checked(&mut super::command(true, &args)?).with_context(|| "docker compose")
 }
 
+/// Write rewritten YAML over the guest copy of the Compose file. The user's
+/// file is never touched: the text is spooled through a private temp file.
+fn stage_text(text: &str, remote: &str, name: &str, home: &Path) -> Result<()> {
+    let (path, mut file) = temp_path(home, "compose-yaml")?;
+    let written = (|| -> std::io::Result<()> {
+        file.write_all(text.as_bytes())?;
+        file.flush()
+    })();
+    drop(file);
+    let result = match written {
+        Ok(()) => stage_file(&path, remote, name),
+        Err(error) => Err(error).with_context(|| format!("Could not write {}", path.display())),
+    };
+    let _ = fs::remove_file(&path);
+    result
+}
+
+/// Pull the images an `up` needs before Compose starts anything, so a registry
+/// failure is reported as itself instead of buried in a half-started project.
+/// Missing-only means local and freshly built images are not re-fetched, and
+/// buildable services are skipped. An old Compose without these flags must not
+/// block `up`: the flag error is recognized and the preflight is skipped.
+fn pull(remote: &str, name: &str) -> Result<()> {
+    let remote_file = format!("{remote}/{name}");
+    let args = [
+        "compose",
+        "--project-directory",
+        remote,
+        "-f",
+        remote_file.as_str(),
+        "pull",
+        "--ignore-buildable",
+        "--policy",
+        "missing",
+    ];
+    match checked_tail(&mut super::command(true, &args)?).with_context(|| "docker compose pull") {
+        Ok(_) => Ok(()),
+        Err(error) if unsupported_flag(&format!("{error:#}")) => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+/// Compose rejected one of the preflight flags, not the pull itself.
+fn unsupported_flag(message: &str) -> bool {
+    let message = message.to_ascii_lowercase();
+    message.contains("unknown flag") || message.contains("unknown shorthand flag")
+}
+
 /// Stage the project and run one Compose verb in the guest.
 pub(crate) fn run(file: &str, project: &str, verb: &str) -> Result<String> {
     let project = validate_project(project)?;
@@ -258,12 +445,12 @@ pub(crate) fn run(file: &str, project: &str, verb: &str) -> Result<String> {
         !home.starts_with(&dir),
         "Select the Compose file inside its project directory, not your home directory"
     );
-    check_host_paths(&file)?;
     ensure!(vm::is_running(), "Start the Docker VM first");
     let remote = format!("{REMOTE_ROOT}/{project}");
 
     if verb == "down" {
         // The YAML alone is enough for teardown; the project may be large.
+        // Host paths are irrelevant here, so they are not validated.
         stage_file(&file, &remote, &name)?;
         let result = compose(&remote, &name, verb);
         let cleaned = clean(&remote);
@@ -280,10 +467,31 @@ pub(crate) fn run(file: &str, project: &str, verb: &str) -> Result<String> {
         };
     }
 
+    // Only `up` creates the mounts, so only it stages host paths. Every other
+    // verb gets the project exactly as written.
+    let rewritten = if verb == "up" {
+        let original = fs::read_to_string(&file)
+            .with_context(|| format!("Could not read {}", file.display()))?;
+        let (yaml, shared) = rewrite_mounts(&original, &home)?;
+        check_host_paths(&yaml)?;
+        if shared {
+            share::ensure_mounted()?;
+        }
+        (yaml != original).then_some(yaml)
+    } else {
+        None
+    };
+
     directory_size(&dir, MAX_PROJECT_BYTES)?;
     let tar = temp_tar(&home)?;
     let result = tar_project(&dir, &tar).and_then(|()| {
         stage(&tar, &remote)?;
+        if let Some(yaml) = &rewritten {
+            stage_text(yaml, &remote, &name, &home)?;
+        }
+        if verb == "up" {
+            pull(&remote, &name)?;
+        }
         compose(&remote, &name, verb)
     });
     let _ = fs::remove_file(&tar);
@@ -405,5 +613,89 @@ mod tests {
         // Each call gets a distinct file.
         assert_ne!(temp_tar(&home).unwrap(), tar);
         let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn absolute_bind_mounts_are_staged_and_rewritten() {
+        let home = temp_dir("rewrite-home");
+        let project = home.join("project");
+        fs::create_dir_all(project.join("site")).unwrap();
+        fs::write(project.join("site/index.html"), "hi").unwrap();
+        let source = project.join("site");
+        let source = source.to_str().unwrap();
+        let yaml = format!(
+            "services:\n  web:\n    image: nginx\n    volumes:\n      \
+             - {source}:/site:ro\n      - type: bind\n        source: {source}\n        \
+             target: /more\n      - ./local:/local\n  db:\n    image: postgres\n"
+        );
+        let (rewritten, shared) = rewrite_mounts(&yaml, &home).unwrap();
+        assert!(shared);
+        assert!(!rewritten.contains(source), "{rewritten}");
+        assert_eq!(rewritten.matches("/mnt/kiln/").count(), 2);
+        // Relative mounts, other keys and services outside the block stay put.
+        assert!(rewritten.contains("- ./local:/local"));
+        assert!(rewritten.contains("- type: bind"));
+        assert!(rewritten.contains("  db:\n    image: postgres"));
+
+        // A quoted source keeps its quote style.
+        let quoted = format!("services:\n  web:\n    volumes:\n      - \"{source}:/q\"\n");
+        let (quoted_out, _) = rewrite_mounts(&quoted, &home).unwrap();
+        assert!(!quoted_out.contains(source), "{quoted_out}");
+        assert!(quoted_out.contains("\"/mnt/kiln/"));
+
+        // Compose also accepts a sequence at the same indent as its key.
+        let flush =
+            format!("services:\n  web:\n    volumes:\n    - {source}:/f\n    image: nginx\n");
+        let (flush_out, _) = rewrite_mounts(&flush, &home).unwrap();
+        assert!(!flush_out.contains(source), "{flush_out}");
+        assert!(flush_out.contains("    - /mnt/kiln/"));
+
+        // Rewriting returns a new string; the user's file is never written.
+        let file = home.join("compose.yaml");
+        fs::write(&file, &yaml).unwrap();
+        let text = fs::read_to_string(&file).unwrap();
+        let _ = rewrite_mounts(&text, &home).unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(), yaml);
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn mount_rewrites_use_the_share_rules() {
+        let home = temp_dir("rewrite-reject");
+        let project = home.join("project");
+        let outside = home.join("outside");
+        fs::create_dir_all(&project).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("secret"), "secret").unwrap();
+        fs::create_dir_all(home.join(".kiln")).unwrap();
+        std::os::unix::fs::symlink(outside.join("secret"), project.join("escape")).unwrap();
+
+        let rejected = [
+            // The home directory and its ancestors.
+            home.to_str().unwrap().to_owned(),
+            home.parent().unwrap().to_str().unwrap().to_owned(),
+            // Kiln's own state.
+            home.join(".kiln").to_str().unwrap().to_owned(),
+            // A tree containing a link that escapes it.
+            project.to_str().unwrap().to_owned(),
+            // Nothing to copy.
+            home.join("missing").to_str().unwrap().to_owned(),
+        ];
+        for source in rejected {
+            let yaml = format!("services:\n  web:\n    volumes:\n      - {source}:/data\n");
+            assert!(rewrite_mounts(&yaml, &home).is_err(), "{source}");
+        }
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn a_missing_preflight_flag_is_recognized() {
+        assert!(unsupported_flag(
+            "docker compose pull\nunknown flag: --ignore-buildable"
+        ));
+        assert!(unsupported_flag("unknown shorthand flag: 'p' in -p"));
+        // A real registry error must never be mistaken for a flag problem.
+        assert!(!unsupported_flag("manifest unknown"));
+        assert!(!unsupported_flag("pull access denied for app"));
     }
 }

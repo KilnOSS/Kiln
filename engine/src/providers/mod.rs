@@ -52,6 +52,18 @@ pub(crate) fn error_code(message: &str) -> &'static str {
     if m.contains("timed out") {
         return "timeout";
     }
+    // A registry failure is reported by its own code: the useful sentence is
+    // at the end of a long pull log, and "not-found" would blame the wrong
+    // thing when the image simply could not be fetched.
+    if any(&[
+        "pull access denied",
+        "manifest unknown",
+        "failed to resolve reference",
+        "docker compose pull",
+        "error pulling image",
+    ]) {
+        return "pull-failed";
+    }
     if any(&[
         "no such container",
         "no such image",
@@ -179,6 +191,11 @@ mod tests {
             ("remove data: volume is in use - [abc]", "in-use"),
             ("network dev has active endpoints", "in-use"),
             ("Runtime command timed out after 600 seconds", "timeout"),
+            (
+                "docker compose pull\nError response from daemon: pull access denied for private/app",
+                "pull-failed",
+            ),
+            ("manifest unknown: manifest tagged by \"latest\" is not found", "pull-failed"),
             ("invalid reference format", "invalid"),
             ("something odd happened", "runtime"),
         ] {
