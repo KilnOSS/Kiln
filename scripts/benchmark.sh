@@ -41,6 +41,8 @@
 #   KILN_BENCH_DOCKER_RUNS   timed runs per headline Docker case (default 30)
 #   KILN_BENCH_WARMUP        discarded warmup samples per case (default 3, max 10)
 #   KILN_BENCH_SEED          RNG seed for round order (default: current epoch second)
+#   KILN_BENCH_COMPOSE_RUNS timed Docker Compose cycles, config/up/ps/down
+#                        (default: RUNS)
 #   KILN_BENCH_MOUNT_RUNS    Apple bind-mount runs (default 10)
 #   KILN_BENCH_DOCKER_MOUNT_RUNS  Docker 9p host-share read runs (default:
 #                        DOCKER_RUNS, never fewer than 5)
@@ -62,6 +64,7 @@ RUNS="${KILN_BENCH_RUNS:-10}"
 DOCKER_RUNS="${KILN_BENCH_DOCKER_RUNS:-30}"
 WARMUP="${KILN_BENCH_WARMUP:-3}"
 SEED="${KILN_BENCH_SEED:-$(date +%s)}"
+COMPOSE_RUNS="${KILN_BENCH_COMPOSE_RUNS:-$RUNS}"
 MOUNT_RUNS="${KILN_BENCH_MOUNT_RUNS:-10}"
 DOCKER_MOUNT_RUNS="${KILN_BENCH_DOCKER_MOUNT_RUNS:-$DOCKER_RUNS}"
 MOUNT_MB="${KILN_BENCH_MOUNT_MB:-100}"
@@ -71,6 +74,7 @@ FIXTURE_PREFIX="kiln-check-bench-$(date +%Y%m%d)-$$"
 WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/${FIXTURE_PREFIX}.XXXXXX")"
 REGISTRY="$WORK_DIR/fixtures.txt"
 SHARE_STAGE_REGISTRY="$WORK_DIR/share-stages.txt"
+PROJECT_REGISTRY="$WORK_DIR/compose-projects.txt"
 MOUNT_DIR="$WORK_DIR/mount"
 # The engine multiplexes SSH. The app-path cases reuse one master, but its
 # socket lives here (not in ~/.kiln) so it is removed with this run's fixtures.
@@ -80,6 +84,7 @@ SSH_CONTROL_DIR="$(mktemp -d /tmp/kiln-bench-ssh.XXXXXX)"
 mkdir -p "$MOUNT_DIR"
 : >"$REGISTRY"
 : >"$SHARE_STAGE_REGISTRY"
+: >"$PROJECT_REGISTRY"
 
 # SSH into the Kiln Docker VM exactly the way the engine does, but without a
 # persistent control socket so the harness never leaves state behind. Only
@@ -166,6 +171,18 @@ cleanup() {
       rm -rf -- "$HOME/.kiln/shares/$id"
     done <"$SHARE_STAGE_REGISTRY"
   fi
+  if [[ -s "$PROJECT_REGISTRY" ]]; then
+    while IFS= read -r project; do
+      # Exact project name only: `down` removes just that project's resources.
+      [[ "$project" =~ ^kiln-check-bench-[0-9]{8}-[0-9]+-compose$ ]] || continue
+      if docker_vm_ready; then
+        kiln_ssh 8 "sudo -n docker compose -p '$project' down --volumes --remove-orphans" >/dev/null 2>&1
+        kiln_ssh 4 "rm -rf -- '/tmp/$project'" >/dev/null 2>&1
+      else
+        echo "warning: Kiln Docker VM unreachable; left compose project $project" >&2
+      fi
+    done <"$PROJECT_REGISTRY"
+  fi
   close_ssh_master
   rm -rf -- "$SSH_CONTROL_DIR"
   rm -rf -- "$WORK_DIR"
@@ -233,8 +250,43 @@ read -r n rss cpu <<<"$(sum_ps '/Kiln.app/Contents/MacOS/Kiln')"
 printf 'Kiln app UI:         n=%s RSS=%s MiB CPU=%s%%  (desktop UI, if open)\n' "$n" "$((rss / 1024))" "$cpu"
 echo
 
-export PREFIX="$FIXTURE_PREFIX" RUNS DOCKER_RUNS WARMUP SEED MOUNT_RUNS DOCKER_MOUNT_RUNS MOUNT_MB
-export CONTAINER DOCKER ENGINE MOUNT_DIR REGISTRY
+# Idle check: the app spawns the engine per request, so with no action in
+# flight there must be no kiln-engine process. A warning (not a failure) is
+# used because another session may legitimately be running an action.
+read -r n rss cpu <<<"$(sum_ps kiln-engine)"
+if [[ "$n" -eq 0 ]]; then
+  echo "Kiln engine idle check: PASS (0 kiln-engine processes, no action running)"
+else
+  echo "Kiln engine idle check: WARN ($n kiln-engine process(es); an action may be running)" >&2
+fi
+
+# Apple container count sanity check (read-only): the JSON inventory must
+# parse, every entry must carry an id, and the ids must be unique.
+apple_check="$(
+  printf '%s' "$("$CONTAINER" ls -a --format json 2>/dev/null)" |
+  python3 -c '
+import json, sys
+try:
+    items = json.load(sys.stdin)
+    ids = [item["configuration"]["id"] for item in items]
+except Exception as exc:
+    print(f"unparsable: {exc}")
+else:
+    if len(ids) != len(set(ids)):
+        print(f"mismatch: {len(ids)} entries but {len(set(ids))} unique ids")
+    else:
+        print(f"PASS ({len(ids)} containers, unique ids)")
+' 2>/dev/null || echo unparsable
+)"
+if [[ "$apple_check" == PASS* ]]; then
+  echo "Apple container count check: $apple_check"
+else
+  echo "Apple container count check: WARN ($apple_check)" >&2
+fi
+echo
+
+export PREFIX="$FIXTURE_PREFIX" RUNS DOCKER_RUNS WARMUP SEED MOUNT_RUNS DOCKER_MOUNT_RUNS MOUNT_MB COMPOSE_RUNS
+export CONTAINER DOCKER ENGINE MOUNT_DIR REGISTRY PROJECT_REGISTRY
 export DOCKER_VM DOCKER_VM_REASON KILN_HOME SHARE_STAGE_REGISTRY CONTROL_DIR="$SSH_CONTROL_DIR"
 
 python3 - <<'PY'
@@ -255,6 +307,7 @@ RUNS = max(1, int(os.environ["RUNS"]))
 DOCKER_RUNS = max(1, int(os.environ["DOCKER_RUNS"]))
 WARMUP = max(0, min(10, int(os.environ["WARMUP"])))
 SEED = int(os.environ["SEED"])
+COMPOSE_RUNS = max(1, int(os.environ["COMPOSE_RUNS"]))
 MOUNT_RUNS = max(1, int(os.environ["MOUNT_RUNS"]))
 DOCKER_MOUNT_RUNS = max(1, int(os.environ["DOCKER_MOUNT_RUNS"]))
 MOUNT_MB = int(os.environ["MOUNT_MB"])
@@ -267,6 +320,7 @@ DOCKER_VM = os.environ["DOCKER_VM"] == "1"
 DOCKER_VM_REASON = os.environ["DOCKER_VM_REASON"]
 KILN_HOME = os.environ["KILN_HOME"]
 SHARE_STAGE_REGISTRY = os.environ["SHARE_STAGE_REGISTRY"]
+PROJECT_REGISTRY = os.environ["PROJECT_REGISTRY"]
 ALPINE = "alpine:3.22"
 NGINX = "nginx:alpine"
 DEVNULL = subprocess.DEVNULL
@@ -1067,11 +1121,11 @@ dd_script = (
 mount_medians = {}
 
 
-def mount_summary(values, attempts):
+def mount_summary(values, attempts, unit="MB/s"):
     failures = attempts - len(values)
     counts = f"n={len(values)}/{attempts} fail={failures}"
     if not values:
-        return (f"{counts} absolute MB/s suppressed: {gate_text()}"
+        return (f"{counts} absolute {unit} suppressed: {gate_text()}"
                 if ABSOLUTE_GATE else counts)
     median = statistics.median(values)
     if len(values) >= 2:
@@ -1080,7 +1134,7 @@ def mount_summary(values, attempts):
     else:
         spread = "IQR=n/a"
     if ABSOLUTE_GATE:
-        return f"{counts} absolute MB/s suppressed: {gate_text()}"
+        return f"{counts} absolute {unit} suppressed: {gate_text()}"
     return (f"{counts} median={median:.2f} "
             f"{spread} min={min(values):.2f} max={max(values):.2f}")
 
@@ -1218,6 +1272,109 @@ print("  Not comparable (C2): Apple shared dir vs Docker read-only 9p host share
 print("  are different mechanisms, and OrbStack's VirtioFS numbers are not")
 print("  measured here (read-only policy). dd read may be page cache and the")
 print("  write rate excludes durability.")
+print()
+
+# --- Docker Compose project startup --------------------------------------
+# One tiny disposable project: a single alpine service with a relative bind
+# mount (./data:/data). config, up -d, ps and down are timed separately;
+# warmup cycles are discarded and each phase reports n/attempted, failures,
+# median and IQR. The project name is recorded in PROJECT_REGISTRY so the
+# shell trap removes exactly that project and its guest directory.
+print(f"== Docker Compose startup (one alpine service, relative bind mount; "
+      f"warmups discarded; ms) ==")
+compose_project = f"{PREFIX}-compose"
+compose_dir = f"/tmp/{compose_project}"
+compose_file = f"{compose_dir}/compose.yml"
+compose_yaml = (
+    "services:\n"
+    "  app:\n"
+    f"    image: {ALPINE}\n"
+    "    command: [\"sleep\", \"600\"]\n"
+    "    volumes:\n"
+    "      - ./data:/data\n"
+)
+
+
+def compose_remote(args):
+    return " ".join(shlex.quote(part) for part in
+                    ["sudo", "-n", "docker", "compose", "-p", compose_project,
+                     "-f", compose_file] + list(args))
+
+
+def timed_compose(args, timeout=180):
+    start = time.perf_counter()
+    try:
+        rc = guest_warm(compose_remote(args), timeout=timeout).returncode
+    except subprocess.TimeoutExpired:
+        return (time.perf_counter() - start) * 1000.0, 124
+    except Exception:
+        return (time.perf_counter() - start) * 1000.0, 1
+    return (time.perf_counter() - start) * 1000.0, rc
+
+
+compose_ok = False
+compose_reason = ""
+if not docker_ok:
+    compose_reason = docker_reason
+elif not docker_has_image(ALPINE):
+    compose_reason = f"{ALPINE} not present in the Kiln Docker VM; never pulled"
+else:
+    try:
+        compose_probe = docker_cmd(["compose", "version"], timeout=30)
+        compose_ok = compose_probe.returncode == 0
+    except Exception as exc:
+        compose_reason = f"docker compose probe failed: {exc!r}"
+    if not compose_ok and not compose_reason:
+        compose_reason = "docker compose is not available in the Kiln Docker VM"
+
+if compose_ok:
+    # Register before setup so a partial fixture is still cleaned up.
+    with open(PROJECT_REGISTRY, "a", encoding="utf-8") as fh:
+        fh.write(compose_project + "\n")
+    setup_script = (
+        f"mkdir -p {shlex.quote(compose_dir + '/data')} && "
+        f"cat > {shlex.quote(compose_file)} <<'KILN_COMPOSE_EOF'\n"
+        f"{compose_yaml}KILN_COMPOSE_EOF")
+    try:
+        setup_ok = guest(setup_script, timeout=30).returncode == 0
+    except Exception:
+        setup_ok = False
+    if not setup_ok:
+        print(f"  {'compose fixture':<58} skipped: could not write the project in the VM")
+    else:
+        phases = [
+            ("config", ["config"]),
+            ("up", ["up", "-d"]),
+            ("ps", ["ps"]),
+            ("down", ["down", "--volumes", "--remove-orphans"]),
+        ]
+        values = {name: [] for name, _ in phases}
+        attempts = {name: 0 for name, _ in phases}
+        for index in range(WARMUP + COMPOSE_RUNS):
+            try:
+                guest_warm("true", timeout=10)
+            except Exception:
+                pass
+            # Start clean: a failed down must not poison the next cycle.
+            try:
+                guest_warm(compose_remote(["down", "--volumes", "--remove-orphans"]),
+                           timeout=120)
+            except Exception:
+                pass
+            for name, args in phases:
+                ms, rc = timed_compose(args)
+                if index < WARMUP:
+                    continue
+                attempts[name] += 1
+                if rc == 0:
+                    values[name].append(ms)
+        for name, _ in phases:
+            print(f"  {'docker compose ' + name:<58} "
+                  f"{mount_summary(values[name], attempts[name], unit='ms')}")
+        print(f"  project: {compose_project} (removed by the cleanup trap)")
+else:
+    for name in ["config", "up", "ps", "down"]:
+        print(f"  {'docker compose ' + name:<58} skipped: {compose_reason}")
 print()
 
 print_snapshot("after", host_snapshot())

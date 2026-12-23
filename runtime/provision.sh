@@ -69,6 +69,11 @@ apt:
     Acquire::https::Timeout "30";
     Acquire::http::Pipeline-Depth "0";
 package_update: true
+# Install only what the guest cannot boot without: docker.io (daemon, CLI,
+# containerd, runc) and docker-compose-v2 for Compose files. sshd comes from the
+# base cloud image and 9p from the kernel, so neither needs a package here.
+# Base-image extras (lxd-installer, ubuntu-fan, multipath-tools) are purged in
+# runcmd once Docker is up; the reasons each is safe to drop are there.
 packages: [docker.io, docker-compose-v2]
 # Stop services this guest never uses before they start. Masking is
 # idempotent, `--now` also stops anything already running, and `|| true`
@@ -214,6 +219,31 @@ runcmd:
       if ! update-initramfs -u -k all; then
         rm -f "$conf"
       fi
+    fi
+  # Drop base-image packages this guest never uses. They are already masked in
+  # bootcmd, so removing them only reclaims disk and apt/update bandwidth, and
+  # Docker, Compose, sshd and 9p do not link against any of them:
+  # - lxd-installer: a shim that installs LXD from snap on first use. Kiln runs
+  #   Docker, never LXD, so the shim and its snap seed have no consumer.
+  # - ubuntu-fan: the Fan network overlay for routing across many hosts. The
+  #   guest has one virtio NIC on a private, host-forwarded QEMU network.
+  # - multipath-tools: multipathd and iSCSI/SAN path failover. The guest has a
+  #   single virtio disk, so a device never has more than one path.
+  # Runs after the initramfs step so any rebuild the removal triggers already
+  # uses MODULES=dep. No --auto-remove: dependencies are left to apt, and this
+  # never touches /var/lib/docker or user files. A missing package or a busy
+  # dpkg must never fail provisioning.
+  - |
+    set -eu
+    victims=
+    for pkg in lxd-installer ubuntu-fan multipath-tools; do
+      if dpkg -s "$pkg" >/dev/null 2>&1; then
+        victims="$victims $pkg"
+      fi
+    done
+    if [ -n "$victims" ]; then
+      # Unquoted $victims is intended: fixed package-name literals, one per word.
+      DEBIAN_FRONTEND=noninteractive apt-get -y -q purge $victims >/dev/null 2>&1 || true
     fi
   # Mount the read-only 9p export of ~/.kiln/shares. The device is fixed at VM
   # boot, so a guest that was created before sharing existed simply skips it;
