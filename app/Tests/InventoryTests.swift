@@ -511,6 +511,21 @@ final class Payload {}
             preconditionFailure("multibyte reply should decode: \(error)")
         }
 
+        // Provider status is classified from the last reply only: no probe,
+        // no polling, and a stopped VM is separated from an SSH failure by the
+        // engine's own wording.
+        precondition(ProviderStatus(runtime: .docker, reply: nil) == .checking)
+        precondition(ProviderStatus(runtime: .docker, reply: Reply(items: [])) == .connected)
+        precondition(ProviderStatus(runtime: .docker, reply: Reply(error: "Start the Docker VM first")) == .vmStopped)
+        precondition(ProviderStatus(runtime: .docker, reply: Reply(error: "QMP is unavailable")) == .vmStopped)
+        precondition(
+            ProviderStatus(runtime: .docker,
+                           reply: Reply(error: "ssh: connect to host 127.0.0.1 port 55229: Connection refused"))
+                == .sshRefused)
+        precondition(ProviderStatus(runtime: .docker, reply: Reply(error: "Permission denied (publickey).")) == .sshRefused)
+        precondition(ProviderStatus(runtime: .apple, reply: Reply(error: "container: command not found")) == .failed)
+        precondition(ProviderStatus(runtime: .apple, reply: Reply(error: "Start the Docker VM first")) == .failed)
+
         guard CommandLine.arguments.contains("--apple") else { return }
         for cached in [false, true] {
             cache.invalidate(.apple)

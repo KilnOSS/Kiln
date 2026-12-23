@@ -10,9 +10,13 @@ struct Sidebar: View {
 
     var body: some View {
         // Status is read twice below (dot color and label); derive it once.
-        let hasItems = snapshot?.items != nil
-        let statusText = snapshot == nil ? "Checking…" : hasItems ? "Connected" : "Unavailable"
-        let statusColor: Color = hasItems ? .green : .orange
+        // It comes only from the last reply, so there is no polling.
+        let status = ProviderStatus(runtime: runtime, reply: snapshot)
+        let statusColor: Color = switch status {
+        case .connected: .green
+        case .checking: .gray
+        case .vmStopped, .sshRefused, .failed: .orange
+        }
         List(selection: $resource) {
             Section("Workspace") {
                 ForEach(Resource.allCases) { page in
@@ -29,8 +33,9 @@ struct Sidebar: View {
                 HStack {
                     Circle().fill(statusColor).frame(width: 7, height: 7)
                         .accessibilityHidden(true)
-                    Text(statusText)
+                    Text(status.title)
                         .font(.callout).foregroundStyle(.secondary)
+                        .accessibilityLabel("Provider status: \(status.title)")
                     Spacer()
                     Menu {
                         Button("Storage usage") { onStorage() }

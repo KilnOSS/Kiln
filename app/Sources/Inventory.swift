@@ -289,6 +289,51 @@ enum Runtime: String, CaseIterable, Identifiable {
     var title: String { self == .apple ? "Apple Container" : "Kiln Docker VM" }
 }
 
+/// A compact reading of the last inventory reply. It is derived only from text
+/// the engine already returned, so showing it never probes the runtime, polls,
+/// or wakes the VM.
+enum ProviderStatus: Equatable {
+    case checking
+    case connected
+    /// The engine explicitly reported that the Docker VM is not running.
+    case vmStopped
+    /// SSH (the transport into the VM) could not connect or authenticate.
+    case sshRefused
+    case failed
+
+    var title: String {
+        switch self {
+        case .checking: "Checking…"
+        case .connected: "Connected"
+        case .vmStopped: "VM stopped"
+        case .sshRefused: "SSH refused"
+        case .failed: "Unavailable"
+        }
+    }
+
+    init(runtime: Runtime, reply: Reply?) {
+        guard let reply else { self = .checking; return }
+        if reply.items != nil { self = .connected; return }
+        let error = (reply.error ?? "").lowercased()
+        guard !error.isEmpty, runtime == .docker else { self = .failed; return }
+        // "Start the Docker VM first" and QMP failures are the engine saying
+        // the VM itself is down. Everything else that mentions SSH is a
+        // transport failure (refused port, host key, or credentials); a
+        // stopped VM and a stopped sshd both surface as "Connection refused",
+        // so only the explicit VM wording can separate them.
+        if error.contains("start the docker vm") || error.contains("qmp is unavailable")
+            || error.contains("vm is not running") {
+            self = .vmStopped
+        } else if error.contains("ssh") || error.contains("connection refused")
+            || error.contains("permission denied") || error.contains("host key")
+            || error.contains("authentication") || error.contains("connection closed") {
+            self = .sshRefused
+        } else {
+            self = .failed
+        }
+    }
+}
+
 enum Resource: String, CaseIterable, Identifiable {
     case containers, images, volumes, networks
     var id: Self { self }

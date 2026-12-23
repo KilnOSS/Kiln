@@ -89,7 +89,7 @@ Select **Kiln Docker VM → Start runtime**. The first boot downloads an Ubuntu 
 - Boot progress in `~/.kiln/boot.log`.
 - Stop the VM from the power menu when finished.
 
-Compose accepts trusted, standalone YAML over stdin. Relative paths resolve inside the guest. Local build contexts, local bind mounts and automatic guest-to-Mac port forwarding are not implemented yet.
+Compose accepts trusted, standalone YAML over stdin. Relative paths resolve inside the guest. Published TCP ports are forwarded to loopback; local build contexts and local bind mounts are not implemented yet.
 
 Both providers keep separate storage. Switching providers does not stop either one.
 
@@ -124,13 +124,13 @@ Measurements and known costs are in [docs/PERFORMANCE.md](docs/PERFORMANCE.md).
 ## Current limitations
 
 - No full interactive terminal/PTY; commands are one-shot.
-- No Docker API socket, Kubernetes, remote hosts or automatic port forwarding for the Docker VM.
+- No Docker API socket, Kubernetes, remote hosts, or file sharing into the Docker VM.
 - No file sharing into the Docker guest.
 - The app is ad hoc signed and not notarized.
 
 ## Roadmap
 
-Short term: streamed logs, PTY shells, Docker port forwarding, file sharing, VM recovery, richer errors and safe reclamation. Longer term: image builds and registries, Dev Containers, snapshots, resource controls, Kubernetes, and opt-in remote hosts. See [docs/COMPARISON.md](docs/COMPARISON.md).
+Short term: streamed logs, PTY shells, file sharing, VM recovery, richer errors and safe reclamation. Longer term: image builds and registries, Dev Containers, snapshots, resource controls, Kubernetes, and opt-in remote hosts. See [docs/COMPARISON.md](docs/COMPARISON.md).
 
 ### Windows (future)
 

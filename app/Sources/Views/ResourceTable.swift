@@ -38,7 +38,36 @@ struct ResourceTable<RowMenu: View, ContextMenu: View>: View {
                 }
             }
             TableColumn(sourceTitle, value: \.source)
-            TableColumn(detailTitle, value: \.detail)
+            TableColumn(detailTitle, value: \.detail) { row in
+                if isContainers {
+                    // Both providers fill `detail` with their published-port
+                    // text. Apple also reports loopback host ports, which
+                    // become clickable; Docker rows keep the plain text.
+                    VStack(alignment: .leading, spacing: 2) {
+                        if !row.detail.isEmpty {
+                            Text(row.detail)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                                .help(row.detail)
+                                .accessibilityLabel("Address or published ports: \(row.detail)")
+                        }
+                        if !row.portLinks.isEmpty {
+                            HStack(spacing: 8) {
+                                ForEach(row.portLinks) { link in
+                                    Link(destination: link.url) {
+                                        Label("localhost:\(link.port)", systemImage: "arrow.up.forward.square")
+                                            .font(.caption)
+                                    }
+                                    .help("Open http://127.0.0.1:\(link.port)")
+                                    .accessibilityLabel("Open localhost port \(link.port)")
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    Text(row.detail)
+                }
+            }
             TableColumn("Actions") { row in
                 if row.isPending {
                     // Scoped progress: only the affected row shows it.

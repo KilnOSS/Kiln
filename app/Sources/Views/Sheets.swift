@@ -91,10 +91,14 @@ struct RunSheet: View {
                         TextField("Local TCP port", text: $port, prompt: Text("8080:80 (optional)"))
                     }
                 } else {
+                    // Docker has no per-container presets: the guest's own
+                    // defaults (set in vm.json) apply, so only the published
+                    // port is configurable here.
                     Section("Network") {
-                        TextField("Local TCP port", text: $port, prompt: Text("8080:80 (optional)"))
-                        Text("Publishes the port from the Kiln Docker VM to this Mac.")
+                        TextField("Published port", text: $port, prompt: Text("8080:80 (optional)"))
+                        Text("Forwards a guest port to 127.0.0.1 on this Mac, so http://127.0.0.1:8080 reaches the container. CPU and memory use the VM's guest defaults.")
                             .font(.caption).foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                 }
                 Section {
