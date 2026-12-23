@@ -8,8 +8,8 @@ use crate::providers::apple::{
     stats_line, stop_time,
 };
 use crate::providers::{
-    apple_compose, build, command, compose, forward, k8s, machine, remove_command, share, socket,
-    vm,
+    apple_compose, build, command, compose, ensure_context, forward, k8s, machine, remove_command,
+    share, socket, vm,
 };
 use anyhow::{bail, ensure, Context, Result};
 use serde_json::{json, Value};
@@ -116,6 +116,8 @@ fn run(args: &[String]) -> Result<Outcome> {
         "socket" if d => socket::start()?,
         "socket-stop" if d => socket::stop()?,
         "socket" | "socket-stop" => bail!("The Docker API socket is only available with Docker"),
+        "context" if d => ensure_context(&vm::root()?)?,
+        "context" => bail!("Docker contexts are only available with the Docker provider"),
         // Kubernetes is opt-in and Docker-only. The Apple runtime has no guest
         // to install k3s into, so it says so instead of pretending.
         "k8s-status" | "k8s-enable" | "k8s-start" | "k8s-stop" | "k8s-disable"

@@ -1,5 +1,7 @@
 use anyhow::{bail, ensure, Result};
-use std::process::Command;
+use std::{path::Path, process::Command};
+
+use crate::engine::output::checked;
 
 pub(crate) mod apple;
 pub(crate) mod apple_compose;
@@ -11,6 +13,34 @@ pub(crate) mod machine;
 pub(crate) mod share;
 pub(crate) mod socket;
 pub(crate) mod vm;
+
+/// Docker endpoint for Kiln's own API socket.
+pub(crate) fn context_endpoint(home: &Path) -> String {
+    format!("unix://{}", home.join("docker.sock").display())
+}
+
+/// Create the opt-in `kiln` Docker context when it is missing. The active
+/// context is never changed and no config file is edited directly.
+pub(crate) fn ensure_context(home: &Path) -> Result<String> {
+    let endpoint = context_endpoint(home);
+    let inspect = Command::new("docker")
+        .args(["context", "inspect", "kiln"])
+        .output();
+    if matches!(inspect, Ok(out) if out.status.success()) {
+        return Ok(format!("Docker context 'kiln' already exists ({endpoint})"));
+    }
+    let docker_host = format!("host={endpoint}");
+    checked(Command::new("docker").args([
+        "context",
+        "create",
+        "kiln",
+        "--description",
+        "Kiln Docker VM",
+        "--docker",
+        &docker_host,
+    ]))?;
+    Ok("Created Docker context 'kiln'. Try: docker --context kiln ps".to_owned())
+}
 
 /// Append `s` to `out` as one POSIX shell word. Each embedded single quote
 /// closes the word, splices an escaped quote, and reopens it.
@@ -211,6 +241,14 @@ pub(crate) fn remove_command<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn context_endpoint_is_a_unix_socket() {
+        assert_eq!(
+            context_endpoint(std::path::Path::new("/Users/x/.kiln")),
+            "unix:///Users/x/.kiln/docker.sock"
+        );
+    }
 
     #[test]
     fn removal_commands() {
