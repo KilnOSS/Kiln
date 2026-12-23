@@ -134,11 +134,16 @@ runcmd:
   # Mount the read-only 9p export of ~/.kiln/shares. The device is fixed at VM
   # boot, so a guest that was created before sharing existed simply skips it;
   # the engine mounts it on demand or asks for a restart.
+  #
+  # Every staged path is immutable: it is published only when complete, named
+  # after its content, never rewritten, and a source change creates a new path.
+  # Caching can therefore never serve stale data for a path, so the faster
+  # cache=fscache is used instead of cache=none.
   - |
     set -eu
-    install -d -m 0755 /mnt/kiln
     if ! grep -qs ' /mnt/kiln ' /proc/mounts; then
-      mount -t 9p -o trans=virtio,version=9p2000.L,ro,cache=none,msize=1048576,access=any kiln /mnt/kiln || true
+      install -d -m 0755 /mnt/kiln
+      mount -t 9p -o trans=virtio,version=9p2000.L,ro,cache=fscache,msize=1048576,access=any kiln /mnt/kiln || true
     fi
   - [touch, /var/lib/kiln-ready]
 CLOUD
