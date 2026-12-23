@@ -77,6 +77,32 @@ pub(crate) fn command(docker: bool, args: &[&str]) -> Result<Command> {
     }
 }
 
+/// Like [`command`] for Docker, but first ensures the 9p share is mounted in
+/// the same SSH session, so a run with a bind mount pays one round trip
+/// instead of two. The mount script is fixed text with no single quotes, so
+/// wrapping it in `sh -c '...'` is exact.
+pub(crate) fn command_mounted(args: &[&str]) -> Result<Command> {
+    ensure!(vm::is_running(), "Start the Docker VM first");
+    let mut c = vm::ssh()?;
+    let prefix = vm::docker_prefix();
+    let mut remote = String::with_capacity(
+        share::MOUNT_SCRIPT.len()
+            + prefix.len()
+            + args.iter().map(|a| a.len() + 3).sum::<usize>()
+            + 16,
+    );
+    remote.push_str("sudo -n sh -c '");
+    remote.push_str(share::MOUNT_SCRIPT);
+    remote.push_str("' && ");
+    remote.push_str(prefix);
+    for arg in args {
+        remote.push(' ');
+        push_quoted(&mut remote, arg);
+    }
+    c.arg(remote);
+    Ok(c)
+}
+
 /// The remote command for an interactive Docker shell, with the guest Docker
 /// prefix already resolved by the caller.
 ///

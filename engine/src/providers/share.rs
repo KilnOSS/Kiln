@@ -32,7 +32,7 @@ pub(crate) const GUEST_ROOT: &str = "/mnt/kiln";
 /// `cache=fscache` lets the guest keep that data across reads; it measured far
 /// faster than `cache=mmap` on repeated 100 MiB reads. `ro` keeps the guest from
 /// writing even if the fsdev flag were ever wrong.
-const MOUNT_SCRIPT: &str = "set -e; if ! grep -qs \" /mnt/kiln \" /proc/mounts; then \
+pub(crate) const MOUNT_SCRIPT: &str = "set -e; if ! grep -qs \" /mnt/kiln \" /proc/mounts; then \
 install -d -m 0755 /mnt/kiln; \
 mount -t 9p -o trans=virtio,version=9p2000.L,ro,cache=fscache,msize=1048576,access=any kiln /mnt/kiln; \
 fi";
