@@ -35,6 +35,8 @@ Kiln does not use the host Docker CLI, a global Docker context, Docker Desktop o
 - Detached run with optional resource presets, TCP publication, networks, volumes and a shared folder.
 - Safe removal with an explicit confirmation (keyboard delete included).
 - Docker Compose project workflows, including config, build, pull, logs, up and down on the Docker VM; Apple Container supports its config/up/ps/stop/down subset.
+- Docker storage reclamation for unused containers, networks, images and volumes, plus a separate build-cache prune.
+- Opt-in Kiln Docker context creation for `docker --context kiln` workflows.
 - Storage usage summary and image pulling.
 - A native menu-bar extra with on-demand status and quick actions, plus a Settings window (⌘,) for Docker VM CPU and memory.
 - A Kiln-owned Docker API socket at `~/.kiln/docker.sock` (owner-only permissions), so real Docker tooling can connect with `DOCKER_HOST=unix://$HOME/.kiln/docker.sock`.

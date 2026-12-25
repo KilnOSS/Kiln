@@ -7,6 +7,7 @@ struct Sidebar: View {
     let onStorage: () -> Void
     let onSocket: () -> Void
     let onSocketStop: () -> Void
+    let onCreateDockerContext: () -> Void
     let onGuestShell: () -> Void
     let onTrim: () -> Void
     let onCleanShares: () -> Void
@@ -57,6 +58,7 @@ struct Sidebar: View {
                             Divider()
                             Button("Start Docker socket") { onSocket() }
                             Button("Stop Docker socket") { onSocketStop() }
+                            Button("Create Docker context") { onCreateDockerContext() }
                             Button("Open guest shell") { onGuestShell() }
                             Button("Trim disk") { onTrim() }
                             Button("Clean share cache") { onCleanShares() }

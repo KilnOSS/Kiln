@@ -192,6 +192,7 @@ struct Workspace: View {
                 onStorage: { showStorage = true },
                 onSocket: { act("Docker socket", ["socket"]) },
                 onSocketStop: { act("Stop Docker socket", ["socket-stop"]) },
+                onCreateDockerContext: { act("Docker context", ["context"]) },
                 onGuestShell: { guestShellShown = true },
                 onTrim: { act("Trim disk", ["trim"]) },
                 onCleanShares: { act("Clean share cache", ["clean-shares"]) },

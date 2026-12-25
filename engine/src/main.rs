@@ -466,6 +466,21 @@ fn run(args: &[String]) -> Result<Outcome> {
             checked(&mut cmd)?
         }
         "trim" => bail!("Disk reclamation is only available with the Kiln Docker VM"),
+        // Reclaim unused Docker resources. `--volumes` is opt-in at the engine
+        // boundary and the UI gates this behind an explicit destructive
+        // confirmation, so a volume is never pruned by a routine refresh.
+        "prune" if d => {
+            ensure!(rest.is_empty(), "Docker prune takes no arguments");
+            call("system prune", &["system", "prune", "-af", "--volumes"])?
+        }
+        "prune" => bail!("Docker resource pruning is only available with the Kiln Docker VM"),
+        "prune-build-cache" if d => {
+            ensure!(rest.is_empty(), "Docker build-cache prune takes no arguments");
+            call("builder prune", &["builder", "prune", "-af"])?
+        }
+        "prune-build-cache" => {
+            bail!("Docker build-cache pruning is only available with the Kiln Docker VM")
+        }
         // Drop staged bind-mount caches. Content-addressed, so the next mount
         // re-stages on demand; nothing running is affected.
         "clean-shares" if d => {

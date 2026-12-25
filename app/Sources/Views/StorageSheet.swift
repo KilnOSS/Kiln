@@ -2,9 +2,8 @@ import AppKit
 import SwiftUI
 import Foundation
 
-/// Native storage breakdown for `disk json`. Read-only: reclaiming space is a
-/// destructive flow that needs explicit confirmation, so this sheet reports
-/// usage and never prunes.
+/// Native storage breakdown for `disk` and `disk json`. Docker reclaim actions
+/// are destructive flows that require explicit confirmation.
 @MainActor
 struct StorageSheet: View {
     let runtime: Runtime
@@ -20,6 +19,9 @@ struct StorageSheet: View {
 
     @State private var phase: Phase = .loading
     @State private var reload = UUID()
+    @State private var confirmPrune = false
+    @State private var confirmBuildCache = false
+    @State private var pruning = false
     /// Largest resources first is the useful default; any column with a sort
     /// value becomes clickable in the table header.
     @State private var sortOrder = [KeyPathComparator(\Item.sortSize, order: .reverse)]
@@ -34,6 +36,26 @@ struct StorageSheet: View {
         .padding(20)
         .frame(width: 700, height: 480)
         .task(id: reload) { await load() }
+        .confirmationDialog(
+            "Prune unused Docker resources?",
+            isPresented: $confirmPrune,
+            titleVisibility: .visible
+        ) {
+            Button("Prune Resources", role: .destructive) { prune("prune") }
+        } message: {
+            Text("This removes stopped containers, unused networks, unused images and unused volumes.")
+        }
+        .confirmationDialog(
+            "Prune Docker build cache?",
+            isPresented: $confirmBuildCache,
+            titleVisibility: .visible
+        ) {
+            Button("Prune Build Cache", role: .destructive) {
+                prune("prune-build-cache")
+            }
+        } message: {
+            Text("This removes Docker build cache entries. Running builds are not affected.")
+        }
     }
 
     private var header: some View {
@@ -191,6 +213,13 @@ struct StorageSheet: View {
                 .disabled(copyableSummary == nil)
                 .help("Copy the storage summary to the clipboard")
                 .accessibilityLabel("Copy storage summary")
+            if runtime == .docker {
+                Menu("Prune", systemImage: "trash") {
+                    Button("Unused Resources…", role: .destructive) { confirmPrune = true }
+                    Button("Build Cache…", role: .destructive) { confirmBuildCache = true }
+                }
+                .disabled(pruning)
+            }
             Spacer()
             Button("Done") { isPresented = false }
                 .buttonStyle(.borderedProminent)
@@ -233,6 +262,24 @@ struct StorageSheet: View {
         let pasteboard = NSPasteboard.general
         pasteboard.clearContents()
         pasteboard.setString(text, forType: .string)
+    }
+
+    private func prune(_ action: String) {
+        guard !pruning else { return }
+        pruning = true
+        Task {
+            let reply = await Reply.request(
+                runtime,
+                [action],
+                timeout: Reply.actionTimeout
+            )
+            pruning = false
+            if let error = reply.error {
+                phase = .failed(error)
+            } else {
+                reload = UUID()
+            }
+        }
     }
 
     private func symbol(for key: String) -> String {
