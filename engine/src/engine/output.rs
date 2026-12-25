@@ -62,7 +62,11 @@ impl Sink {
         }
         let overflow = (self.kept.len() + chunk.len()).saturating_sub(self.cap);
         if overflow > 0 {
-            self.kept.drain(..overflow);
+            // Move the surviving tail in place instead of Vec::drain shifting
+            // the whole buffer once per 16 KiB pipe read.
+            let len = self.kept.len();
+            self.kept.copy_within(overflow..len, 0);
+            self.kept.truncate(len - overflow);
             self.truncated = true;
         }
         self.kept.extend_from_slice(chunk);

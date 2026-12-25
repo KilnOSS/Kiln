@@ -86,14 +86,17 @@ private final class PTYReader: @unchecked Sendable {
         }
         buffer.append(data)
         var lines: [Data] = []
-        while let index = buffer.firstIndex(of: 0x0A) {
-            let line = Data(buffer.prefix(upTo: index))
-            buffer.removeSubrange(buffer.startIndex...index)
-            if skipping {
+        var start = buffer.startIndex
+        while let index = buffer[start...].firstIndex(of: 0x0A) {
+            if !skipping {
+                lines.append(Data(buffer[start..<index]))
+            } else {
                 skipping = false
-                continue
             }
-            lines.append(line)
+            start = buffer.index(after: index)
+        }
+        if start > buffer.startIndex {
+            buffer.removeSubrange(buffer.startIndex..<start)
         }
         if buffer.count > PTYProtocol.maxLine {
             buffer.removeAll(keepingCapacity: true)

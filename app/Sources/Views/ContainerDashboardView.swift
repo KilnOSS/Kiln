@@ -59,8 +59,8 @@ struct ContainerDashboard: View {
                     error = failure
                 } else if let output = reply.output,
                           let parsed = ContainerDashboardStats.parse(output) {
-                    stats = parsed
-                    error = nil
+                    if stats != parsed { stats = parsed }
+                    if error != nil { error = nil }
                 } else {
                     error = "The runtime returned an unsupported metrics response."
                 }
