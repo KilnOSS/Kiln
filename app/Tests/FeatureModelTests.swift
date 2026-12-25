@@ -10,6 +10,9 @@ struct FeatureModelTests {
         checkpointControlsFollowContainerState()
         try kubernetesStatusDrivesAvailableActions()
         kubernetesForwardDefaultsAndLogFiltering()
+        openPortScannerParsesListeningEndpoints()
+        containerDashboardParsesMetricsAndRuntimeDetails()
+        containerBatchActionsValidateWholeSelection()
         print("Feature model tests passed")
     }
 
@@ -125,5 +128,95 @@ struct FeatureModelTests {
               "match count follows the same filter")
         check(K8sLogText.filtered(logs, query: "") == logs,
               "an empty query leaves the bounded log text unchanged")
+    }
+
+    static func openPortScannerParsesListeningEndpoints() {
+        let output = """
+        p100
+        cnode
+        f20
+        PTCP
+        n127.0.0.1:3000
+        f21
+        PTCP
+        n127.0.0.1:3000
+        p200
+        cDNS Service
+        f8
+        PUDP
+        n[::1]:5353->8.8.8.8:53
+        p300
+        cinvalid
+        PTCP
+        n*:0
+        p400
+        cbad-port
+        PTCP
+        n*:65536
+        p500
+        cprotocol-reset
+        n*:8080
+        """
+        let ports = OpenPortScanner.parse(output)
+        check(ports.count == 2, "invalid and duplicate endpoints are discarded")
+        check(ports[0] == OpenPort(
+            processID: 100,
+            processName: "node",
+            protocolName: "TCP",
+            address: "127.0.0.1",
+            port: 3000
+        ), "duplicate file descriptors produce one listening endpoint")
+        check(ports[1] == OpenPort(
+            processID: 200,
+            processName: "DNS Service",
+            protocolName: "UDP",
+            address: "::1",
+            port: 5353
+        ), "connected UDP uses its local endpoint and keeps IPv6 unambiguous")
+        check(ports[1].endpoint == "[::1]:5353",
+              "copied IPv6 endpoints use bracket notation")
+    }
+
+    static func containerDashboardParsesMetricsAndRuntimeDetails() {
+        let stats = ContainerDashboardStats.parse(
+            #"{"cpu":"12.50%","memory":"4.1MiB / 1GiB","networkRx":"2.3kB","networkTx":"1.1kB","processes":"7","health":"healthy","restartCount":3}"#
+        )
+        check(stats?.cpu == "12.50%", "dashboard retains provider-formatted CPU")
+        check(stats?.memory == "4.1MiB / 1GiB", "dashboard retains memory usage and limit")
+        check(stats?.networkRx == "2.3kB" && stats?.networkTx == "1.1kB",
+              "dashboard parses network totals")
+        check(stats?.health == "healthy" && stats?.restartCount == 3,
+              "dashboard parses Docker health and restart count")
+        check(ContainerDashboardStats.parse("not json") == nil,
+              "malformed metrics are not presented as valid")
+
+        let details = ContainerRuntimeDetails.parse(
+            #"{"State":{"Health":{"Status":"healthy"}},"RestartCount":2}"#
+        )
+        check(details.health == "healthy" && details.restartCount == 2,
+              "runtime inspection details parse nested Docker fields")
+    }
+
+    static func containerBatchActionsValidateWholeSelection() {
+        check(
+            ContainerBatchAction.problem("start", selectedCount: 3, runningCount: 0) == nil,
+            "batch start accepts only a set of stopped containers"
+        )
+        check(
+            ContainerBatchAction.problem("start", selectedCount: 3, runningCount: 1) != nil,
+            "batch start refuses a mixed selection instead of partially acting"
+        )
+        check(
+            ContainerBatchAction.problem("restart", selectedCount: 2, runningCount: 2) == nil,
+            "batch restart requires all selected containers to be running"
+        )
+        check(
+            ContainerBatchAction.problem("stop", selectedCount: 2, runningCount: 1) != nil,
+            "batch stop refuses a mixed selection"
+        )
+        check(
+            ContainerBatchAction.problem("delete", selectedCount: 2, runningCount: 1) == nil,
+            "confirmed batch removal can include both running and stopped containers"
+        )
     }
 }

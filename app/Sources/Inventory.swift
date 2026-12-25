@@ -917,6 +917,8 @@ struct MachineInfo: Decodable, Equatable, Sendable {
     let homeMount: String?
     let createdAt: String?
     let configPath: String?
+    let usbPassthrough: String?
+    let serialPassthrough: String?
     // Catalog-only fields; nil on an inventory row.
     let tier: Int?
     let backends: [String]?
@@ -929,6 +931,7 @@ struct MachineInfo: Decodable, Equatable, Sendable {
         case sshAvailable, shellAvailable, isolated, homeMount, createdAt
         case configPath, tier, backends, downloadMiB
         case isDefault = "default"
+        case usbPassthrough, serialPassthrough
     }
 }
 

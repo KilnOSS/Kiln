@@ -5,6 +5,7 @@ struct Sidebar: View {
     let snapshot: Reply?
     let busy: Bool
     let onStorage: () -> Void
+    let onOpenPorts: () -> Void
     let onSocket: () -> Void
     let onSocketStop: () -> Void
     let onCreateDockerContext: () -> Void
@@ -54,6 +55,7 @@ struct Sidebar: View {
                     Spacer()
                     Menu {
                         Button("Storage usage") { onStorage() }
+                        Button("Open Ports") { onOpenPorts() }
                         if runtime == .docker {
                             Divider()
                             Button("Start Docker socket") { onSocket() }

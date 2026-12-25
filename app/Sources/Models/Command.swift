@@ -14,6 +14,7 @@ enum CommandID: Hashable {
     // Selection
     case openPrimary, startItem, stopItem, restartItem, openShell
     case liveStats, showLogs, inspectItem, copyID, removeItem
+    case batchStart, batchStop, batchRestart, batchDelete
     case openPort(UInt16)
     // Creation
     case newItem, runImage, createNetwork, createVolume
@@ -50,6 +51,7 @@ struct CommandContext {
     let hasSnapshot: Bool
     let sidebarVisible: Bool
     let subject: CommandSubject?
+    let selectedContainerCount: Int
     let blockingSheetPresented: Bool
     let paletteVisible: Bool
 
@@ -62,6 +64,7 @@ struct CommandContext {
             hasSnapshot: hasSnapshot,
             sidebarVisible: sidebarVisible,
             subject: subject,
+            selectedContainerCount: selectedContainerCount,
             blockingSheetPresented: blockingSheetPresented,
             paletteVisible: paletteVisible
         )
@@ -296,6 +299,7 @@ enum CommandIntent {
     case resourceUsage
     case confirmStopRuntime
     case confirmRemoval(RemovalRequest)
+    case batchAction(String)
     /// Non-destructive engine work. `arguments` are already validated.
     case engine(caption: String, arguments: [String])
 }
@@ -304,7 +308,7 @@ enum CommandIntent {
 
 /// The single source of truth for what a command is and when it is available.
 enum CommandCatalog {
-    static let all: [CommandDescriptor] = runtime + pages + navigation + selection + creation
+    static let all: [CommandDescriptor] = runtime + pages + navigation + selection + batch + creation
 
     private static let byID: [CommandID: CommandDescriptor] =
         Dictionary(uniqueKeysWithValues: all.map { ($0.id, $0) })
@@ -717,6 +721,55 @@ enum CommandCatalog {
             }
         ),
     ]
+
+    private static let batch: [CommandDescriptor] = [
+        batchDescriptor(
+            id: .batchStart, verb: "start", title: "Start Selected Containers",
+            keywords: ["start", "run", "batch"], symbol: "play"
+        ),
+        batchDescriptor(
+            id: .batchStop, verb: "stop", title: "Stop Selected Containers",
+            keywords: ["stop", "halt", "batch"], symbol: "stop"
+        ),
+        batchDescriptor(
+            id: .batchRestart, verb: "restart", title: "Restart Selected Containers",
+            keywords: ["restart", "reload", "batch"], symbol: "arrow.clockwise"
+        ),
+        batchDescriptor(
+            id: .batchDelete, verb: "delete", title: "Remove Selected Containers…",
+            keywords: ["remove", "delete", "batch"], symbol: "trash",
+            impact: .destructive
+        ),
+    ]
+
+    private static func batchDescriptor(
+        id: CommandID,
+        verb: String,
+        title: String,
+        keywords: [String],
+        symbol: String,
+        impact: CommandImpact = .none
+    ) -> CommandDescriptor {
+        CommandDescriptor(
+            id: id,
+            title: title,
+            subtitle: "Apply \(verb) to the selected containers",
+            keywords: keywords,
+            category: .selection,
+            shortcut: nil,
+            symbol: symbol,
+            impact: impact,
+            surfaces: [.palette],
+            availability: { context in
+                if context.busy { return .unavailable(.busy) }
+                guard context.page == .containers,
+                      context.selectedContainerCount > 1
+                else { return .unavailable(.noSelection) }
+                return .available
+            },
+            action: { _, _ in .batchAction(verb) }
+        )
+    }
 
     // MARK: Creation
 

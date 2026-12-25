@@ -17,7 +17,7 @@
 
 A native macOS container workspace: a SwiftUI desktop shell with a Rust command engine. Apple Container is the default runtime; an isolated Docker VM is available as a second provider.
 
-Kiln does not use the host Docker CLI, a global Docker context, Docker Desktop or OrbStack.
+Kiln's engine does not depend on the host Docker CLI or change your active Docker context. An opt-in, Kiln-owned socket/context lets your installed Docker CLI connect to Kiln when you choose.
 
 ## Why Kiln
 
@@ -29,6 +29,11 @@ Kiln does not use the host Docker CLI, a global Docker context, Docker Desktop o
 ## Features
 
 - Containers, images, networks and volumes with search and sortable columns.
+- Container filesystem export on both runtimes; Docker can import an exported rootfs tar as an image. Importing a rootfs does not restore container configuration.
+- Multi-select container start, stop, restart and confirmed removal, with mixed-state batches rejected instead of partially applied.
+- Live container dashboard with CPU, memory, network totals, process count and Docker health/restart details.
+- Docker containers can opt into host networking inside the Linux VM (not the macOS host namespace).
+- User-created networks can enable IPv6; Apple Container uses an explicit IPv6 subnet and Docker supports an optional custom subnet.
 - A ⌘K command palette covering navigation, refresh, runtime actions and destructive commands with confirmation.
 - Start, stop, restart, streamed logs, inspect, interactive PTY shells, one-shot shell commands and live resource usage.
 - One-click PostgreSQL, MySQL and Redis containers on either runtime, with localhost-only ports and persistent named volumes.
@@ -36,12 +41,14 @@ Kiln does not use the host Docker CLI, a global Docker context, Docker Desktop o
 - Safe removal with an explicit confirmation (keyboard delete included).
 - Docker Compose project workflows, including config, build, pull, logs, up and down on the Docker VM; Apple Container supports its config/up/ps/stop/down subset.
 - Docker storage reclamation for unused containers, networks, images and volumes, plus a separate build-cache prune.
-- Opt-in Kiln Docker context creation for `docker --context kiln` workflows.
+- Opt-in Kiln Docker context creation for `docker --context kiln`, Compose and Buildx workflows; Kiln never switches your active context.
 - Optional `kiln.local` domains for published containers, with loopback HTTP/HTTPS links and a local certificate authority.
 - Docker checkpoint listing and creation for running containers, with restore into stopped containers.
 - Opt-in, Docker-only single-node Kubernetes (k3s), with Pods and Services inventories, logs, kubeconfig management and port forwarding.
+- Full Ubuntu ARM64 Linux machines on QEMU, including stopped-machine clone and portable import/export with refreshed guest/SSH identity.
 - Storage usage summary and image pulling.
 - A native menu-bar extra with on-demand status and quick actions, plus a Settings window (⌘,) for Docker VM CPU and memory.
+- An on-demand Open Ports panel showing host TCP listeners and UDP endpoints, with process names, bound addresses and copyable endpoints.
 - A Kiln-owned Docker API socket at `~/.kiln/docker.sock` (owner-only permissions), so real Docker tooling can connect with `DOCKER_HOST=unix://$HOME/.kiln/docker.sock`.
 - Inventory caching and bounded command output to keep memory and process cost down.
 
@@ -74,9 +81,22 @@ open .build/Kiln.app
 - **Images:** pull by reference, then run from the row.
 - **Networks and Volumes:** use `+` to create named resources.
 - **Row menu:** streamed logs, inspection, interactive shell, live stats, restart, stop/start and removal.
+- **Container filesystem:** export a container's root filesystem from its row menu. On Docker, import a filesystem tar from the Containers toolbar to create an image; use **Load Image** on the Images page for OCI archives.
+- **Batch actions:** select multiple containers with ⌘-click or Shift-click, then start, stop, restart or remove them from the toolbar. Start/stop/restart require every selected container to be in the matching state.
 - **Refresh:** `⌘R`, or the toolbar button. The app does not poll.
 
 Port links open `http://127.0.0.1:<port>` for published containers. Shell commands require `sh` in the image.
+
+With the Docker VM running, use **Runtime actions → Start Docker socket** and
+**Create Docker context**, then address Kiln explicitly. This leaves the active
+context unchanged and requires the Docker CLI (including its Compose/Buildx
+plugins) to be installed on the Mac:
+
+```sh
+docker --context kiln ps
+docker --context kiln compose up -d
+docker --context kiln buildx build --load -t my-image:dev .
+```
 
 ## Updates
 
@@ -108,6 +128,11 @@ For a live read-write share, set `shareRw` in `~/.kiln/vm.json` to one dedicated
 ```
 
 The configured directory is mounted in the guest at `/mnt/kiln-rw`. Kiln refuses to share your home directory, its parents, or `~/.kiln`; ordinary bind mounts outside the configured root remain staged and read-only.
+
+### Linux machines
+
+Open **Machines** in the sidebar to create and manage standalone Ubuntu ARM64 virtual machines. A stopped machine can be cloned from its row menu or exported as a `.kiln-machine` folder. Import accepts that folder on another Mac. Packages include the pinned Ubuntu base image, guest disk and configuration, but omit Kiln's host-side SSH private key; guest files remain included. Clones and imports get new SSH keys and refresh the guest machine ID and SSH host keys on first boot. Machines must be stopped before cloning or exporting.
+Stopped machines can also configure USB passthrough with a host `vendor:product` ID or serial passthrough with a `/dev/cu.*` path. Device settings are applied only on the next start, and macOS may require access or permissions for the selected device.
 
 The Docker API socket is opt-in from the runtime menu. It creates the user-owned `~/.kiln/docker.sock` SSH tunnel; access to it grants Docker-daemon-level control inside the guest.
 

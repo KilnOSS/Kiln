@@ -16,7 +16,7 @@ use std::{
     io::{BufRead, BufReader, Read, Seek, SeekFrom, Write},
     net::TcpListener,
     os::unix::{
-        fs::{OpenOptionsExt, PermissionsExt},
+        fs::{FileTypeExt, OpenOptionsExt, PermissionsExt},
         net::UnixStream,
     },
     path::{Path, PathBuf},
@@ -87,6 +87,8 @@ struct Machine {
     ssh_host: String,
     ssh_port: u16,
     created_at: String,
+    usb_passthrough: Option<String>,
+    serial_passthrough: Option<String>,
 }
 
 impl Machine {
@@ -114,6 +116,8 @@ impl Machine {
             "homeMount": "none",
             "mounts": [],
             "createdAt": self.created_at,
+            "usbPassthrough": self.usb_passthrough,
+            "serialPassthrough": self.serial_passthrough,
         })
     }
 
@@ -140,6 +144,8 @@ impl Machine {
             ssh_host: string_field(value, "sshHost")?,
             ssh_port: port_field(value, "sshPort")?,
             created_at: string_field(value, "createdAt")?,
+            usb_passthrough: optional_string(value, "usbPassthrough")?,
+            serial_passthrough: optional_string(value, "serialPassthrough")?,
         };
         validate_name(&machine.name)?;
         ensure!(machine.arch == "arm64", "machine.json is not arm64");
@@ -169,6 +175,15 @@ fn string_field(value: &Value, key: &str) -> Result<String> {
         .filter(|text| !text.is_empty())
         .map(str::to_owned)
         .with_context(|| format!("machine.json is missing {key}"))
+}
+
+fn optional_string(value: &Value, key: &str) -> Result<Option<String>> {
+    match value.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(text)) if text.is_empty() => Ok(None),
+        Some(Value::String(text)) => Ok(Some(text.clone())),
+        Some(_) => bail!("machine.json has an invalid {key}"),
+    }
 }
 
 fn u32_field(value: &Value, key: &str) -> Result<u32> {
@@ -209,6 +224,38 @@ fn validate_name(name: &str) -> Result<()> {
     );
     ensure!(name != "_images", "Machine name is reserved");
     Ok(())
+}
+
+fn validate_usb_passthrough(raw: &str) -> Result<String> {
+    let (vendor, product) = raw
+        .split_once(':')
+        .context("USB passthrough must use vendor:product in 4 hex digits")?;
+    ensure!(
+        vendor.len() == 4
+            && product.len() == 4
+            && vendor.bytes().all(|byte| byte.is_ascii_hexdigit())
+            && product.bytes().all(|byte| byte.is_ascii_hexdigit()),
+        "USB passthrough must use vendor:product in 4 hex digits"
+    );
+    Ok(format!(
+        "{}:{}",
+        vendor.to_ascii_lowercase(),
+        product.to_ascii_lowercase()
+    ))
+}
+
+fn validate_serial_passthrough(raw: &str) -> Result<String> {
+    ensure!(
+        raw.starts_with("/dev/cu.") && !raw.contains(char::is_whitespace) && !raw.contains(".."),
+        "Serial passthrough must be an absolute /dev/cu.* device path"
+    );
+    let metadata =
+        fs::symlink_metadata(raw).with_context(|| format!("Serial device {raw} was not found"))?;
+    ensure!(
+        metadata.file_type().is_symlink() || metadata.file_type().is_char_device(),
+        "Serial passthrough must refer to a character device"
+    );
+    Ok(raw.to_owned())
 }
 
 fn check_cpus(cpus: u32, max: u32) -> Result<()> {
@@ -544,8 +591,25 @@ fn ensure_image(machine: &Machine) -> Result<PathBuf> {
     Ok(path)
 }
 
-fn user_data(public_key: &str) -> String {
-    format!(
+fn verified_cached_image(machine: &Machine) -> Result<PathBuf> {
+    let path = image_path(machine)?;
+    let metadata = fs::symlink_metadata(&path)
+        .with_context(|| format!("The pinned base image is missing: {}", path.display()))?;
+    ensure!(
+        metadata.file_type().is_file(),
+        "The pinned base image is not a regular file"
+    );
+    let actual = sha256_file(&path)?;
+    ensure!(
+        actual == machine.image_sha256,
+        "checksum-mismatch: cached image has {actual}, expected {}",
+        machine.image_sha256
+    );
+    Ok(path)
+}
+
+fn user_data(public_key: &str, refresh_identity: bool) -> String {
+    let mut data = format!(
         "#cloud-config\n\
          ssh_pwauth: false\n\
          disable_root: true\n\
@@ -563,15 +627,36 @@ fn user_data(public_key: &str) -> String {
          \x20 devices: ['/']\n\
          resize_rootfs: true\n\
          package_update: true\n\
-         packages: [openssh-server]\n\
-         runcmd:\n\
+         packages: [openssh-server]\n"
+    );
+    if refresh_identity {
+        data.push_str(
+            "bootcmd:\n\
+             \x20 - cloud-init-per instance kiln-machine-identity sh -c 'rm -f /etc/machine-id /var/lib/dbus/machine-id /etc/ssh/ssh_host_* && systemd-machine-id-setup && ssh-keygen -A'\n\
+             write_files:\n\
+             \x20 - path: /home/ubuntu/.ssh/authorized_keys\n\
+             \x20   owner: ubuntu:ubuntu\n\
+             \x20   permissions: '0600'\n\
+             \x20   defer: true\n\
+             \x20   content: |\n\
+             \x20     {public_key}\n",
+        );
+    }
+    data.push_str(
+        "runcmd:\n\
          \x20 - systemctl enable --now ssh || systemctl enable --now sshd\n\
          \x20 - [touch, /var/lib/kiln-ready]\n\
-         final_message: \"Kiln machine ready after $UPTIME seconds\"\n"
-    )
+         final_message: \"Kiln machine ready after $UPTIME seconds\"\n",
+    );
+    data
 }
 
-fn write_seed(dir: &Path, machine: &Machine, public_key: &str) -> Result<()> {
+fn write_seed(
+    dir: &Path,
+    machine: &Machine,
+    public_key: &str,
+    refresh_identity: bool,
+) -> Result<()> {
     let temp = dir.join(format!(".seed-{}", std::process::id()));
     if temp.exists() {
         fs::remove_dir_all(&temp)?;
@@ -588,7 +673,7 @@ fn write_seed(dir: &Path, machine: &Machine, public_key: &str) -> Result<()> {
         write_atomic(&seed.join("meta-data"), meta.as_bytes(), 0o600)?;
         write_atomic(
             &seed.join("user-data"),
-            user_data(public_key).as_bytes(),
+            user_data(public_key, refresh_identity).as_bytes(),
             0o600,
         )?;
         let iso = temp.join("seed.iso");
@@ -671,6 +756,23 @@ fn qemu_args(machine: &Machine) -> Vec<String> {
     for (flag, value) in pairs {
         args.push(flag.to_owned());
         args.push(value);
+    }
+    if machine.usb_passthrough.is_some() || machine.serial_passthrough.is_some() {
+        args.push("-device".to_owned());
+        args.push("qemu-xhci,id=xhci,p2=4,p3=4".to_owned());
+    }
+    if let Some(usb) = machine.usb_passthrough.as_deref() {
+        args.push("-device".to_owned());
+        args.push(format!(
+            "usb-host,bus=xhci.0,vendorid=0x{usb}",
+            usb = usb.replace(':', ",productid=0x")
+        ));
+    }
+    if let Some(path) = machine.serial_passthrough.as_deref() {
+        args.push("-chardev".to_owned());
+        args.push(format!("serial,id=serial0,path={path}"));
+        args.push("-device".to_owned());
+        args.push("usb-serial,bus=xhci.0,chardev=serial0".to_owned());
     }
     args.push("-daemonize".to_owned());
     args
@@ -810,16 +912,25 @@ fn spawn_qemu(dir: &Path, machine: &Machine) -> Result<()> {
 }
 
 fn disk_backing(disk: &Path) -> Result<Option<String>> {
+    Ok(disk_info(disk)?.0)
+}
+
+fn disk_info(disk: &Path) -> Result<(Option<String>, u64)> {
     let output = checked(
         Command::new(QEMU_IMG)
             .args(["info", "--output=json"])
             .arg(disk),
     )?;
     let value: Value = serde_json::from_str(&output).context("Unexpected qemu-img output")?;
-    Ok(value
+    let backing = value
         .get("backing-filename")
         .and_then(Value::as_str)
-        .map(str::to_owned))
+        .map(str::to_owned);
+    let virtual_size = value
+        .get("virtual-size")
+        .and_then(Value::as_u64)
+        .context("qemu-img did not report a virtual disk size")?;
+    Ok((backing, virtual_size))
 }
 
 fn timestamp() -> String {
@@ -839,8 +950,24 @@ fn timestamp() -> String {
 }
 
 fn build_machine(dir: &Path, machine: &Machine) -> Result<()> {
-    fs::create_dir(dir)?;
     vm::restrict(dir, 0o700)?;
+    let public_key = generate_ssh_key(dir, machine)?;
+    let image = ensure_image(machine)?;
+    let disk = dir.join("disk.qcow2");
+    checked(
+        Command::new(QEMU_IMG)
+            .args(["create", "-f", "qcow2", "-F", "qcow2", "-b"])
+            .arg(&image)
+            .arg(&disk)
+            .arg(format!("{}G", machine.disk_gib)),
+    )
+    .context("Could not create the machine disk")?;
+    vm::restrict(&disk, 0o600)?;
+    write_machine_support_files(dir, machine, &public_key, false)?;
+    Ok(())
+}
+
+fn generate_ssh_key(dir: &Path, machine: &Machine) -> Result<String> {
     let key = dir.join("id_ed25519");
     let mut keygen = Command::new("/usr/bin/ssh-keygen");
     keygen
@@ -853,22 +980,18 @@ fn build_machine(dir: &Path, machine: &Machine) -> Result<()> {
     vm::restrict(&key, 0o600)?;
     let public = dir.join("id_ed25519.pub");
     vm::restrict(&public, 0o644)?;
-    let public_key = fs::read_to_string(&public)
-        .context("Could not read the machine public key")?
-        .trim()
-        .to_owned();
-    let image = ensure_image(machine)?;
-    let disk = dir.join("disk.qcow2");
-    checked(
-        Command::new(QEMU_IMG)
-            .args(["create", "-f", "qcow2", "-F", "qcow2", "-b"])
-            .arg(&image)
-            .arg(&disk)
-            .arg(format!("{}G", machine.disk_gib)),
-    )
-    .context("Could not create the machine disk")?;
-    vm::restrict(&disk, 0o600)?;
-    write_seed(dir, machine, &public_key)?;
+    fs::read_to_string(public)
+        .context("Could not read the machine public key")
+        .map(|key| key.trim().to_owned())
+}
+
+fn write_machine_support_files(
+    dir: &Path,
+    machine: &Machine,
+    public_key: &str,
+    refresh_identity: bool,
+) -> Result<()> {
+    write_seed(dir, machine, public_key, refresh_identity)?;
     write_atomic(&dir.join("known_hosts"), b"", 0o600)?;
     write_atomic(
         &dir.join("ssh_config"),
@@ -876,8 +999,7 @@ fn build_machine(dir: &Path, machine: &Machine) -> Result<()> {
         0o600,
     )?;
     let config = serde_json::to_string_pretty(&machine.to_json())?;
-    write_atomic(&config_path(dir), format!("{config}\n").as_bytes(), 0o600)?;
-    Ok(())
+    write_atomic(&config_path(dir), format!("{config}\n").as_bytes(), 0o600)
 }
 
 fn used_ports(root: &Path) -> HashSet<u16> {
@@ -922,6 +1044,8 @@ fn machine_item(dir: &Path, machine: &Machine, state: &str) -> Value {
             "homeMount": "none",
             "createdAt": machine.created_at,
             "configPath": config_path(dir).display().to_string(),
+            "usbPassthrough": machine.usb_passthrough,
+            "serialPassthrough": machine.serial_passthrough,
         }
     })
 }
@@ -1021,7 +1145,10 @@ fn create(args: &[String]) -> Result<Value> {
         ssh_host: "127.0.0.1".to_owned(),
         ssh_port: port,
         created_at: timestamp(),
+        usb_passthrough: None,
+        serial_passthrough: None,
     };
+    fs::create_dir(&dir).with_context(|| format!("Could not create machine {name}"))?;
     let result = build_machine(&dir, &machine);
     if result.is_err() {
         let _ = fs::remove_dir_all(&dir);
@@ -1030,6 +1157,425 @@ fn create(args: &[String]) -> Result<Value> {
     Ok(json!({
         "items": [machine_item(&dir, &machine, "stopped")],
         "output": format!("Created {name} (Ubuntu {}) on SSH port {port}. It is stopped.", UBUNTU.version),
+    }))
+}
+
+fn cloned_config(source: &Machine, name: &str, ssh_port: u16, created_at: String) -> Machine {
+    Machine {
+        name: name.to_owned(),
+        ssh_port,
+        created_at,
+        ..source.clone()
+    }
+}
+
+fn clone_machine(args: &[String]) -> Result<Value> {
+    ensure!(
+        args.len() == 2,
+        "Expected a source machine name and a new machine name"
+    );
+    let source_name = &args[0];
+    let name = &args[1];
+    validate_name(source_name)?;
+    validate_name(name)?;
+    ensure!(source_name != name, "Choose a different name for the clone");
+    ensure_native_arm()?;
+    let root = existing_root()?.context("Machine not found")?;
+    let source_dir = machine_dir(&root, source_name)?;
+    let dest = machine_dir(&root, name)?;
+    let _lock = Lock::acquire(&root)?;
+    let source = read_machine(&source_dir)?;
+    ensure!(
+        machine_state(&source_dir) == "stopped",
+        "Only a stopped machine can be cloned"
+    );
+    match fs::symlink_metadata(&dest) {
+        Ok(_) => bail!("A machine named {name} already exists"),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error).context("Could not inspect the clone destination"),
+    }
+
+    let port = choose_port(&used_ports(&root), can_bind)
+        .context("No free SSH port in the Kiln range (55230-55329)")?;
+    let machine = cloned_config(&source, name, port, timestamp());
+    let source_disk = source_dir.join("disk.qcow2");
+    let disk_meta = fs::symlink_metadata(&source_disk)
+        .with_context(|| format!("Machine {source_name} is missing its disk"))?;
+    ensure!(
+        disk_meta.file_type().is_file(),
+        "Refusing to clone a disk that is not a regular file"
+    );
+    let image = verified_cached_image(&source)?;
+    let backing = disk_backing(&source_disk)?;
+    ensure!(
+        backing.as_deref().map(Path::new) == Some(image.as_path()),
+        "The source disk is not backed by its pinned base image"
+    );
+
+    fs::create_dir(&dest).with_context(|| format!("Could not create clone {name}"))?;
+    let result = (|| -> Result<()> {
+        vm::restrict(&dest, 0o700)?;
+        let disk = dest.join("disk.qcow2");
+        checked(
+            Command::new(QEMU_IMG)
+                .args(["convert", "-q", "-f", "qcow2", "-O", "qcow2", "-b"])
+                .arg(&image)
+                .args(["-F", "qcow2"])
+                .arg(&source_disk)
+                .arg(&disk),
+        )
+        .context("Could not create an independent qcow2 clone of the machine disk")?;
+        vm::restrict(&disk, 0o600)?;
+        let public_key = generate_ssh_key(&dest, &machine)?;
+        write_machine_support_files(&dest, &machine, &public_key, true)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_dir_all(&dest);
+    }
+    result?;
+
+    Ok(json!({
+        "items": [machine_item(&dest, &machine, "stopped")],
+        "output": format!(
+            "Cloned {source_name} as {name}. Its disk is independent; its machine ID and SSH keys refresh on first boot. It is stopped."
+        ),
+    }))
+}
+
+fn validate_package_entries(names: &HashSet<String>) -> Result<()> {
+    for name in names {
+        ensure!(
+            matches!(
+                name.as_str(),
+                "machine.json" | "disk.qcow2" | "base.qcow2" | ".DS_Store"
+            ),
+            "Machine package contains an unsupported entry: {name}"
+        );
+    }
+    for required in ["machine.json", "disk.qcow2", "base.qcow2"] {
+        ensure!(
+            names.contains(required),
+            "Machine package is missing {required}"
+        );
+    }
+    Ok(())
+}
+
+fn machine_package(package_path: &Path) -> Result<(PathBuf, Machine, PathBuf, PathBuf)> {
+    let metadata =
+        fs::symlink_metadata(package_path).context("Could not inspect the machine package")?;
+    ensure!(
+        metadata.is_dir() && !metadata.file_type().is_symlink(),
+        "A machine package must be a directory"
+    );
+    let package = fs::canonicalize(package_path)?;
+    let mut names = HashSet::new();
+    for entry in fs::read_dir(&package)? {
+        let entry = entry?;
+        let name = entry
+            .file_name()
+            .into_string()
+            .map_err(|_| anyhow::anyhow!("Machine package contains an invalid filename"))?;
+        let metadata = fs::symlink_metadata(entry.path())?;
+        ensure!(
+            metadata.file_type().is_file(),
+            "Machine package entries must be regular files"
+        );
+        names.insert(name);
+    }
+    validate_package_entries(&names)?;
+
+    let raw = fs::read_to_string(package.join("machine.json"))?;
+    let value: Value = serde_json::from_str(&raw).context("machine.json is not valid JSON")?;
+    let source = Machine::from_json(&value)?;
+    validate_pin(&UBUNTU)?;
+    ensure!(
+        source.image_sha256 == UBUNTU.sha256
+            && source.distro == UBUNTU.distro
+            && source.version == UBUNTU.version
+            && source.arch == UBUNTU.arch,
+        "This machine package uses an unsupported base image"
+    );
+    check_cpus(source.cpus, host_cpus())?;
+    check_memory(source.memory_mib, host_memory_mib() / 2)?;
+
+    let base = package.join("base.qcow2");
+    ensure!(
+        sha256_file(&base)? == source.image_sha256,
+        "checksum-mismatch: packaged base image does not match machine.json"
+    );
+    let disk = package.join("disk.qcow2");
+    let (backing, virtual_size) = disk_info(&disk)?;
+    ensure!(
+        backing.as_deref() == Some("base.qcow2"),
+        "The package disk does not use its packaged base image"
+    );
+    let expected_size = u64::from(source.disk_gib) * 1024 * 1024 * 1024;
+    ensure!(
+        virtual_size == expected_size,
+        "The package disk size does not match machine.json"
+    );
+    Ok((package, source, disk, base))
+}
+
+fn install_package_image(machine: &Machine, package_image: &Path) -> Result<PathBuf> {
+    let image = image_path(machine)?;
+    match fs::symlink_metadata(&image) {
+        Ok(_) => return verified_cached_image(machine),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error).context("Could not inspect the cached base image"),
+    }
+    let parent = image.parent().context("The image path has no parent")?;
+    fs::create_dir_all(parent)?;
+    vm::restrict(parent, 0o700)?;
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    let temp = parent.join(format!(
+        ".{}.import-{}-{nanos}",
+        machine.image_filename(),
+        std::process::id()
+    ));
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&temp)
+        .with_context(|| format!("Could not reserve {}", temp.display()))?;
+    let result = (|| -> Result<()> {
+        fs::copy(package_image, &temp).context("Could not install the packaged base image")?;
+        ensure!(
+            sha256_file(&temp)? == machine.image_sha256,
+            "checksum-mismatch: packaged base image changed during import"
+        );
+        fs::rename(&temp, &image)?;
+        vm::restrict(&image, 0o600)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temp);
+    }
+    result?;
+    Ok(image)
+}
+
+fn export_machine(args: &[String]) -> Result<Value> {
+    ensure!(
+        args.len() == 2,
+        "Expected a machine name and a destination package path"
+    );
+    let name = &args[0];
+    validate_name(name)?;
+    ensure_native_arm()?;
+    let root = existing_root()?.context("Machine not found")?;
+    let source_dir = machine_dir(&root, name)?;
+    let _lock = Lock::acquire(&root)?;
+    let machine = read_machine(&source_dir)?;
+    ensure!(
+        machine_state(&source_dir) == "stopped",
+        "Only a stopped machine can be exported"
+    );
+    let source_disk = source_dir.join("disk.qcow2");
+    let metadata = fs::symlink_metadata(&source_disk)
+        .with_context(|| format!("Machine {name} is missing its disk"))?;
+    ensure!(
+        metadata.file_type().is_file(),
+        "Refusing to export a disk that is not a regular file"
+    );
+    let image = verified_cached_image(&machine)?;
+    let (backing, virtual_size) = disk_info(&source_disk)?;
+    ensure!(
+        backing.as_deref().map(Path::new) == Some(image.as_path()),
+        "The machine disk is not backed by its pinned base image"
+    );
+    ensure!(
+        virtual_size == u64::from(machine.disk_gib) * 1024 * 1024 * 1024,
+        "The machine disk size does not match machine.json"
+    );
+
+    let requested_path = PathBuf::from(&args[1]);
+    let parent = requested_path
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let parent = fs::canonicalize(parent).context("The destination parent does not exist")?;
+    let leaf = requested_path
+        .file_name()
+        .context("The destination has no filename")?;
+    let destination = parent.join(leaf);
+    match fs::symlink_metadata(&destination) {
+        Ok(_) => bail!("The export destination already exists"),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error).context("Could not inspect the export destination"),
+    }
+
+    fs::create_dir(&destination).context("Could not create the machine package")?;
+    let result = (|| -> Result<()> {
+        vm::restrict(&destination, 0o700)?;
+        let package_image = destination.join("base.qcow2");
+        fs::copy(&image, &package_image).context("Could not copy the pinned base image")?;
+        vm::restrict(&package_image, 0o600)?;
+        ensure!(
+            sha256_file(&package_image)? == machine.image_sha256,
+            "checksum-mismatch: copied base image did not match its pinned digest"
+        );
+
+        let disk = destination.join("disk.qcow2");
+        checked(
+            Command::new(QEMU_IMG)
+                .args(["convert", "-q", "-f", "qcow2", "-O", "qcow2", "-b"])
+                .arg("base.qcow2")
+                .args(["-F", "qcow2"])
+                .arg(&source_disk)
+                .arg(&disk)
+                .current_dir(&destination),
+        )
+        .context("Could not create the portable machine disk")?;
+        vm::restrict(&disk, 0o600)?;
+        ensure!(
+            disk_backing(&disk)?.as_deref() == Some("base.qcow2"),
+            "The portable disk does not reference its packaged base image"
+        );
+        let config = serde_json::to_string_pretty(&machine.to_json())?;
+        write_atomic(
+            &destination.join("machine.json"),
+            format!("{config}\n").as_bytes(),
+            0o600,
+        )?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_dir_all(&destination);
+    }
+    result?;
+
+    Ok(json!({
+        "output": format!(
+            "Exported {name} to {}. Kiln's SSH private key is not included; guest disk contents are.",
+            destination.display()
+        ),
+    }))
+}
+
+fn import_machine(args: &[String]) -> Result<Value> {
+    ensure!(
+        args.len() == 2,
+        "Expected a machine package path and a new machine name"
+    );
+    let package_path = PathBuf::from(&args[0]);
+    let name = &args[1];
+    validate_name(name)?;
+    ensure_native_arm()?;
+    let (package, source, source_disk, package_image) = machine_package(&package_path)?;
+    let root = ensure_machines_root()?;
+    let _lock = Lock::acquire(&root)?;
+    let dest = machine_dir(&root, name)?;
+    match fs::symlink_metadata(&dest) {
+        Ok(_) => bail!("A machine named {name} already exists"),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error).context("Could not inspect the import destination"),
+    }
+    let port = choose_port(&used_ports(&root), can_bind)
+        .context("No free SSH port in the Kiln range (55230-55329)")?;
+    let machine = cloned_config(&source, name, port, timestamp());
+    let image = install_package_image(&machine, &package_image)?;
+
+    fs::create_dir(&dest).with_context(|| format!("Could not create imported machine {name}"))?;
+    let result = (|| -> Result<()> {
+        vm::restrict(&dest, 0o700)?;
+        let disk = dest.join("disk.qcow2");
+        checked(
+            Command::new(QEMU_IMG)
+                .args(["convert", "-q", "-f", "qcow2", "-O", "qcow2", "-b"])
+                .arg(&image)
+                .args(["-F", "qcow2"])
+                .arg(&source_disk)
+                .arg(&disk)
+                .current_dir(&package),
+        )
+        .context("Could not install the imported machine disk")?;
+        vm::restrict(&disk, 0o600)?;
+        ensure!(
+            disk_backing(&disk)?.as_deref().map(Path::new) == Some(image.as_path()),
+            "The imported disk does not use the pinned local base image"
+        );
+        let public_key = generate_ssh_key(&dest, &machine)?;
+        write_machine_support_files(&dest, &machine, &public_key, true)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_dir_all(&dest);
+    }
+    result?;
+
+    Ok(json!({
+        "items": [machine_item(&dest, &machine, "stopped")],
+        "output": format!(
+            "Imported {} as {name}. Kiln generated a new SSH identity; the guest identity refreshes on first boot. The machine is stopped.",
+            source.name
+        ),
+    }))
+}
+
+fn machine_devices() -> Result<Value> {
+    let mut serial = Vec::new();
+    if let Ok(entries) = fs::read_dir("/dev") {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if name.starts_with("cu.") {
+                let path = format!("/dev/{name}");
+                serial.push(path);
+            }
+        }
+    }
+    serial.sort();
+    serial.retain(|path| {
+        fs::symlink_metadata(path)
+            .is_ok_and(|meta| meta.file_type().is_symlink() || meta.file_type().is_char_device())
+    });
+
+    Ok(json!({
+        "serialDevices": serial,
+        "usbDevices": [],
+        "output": "Available host devices",
+    }))
+}
+
+fn set_passthrough(args: &[String]) -> Result<Value> {
+    ensure!(
+        args.len() == 3,
+        "Expected a machine name, USB vendor:product, and serial device path"
+    );
+    let name = &args[0];
+    validate_name(name)?;
+    ensure_native_arm()?;
+    let root = existing_root()?.context("Machine not found")?;
+    let dir = machine_dir(&root, name)?;
+    let _lock = Lock::acquire(&root)?;
+    let mut machine = read_machine(&dir)?;
+    ensure!(
+        machine_state(&dir) == "stopped",
+        "Only a stopped machine can change device passthrough"
+    );
+
+    machine.usb_passthrough = if args[1].is_empty() {
+        None
+    } else {
+        Some(validate_usb_passthrough(&args[1])?)
+    };
+    machine.serial_passthrough = if args[2].is_empty() {
+        None
+    } else {
+        Some(validate_serial_passthrough(&args[2])?)
+    };
+    let config = serde_json::to_string_pretty(&machine.to_json())?;
+    write_atomic(&config_path(&dir), format!("{config}\n").as_bytes(), 0o600)?;
+    Ok(json!({
+        "items": [machine_item(&dir, &machine, "stopped")],
+        "output": "Device passthrough settings updated. They apply on the next start.",
     }))
 }
 
@@ -1244,6 +1790,11 @@ pub(crate) fn run(action: &str, args: &[String]) -> Result<Value> {
         "list" => list(),
         "catalog" => Ok(catalog()),
         "create" => create(args),
+        "clone" => clone_machine(args),
+        "export" => export_machine(args),
+        "import" => import_machine(args),
+        "devices" => machine_devices(),
+        "set-passthrough" => set_passthrough(args),
         "start" => start(args),
         "stop" => stop(args),
         "delete" => delete(args),
@@ -1295,6 +1846,8 @@ mod tests {
             ssh_host: "127.0.0.1".to_owned(),
             ssh_port: 55230,
             created_at: "2026-12-23T10:00:00Z".to_owned(),
+            usb_passthrough: None,
+            serial_passthrough: None,
         }
     }
 
@@ -1356,6 +1909,64 @@ mod tests {
         let mut wrong_arch = value;
         wrong_arch["arch"] = json!("x86_64");
         assert!(Machine::from_json(&wrong_arch).is_err());
+    }
+
+    #[test]
+    fn cloning_keeps_machine_resources_but_assigns_a_new_identity() {
+        let source = sample();
+        let clone = cloned_config(
+            &source,
+            "dev-copy",
+            55231,
+            "2026-12-25T12:00:00Z".to_owned(),
+        );
+        assert_eq!(clone.name, "dev-copy");
+        assert_eq!(clone.ssh_port, 55231);
+        assert_ne!(clone.created_at, source.created_at);
+        assert_eq!(clone.cpus, source.cpus);
+        assert_eq!(clone.memory_mib, source.memory_mib);
+        assert_eq!(clone.disk_gib, source.disk_gib);
+        assert_eq!(clone.image_sha256, source.image_sha256);
+        assert_eq!(source.name, "dev", "cloning does not rename the source");
+    }
+
+    #[test]
+    fn clone_cloud_init_rotates_guest_identity_and_authorized_ssh_key() {
+        let key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA-test kiln-machine-dev-copy";
+        let data = user_data(key, true);
+        assert!(data.contains("cloud-init-per instance kiln-machine-identity"));
+        assert!(data.contains("systemd-machine-id-setup"));
+        assert!(data.contains("ssh-keygen -A"));
+        assert!(data.contains("/home/ubuntu/.ssh/authorized_keys"));
+        assert!(data.contains(key));
+        assert!(data.contains("defer: true"));
+        assert!(data.contains("final_message"));
+
+        let regular = user_data(key, false);
+        assert!(!regular.contains("kiln-machine-identity"));
+        assert!(!regular.contains("/home/ubuntu/.ssh/authorized_keys"));
+    }
+
+    #[test]
+    fn machine_packages_require_only_the_expected_regular_file_entries() {
+        let valid = HashSet::from([
+            "machine.json".to_owned(),
+            "disk.qcow2".to_owned(),
+            "base.qcow2".to_owned(),
+            ".DS_Store".to_owned(),
+        ]);
+        assert!(validate_package_entries(&valid).is_ok());
+
+        let missing_disk = HashSet::from(["machine.json".to_owned(), "base.qcow2".to_owned()]);
+        assert!(validate_package_entries(&missing_disk).is_err());
+
+        let unexpected = HashSet::from([
+            "machine.json".to_owned(),
+            "disk.qcow2".to_owned(),
+            "base.qcow2".to_owned(),
+            "../outside".to_owned(),
+        ]);
+        assert!(validate_package_entries(&unexpected).is_err());
     }
 
     #[test]
@@ -1446,6 +2057,28 @@ mod tests {
             }
             assert!(!arg.contains(char::is_whitespace), "{arg:?}");
         }
+    }
+
+    #[test]
+    fn device_passthrough_arguments_are_explicit_and_validated() {
+        let mut machine = sample();
+        machine.usb_passthrough = Some(validate_usb_passthrough("046D:C534").unwrap());
+        machine.serial_passthrough = Some("/dev/cu.usbserial-test".to_owned());
+        let args = qemu_args(&machine);
+        assert!(args
+            .windows(2)
+            .any(|pair| pair == ["-device", "qemu-xhci,id=xhci,p2=4,p3=4"]));
+        assert!(args.windows(2).any(|pair| pair
+            == [
+                "-device",
+                "usb-host,bus=xhci.0,vendorid=0x046d,productid=0xc534"
+            ]));
+        assert!(args
+            .windows(2)
+            .any(|pair| pair == ["-chardev", "serial,id=serial0,path=/dev/cu.usbserial-test"]));
+        assert!(validate_usb_passthrough("123").is_err());
+        assert!(validate_usb_passthrough("12345:6789").is_err());
+        assert!(validate_serial_passthrough("../dev/cu.test").is_err());
     }
 
     #[test]

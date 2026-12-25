@@ -3,24 +3,53 @@ import AppKit
 import UniformTypeIdentifiers
 struct CreateSheet: View {
     let resource: Resource
+    let runtime: Runtime
     @Binding var name: String
+    @Binding var ipv6Enabled: Bool
+    @Binding var ipv6Subnet: String
     @Binding var isPresented: Bool
     let focused: FocusState<WorkspaceField?>.Binding
     let onCreate: () -> Void
+
+    private var canCreate: Bool {
+        !name.isEmpty
+            && (!ipv6Enabled || runtime == .docker || !ipv6Subnet.isEmpty)
+    }
 
     var body: some View {
         Form {
             Text(resource == .networks ? "Create network" : "Create volume").font(.headline)
             TextField("Name", text: $name)
                 .focused(focused, equals: .name)
-                .onSubmit { onCreate() }
+                .onSubmit {
+                    if canCreate { onCreate() }
+                }
+            if resource == .networks {
+                Section("IPv6") {
+                    Toggle("Enable IPv6", isOn: $ipv6Enabled)
+                    if ipv6Enabled {
+                        TextField("IPv6 subnet", text: $ipv6Subnet,
+                                  prompt: Text("fd00:1234::/64"))
+                        Text(runtime == .apple
+                             ? "Apple Container requires an IPv6 CIDR subnet."
+                             : "Docker enables IPv6 on the bridge; the subnet is optional.")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+            }
             HStack {
                 Button("Cancel") { isPresented = false }.keyboardShortcut(.cancelAction)
                 Spacer()
                 Button("Create") { onCreate() }
-                    .disabled(name.isEmpty)
+                    .disabled(!canCreate)
                     .keyboardShortcut(.defaultAction)
-                    .accessibilityHint(name.isEmpty ? "Enter a name to enable Create" : "")
+                    .accessibilityHint(
+                        name.isEmpty
+                            ? "Enter a name to enable Create"
+                            : (ipv6Enabled && runtime == .apple && ipv6Subnet.isEmpty
+                                ? "Enter an IPv6 subnet to enable Create"
+                                : "Creates the network")
+                    )
             }
         }.padding(24).frame(width: 390)
             .onAppear { focused.wrappedValue = .name }
@@ -33,6 +62,7 @@ struct RunSheet: View {
     @Binding var name: String
     @Binding var command: String
     @Binding var port: String
+    @Binding var dockerHostNetwork: Bool
     @Binding var network: String
     @Binding var volume: String
     @Binding var folder: String
@@ -96,8 +126,13 @@ struct RunSheet: View {
                     // defaults (set in vm.json) apply, so only the published
                     // port is configurable here.
                     Section("Network") {
+                        Toggle("Host network (Docker VM)", isOn: $dockerHostNetwork)
+                            .help("Shares the Linux VM's network namespace, not macOS's.")
                         TextField("Published port", text: $port, prompt: Text("8080:80 (optional)"))
-                        Text("Forwards a guest port to 127.0.0.1 on this Mac, so http://127.0.0.1:8080 reaches the container. CPU and memory use the VM's guest defaults.")
+                            .disabled(dockerHostNetwork)
+                        Text(dockerHostNetwork
+                             ? "The container shares the Linux VM network namespace. This does not share macOS networking, and published-port forwarding is unavailable in host mode."
+                             : "Forwards a guest port to 127.0.0.1 on this Mac, so http://127.0.0.1:8080 reaches the container. CPU and memory use the VM's guest defaults.")
                             .font(.caption).foregroundStyle(.secondary)
                             .fixedSize(horizontal: false, vertical: true)
                     }
@@ -119,6 +154,9 @@ struct RunSheet: View {
         }
         .frame(width: 480, height: 620)
         .onAppear { focused.wrappedValue = .image }
+        .onChange(of: dockerHostNetwork) { _, enabled in
+            if enabled { port = "" }
+        }
     }
 }
 

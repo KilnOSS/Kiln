@@ -2,7 +2,7 @@ import SwiftUI
 struct ResourceTable<RowMenu: View, ContextMenu: View>: View {
     let rows: [Row]
     let resource: Resource
-    @Binding var selection: Item.ID?
+    @Binding var selection: Set<Item.ID>
     let sortOrder: Binding<[KeyPathComparator<Row>]>
     let differentiateWithoutColor: Bool
     let onDelete: () -> Void

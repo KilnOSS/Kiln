@@ -38,6 +38,9 @@ struct MachineTable: View {
     let busy: Set<String>
     let onStart: (Item) -> Void
     let onStop: (Item) -> Void
+    let onClone: (Item) -> Void
+    let onExport: (Item) -> Void
+    let onPassthrough: (Item) -> Void
     let onDelete: (Item) -> Void
     let onSSHConfig: (Item) -> Void
     let onLogs: (Item) -> Void
@@ -93,7 +96,7 @@ struct MachineTable: View {
                     .menuStyle(.borderlessButton)
                     .menuIndicator(.hidden)
                     .accessibilityLabel("Actions for \(row.name)")
-                    .accessibilityHint("Start, stop, copy SSH, view logs or delete this machine")
+                    .accessibilityHint("Start, stop, clone, export, copy SSH, view logs or delete this machine")
                 }
             }.width(56)
         }
@@ -129,6 +132,15 @@ struct MachineTable: View {
         Button("Stop") { onStop(row.item) }
             .disabled(!state.canStop || working)
             .help(state.canStop ? "Shut this machine down; its disk is kept" : "The machine is already stopped")
+        Button("Clone…") { onClone(row.item) }
+            .disabled(state != .stopped || working)
+            .help(state == .stopped ? "Create an independent copy of this stopped machine" : "Stop the machine before cloning it")
+        Button("Export…") { onExport(row.item) }
+            .disabled(state != .stopped || working)
+            .help(state == .stopped ? "Save a package without Kiln's SSH private key; guest files are included" : "Stop the machine before exporting it")
+        Button("Devices…") { onPassthrough(row.item) }
+            .disabled(state != .stopped || working)
+            .help(state == .stopped ? "Configure USB or serial passthrough for the next start" : "Stop the machine before changing device passthrough")
         Button("SSH Config") { onSSHConfig(row.item) }
             .disabled(!state.canSSH || working)
             .help(state.canSSH ? "Copy the SSH stanza to the clipboard" : "Start the machine first")
@@ -138,6 +150,200 @@ struct MachineTable: View {
         Divider()
         Button("Delete…", role: .destructive) { onDelete(row.item) }
             .disabled(state == .absent)
+    }
+}
+
+struct MachinePassthroughTarget: Identifiable {
+    let item: Item
+    var id: String { item.key }
+}
+
+struct MachinePassthroughSheet: View {
+    let item: Item
+    let onApply: (String, String) -> Void
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var usb: String
+    @State private var serial: String
+    @FocusState private var usbFocused: Bool
+
+    init(item: Item, onApply: @escaping (String, String) -> Void) {
+        self.item = item
+        self.onApply = onApply
+        _usb = State(initialValue: item.machine?.usbPassthrough ?? "")
+        _serial = State(initialValue: item.machine?.serialPassthrough ?? "")
+    }
+
+    private var usbProblem: String? {
+        guard !usb.isEmpty else { return nil }
+        let parts = usb.split(separator: ":", omittingEmptySubsequences: false)
+        guard parts.count == 2,
+              parts.allSatisfy({ part in
+                  part.count == 4 && part.allSatisfy {
+                      "0123456789abcdefABCDEF".contains($0)
+                  }
+              })
+        else { return "Use four hex digits for each ID, as vendor:product." }
+        return nil
+    }
+
+    private var serialProblem: String? {
+        guard !serial.isEmpty else { return nil }
+        guard serial.hasPrefix("/dev/cu."),
+              !serial.contains(" "),
+              !serial.contains("..")
+        else { return "Use an absolute /dev/cu.* serial device path." }
+        return nil
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Label("Devices for \(item.name)", systemImage: "cable.connector")
+                .font(.title2.bold())
+            Text("Choose host devices before the machine starts. USB and serial passthrough is applied only at boot; starting the machine while a device is unavailable may fail.")
+                .font(.callout)
+                .fixedSize(horizontal: false, vertical: true)
+            TextField("USB vendor:product", text: $usb, prompt: Text("046d:c534"))
+                .textFieldStyle(.roundedBorder)
+                .focused($usbFocused)
+                .accessibilityLabel("USB vendor and product IDs")
+                .accessibilityHint("Four hex digits, separated by a colon")
+            if let problem = usbProblem {
+                Text(problem).font(.caption).foregroundStyle(.red)
+                    .accessibilityLabel("USB device problem: \(problem)")
+            }
+            TextField("Serial device", text: $serial, prompt: Text("/dev/cu.usbserial-123"))
+                .textFieldStyle(.roundedBorder)
+                .accessibilityLabel("Serial device path")
+                .accessibilityHint("An absolute /dev/cu device path")
+            if let problem = serialProblem {
+                Text(problem).font(.caption).foregroundStyle(.red)
+                    .accessibilityLabel("Serial device problem: \(problem)")
+            }
+            HStack {
+                Button("Cancel", role: .cancel) { dismiss() }
+                    .keyboardShortcut(.cancelAction)
+                Spacer()
+                Button("Apply") { onApply(usb, serial) }
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(usbProblem != nil || serialProblem != nil)
+                    .accessibilityHint("Updates host device passthrough for this machine")
+            }
+        }
+        .padding(24)
+        .frame(width: 500)
+        .onAppear { usbFocused = true }
+    }
+}
+
+// MARK: - Clone
+
+struct MachineCloneSheet: View {
+    let item: Item
+    let existing: [String]
+    let onClone: (String) -> Void
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var name = ""
+    @FocusState private var nameFocused: Bool
+
+    private var problem: String? {
+        MachinePresentation.nameProblem(name, existing: existing)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Label("Clone \(item.name)", systemImage: "plus.square.on.square")
+                .font(.title2.bold())
+            Text("Kiln copies the stopped machine into an independent disk. The clone stays stopped; its machine ID and SSH identity are refreshed on its first boot.")
+                .font(.callout)
+                .fixedSize(horizontal: false, vertical: true)
+            TextField("New machine name", text: $name, prompt: Text("dev-copy"))
+                .textFieldStyle(.roundedBorder)
+                .focused($nameFocused)
+                .accessibilityLabel("Clone machine name")
+                .accessibilityHint("Lowercase letters, digits and hyphens")
+            if let problem, !name.isEmpty {
+                Text(problem)
+                    .font(.caption).foregroundStyle(.red)
+                    .accessibilityLabel("Name problem: \(problem)")
+            }
+            HStack {
+                Button("Cancel", role: .cancel) { dismiss() }
+                    .keyboardShortcut(.cancelAction)
+                Spacer()
+                Button("Clone Machine") { onClone(name) }
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(problem != nil)
+                    .accessibilityHint(problem ?? "Creates a stopped independent copy")
+            }
+        }
+        .padding(24)
+        .frame(width: 460)
+        .onAppear { nameFocused = true }
+    }
+}
+
+struct MachinePackageURL: Identifiable {
+    let url: URL
+    var id: URL { url }
+}
+
+struct MachineImportSheet: View {
+    let package: URL
+    let existing: [String]
+    let onImport: (String) -> Void
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var name: String
+    @FocusState private var nameFocused: Bool
+
+    init(package: URL, existing: [String], onImport: @escaping (String) -> Void) {
+        self.package = package
+        self.existing = existing
+        self.onImport = onImport
+        _name = State(initialValue: package.deletingPathExtension().lastPathComponent)
+    }
+
+    private var problem: String? {
+        MachinePresentation.nameProblem(name, existing: existing)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Label("Import Linux Machine", systemImage: "square.and.arrow.down")
+                .font(.title2.bold())
+            Text(package.path)
+                .font(.caption.monospaced())
+                .foregroundStyle(.secondary)
+                .lineLimit(2)
+                .textSelection(.enabled)
+            Text("The package includes the guest disk and pinned Ubuntu base image, but not Kiln's SSH private key. Kiln creates a new key and refreshes the guest identity on first boot.")
+                .font(.callout)
+                .fixedSize(horizontal: false, vertical: true)
+            TextField("New machine name", text: $name)
+                .textFieldStyle(.roundedBorder)
+                .focused($nameFocused)
+                .accessibilityLabel("Imported machine name")
+                .accessibilityHint("Lowercase letters, digits and hyphens")
+            if let problem, !name.isEmpty {
+                Text(problem)
+                    .font(.caption).foregroundStyle(.red)
+                    .accessibilityLabel("Name problem: \(problem)")
+            }
+            HStack {
+                Button("Cancel", role: .cancel) { dismiss() }
+                    .keyboardShortcut(.cancelAction)
+                Spacer()
+                Button("Import Machine") { onImport(name) }
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(problem != nil)
+                    .accessibilityHint(problem ?? "Creates a stopped machine from this package")
+            }
+        }
+        .padding(24)
+        .frame(width: 500)
+        .onAppear { nameFocused = true }
     }
 }
 

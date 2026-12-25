@@ -25,10 +25,23 @@ pub(crate) fn context_endpoint(home: &Path) -> String {
 pub(crate) fn ensure_context(home: &Path) -> Result<String> {
     let endpoint = context_endpoint(home);
     let inspect = Command::new("docker")
-        .args(["context", "inspect", "kiln"])
+        .args([
+            "context",
+            "inspect",
+            "kiln",
+            "--format",
+            "{{.Endpoints.docker.Host}}",
+        ])
         .output();
-    if matches!(inspect, Ok(out) if out.status.success()) {
-        return Ok(format!("Docker context 'kiln' already exists ({endpoint})"));
+    if let Ok(output) = inspect {
+        if output.status.success() {
+            let actual = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+            ensure!(
+                actual == endpoint,
+                "A Docker context named 'kiln' already exists with endpoint {actual:?}, not {endpoint:?}. It was left unchanged."
+            );
+            return Ok(context_instructions("Docker context 'kiln' is ready."));
+        }
     }
     let docker_host = format!("host={endpoint}");
     checked(Command::new("docker").args([
@@ -40,7 +53,16 @@ pub(crate) fn ensure_context(home: &Path) -> Result<String> {
         "--docker",
         &docker_host,
     ]))?;
-    Ok("Created Docker context 'kiln'. Try: docker --context kiln ps".to_owned())
+    Ok(context_instructions("Created Docker context 'kiln'."))
+}
+
+fn context_instructions(status: &str) -> String {
+    format!(
+        "{status} The active Docker context was not changed. Try:\n\
+         docker --context kiln ps\n\
+         docker --context kiln compose up -d\n\
+         docker --context kiln buildx ls"
+    )
 }
 
 /// Append `s` to `out` as one POSIX shell word. Each embedded single quote
@@ -275,6 +297,14 @@ mod tests {
             context_endpoint(std::path::Path::new("/Users/x/.kiln")),
             "unix:///Users/x/.kiln/docker.sock"
         );
+    }
+
+    #[test]
+    fn context_instructions_cover_compose_and_buildx_without_switching_context() {
+        let instructions = context_instructions("Created Docker context 'kiln'.");
+        assert!(instructions.contains("active Docker context was not changed"));
+        assert!(instructions.contains("docker --context kiln compose up -d"));
+        assert!(instructions.contains("docker --context kiln buildx ls"));
     }
 
     #[test]

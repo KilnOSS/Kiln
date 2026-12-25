@@ -10,6 +10,10 @@ struct WorkspaceToolbar: View {
     let onCompose: () -> Void
     let onQuickDatabase: () -> Void
     let onNew: () -> Void
+    let onMachineImport: () -> Void
+    let onContainerFilesystemImport: () -> Void
+    let selectedContainerCount: Int
+    let onBatchAction: (String) -> Void
     let onPalette: () -> Void
     let onLoadImage: () -> Void
 
@@ -41,6 +45,24 @@ struct WorkspaceToolbar: View {
             Button("Quick Database", systemImage: "cylinder.split.1x2") { onQuickDatabase() }
                 .disabled(busy || !hasSnapshot)
                 .help("Start PostgreSQL, MySQL, or Redis with persistent storage")
+            if runtime == .docker {
+                Button("Import FS", systemImage: "shippingbox") { onContainerFilesystemImport() }
+                    .disabled(busy)
+                    .help("Import a container filesystem tar as a Docker image")
+            }
+            if selectedContainerCount > 1 {
+                Menu("Batch") {
+                    Button("Start Selected") { onBatchAction("start") }
+                    Button("Stop Selected") { onBatchAction("stop") }
+                    Button("Restart Selected") { onBatchAction("restart") }
+                    Divider()
+                    Button("Remove Selected…", role: .destructive) {
+                        onBatchAction("delete")
+                    }
+                }
+                .disabled(busy)
+                .help("Apply a lifecycle action to \(selectedContainerCount) selected containers")
+            }
         }
         if resource == .images {
             Button("Load Image", systemImage: "square.and.arrow.down") { onLoadImage() }
@@ -60,6 +82,10 @@ struct WorkspaceToolbar: View {
                 Button("Compose", systemImage: "square.stack.3d.up") { onCompose() }
                     .disabled(busy || !hasSnapshot)
                     .help(runtime == .docker ? "Run a Compose file in the Docker VM" : "Run a Compose project with Apple Container")
+            } else {
+                Button("Import", systemImage: "square.and.arrow.down") { onMachineImport() }
+                    .disabled(busy)
+                    .help("Import a portable Linux machine package")
             }
             Button("New", systemImage: "plus") { onNew() }
                 .disabled(busy || !hasSnapshot)

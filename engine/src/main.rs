@@ -21,6 +21,123 @@ fn runtime_running(status: &str) -> bool {
     status.contains("running") && !status.contains("not running")
 }
 
+fn dashboard_stats(docker: bool, raw: &str) -> Result<Value> {
+    let (cpu, memory, network_rx, network_tx, processes) = if docker {
+        let value: Value = serde_json::from_str(raw).context("Unexpected stats format")?;
+        let value = value
+            .as_array()
+            .and_then(|items| items.first())
+            .unwrap_or(&value);
+        let text = |key: &str| value.get(key).and_then(Value::as_str).unwrap_or("");
+        let split = |key: &str| {
+            let text = text(key);
+            let (first, second) = text.split_once('/')?;
+            Some((first.trim(), second.trim()))
+        };
+        let memory = split("MemUsage").map(|(used, limit)| format!("{used} / {limit}"));
+        let (network_rx, network_tx) = split("NetIO").map_or((None, None), |(rx, tx)| {
+            (Some(rx.to_owned()), Some(tx.to_owned()))
+        });
+        (
+            nonempty(text("CPUPerc")),
+            memory,
+            network_rx,
+            network_tx,
+            nonempty(text("PIDs")),
+        )
+    } else {
+        let data: Vec<Value> = serde_json::from_str(raw).context("Unexpected stats format")?;
+        let stats = data.first().context("Unexpected stats format")?;
+        let number = |key: &str| stats.get(key).and_then(Value::as_u64).unwrap_or(0);
+        (
+            Some(crate::providers::apple::cpu_time(number("cpuUsageUsec"))),
+            Some(format!(
+                "{} / {}",
+                crate::engine::model::human_bytes(number("memoryUsageBytes")),
+                crate::engine::model::human_bytes(number("memoryLimitBytes"))
+            )),
+            Some(crate::engine::model::human_bytes(number("networkRxBytes"))),
+            Some(crate::engine::model::human_bytes(number("networkTxBytes"))),
+            Some(number("numProcesses").to_string()),
+        )
+    };
+
+    Ok(json!({
+        "cpu": cpu,
+        "memory": memory,
+        "networkRx": network_rx,
+        "networkTx": network_tx,
+        "processes": processes,
+        "health": Value::Null,
+        "restartCount": Value::Null,
+    }))
+}
+
+fn dashboard_runtime_details(raw: &str) -> Result<Value> {
+    let value: Value = serde_json::from_str(raw).context("Unexpected inspect format")?;
+    let container = value
+        .as_array()
+        .and_then(|items| items.first())
+        .unwrap_or(&value);
+    ensure!(container.is_object(), "Unexpected inspect format");
+    let state = container.get("State").or_else(|| container.get("state"));
+    let health = state
+        .and_then(|state| state.get("Health").or_else(|| state.get("health")))
+        .and_then(|health| health.get("Status").or_else(|| health.get("status")))
+        .and_then(Value::as_str);
+    let restart_count = container
+        .get("RestartCount")
+        .or_else(|| container.get("restartCount"))
+        .and_then(Value::as_u64);
+    Ok(json!({
+        "health": health,
+        "restartCount": restart_count,
+    }))
+}
+
+fn nonempty(value: &str) -> Option<String> {
+    (!value.is_empty()).then(|| value.to_owned())
+}
+
+fn network_create_args(docker: bool, name: &str, options: &[String]) -> Result<Vec<String>> {
+    let (ipv6, subnet) = match options {
+        [] => (false, None),
+        [flag] if flag == "--ipv6" => (true, None),
+        [flag, subnet] if flag == "--ipv6" => (true, Some(subnet.as_str())),
+        _ => bail!("Expected a network name and optional --ipv6 [subnet]"),
+    };
+    if let Some(subnet) = subnet {
+        let (address, prefix) = subnet
+            .split_once('/')
+            .context("IPv6 subnet must use CIDR notation, for example fd00:1234::/64")?;
+        address
+            .parse::<std::net::Ipv6Addr>()
+            .context("IPv6 subnet must contain an IPv6 address")?;
+        let prefix = prefix
+            .parse::<u8>()
+            .context("IPv6 subnet prefix must be between 1 and 128")?;
+        ensure!(
+            (1..=128).contains(&prefix),
+            "IPv6 subnet prefix must be between 1 and 128"
+        );
+    }
+
+    let mut args = Vec::with_capacity(4);
+    if docker {
+        if ipv6 {
+            args.push("--ipv6".to_owned());
+            if let Some(subnet) = subnet {
+                args.extend(["--subnet".to_owned(), subnet.to_owned()]);
+            }
+        }
+    } else if ipv6 {
+        let subnet = subnet.context("Apple Container requires an IPv6 subnet")?;
+        args.extend(["--subnet-v6".to_owned(), subnet.to_owned()]);
+    }
+    args.push(name.to_owned());
+    Ok(args)
+}
+
 /// Parse `delete <kind> <id>`. Kind first keeps the CLI consistent with the UI.
 fn delete_target(args: &[String]) -> Result<(&str, &str)> {
     let kind = args.first().context("Missing resource type")?;
@@ -248,6 +365,42 @@ fn run(args: &[String]) -> Result<Outcome> {
                 call("image load", &["image", "load", "-i", path])?
             }
         }
+        "container-export" => {
+            ensure!(
+                rest.len() == 2,
+                "Expected a container ID and an output file path"
+            );
+            let id = target(arg(0)?)?;
+            let path = host_path(arg(1)?)?;
+            let result = if d {
+                let mut cmd = command(true, &["export", id])?;
+                checked_to_file(&mut cmd, Path::new(path))
+                    .with_context(|| format!("{runtime} container export"))
+            } else {
+                call("container export", &["export", "--output", path, id]).map(|_| ())
+            };
+            if let Err(error) = result {
+                let _ = std::fs::remove_file(path);
+                return Err(error);
+            }
+            format!("Exported container filesystem to {path}")
+        }
+        "container-import" => {
+            ensure!(
+                rest.len() == 2,
+                "Expected a filesystem archive path and an image reference"
+            );
+            ensure!(
+                d,
+                "Importing a container filesystem as an image is currently Docker-only. Apple Container supports OCI image archives with Load Image."
+            );
+            let path = host_path(arg(0)?)?;
+            let reference = target(arg(1)?)?;
+            let input = File::open(path).with_context(|| format!("Could not open {path}"))?;
+            let mut cmd = command(true, &["import", "-", reference])?;
+            cmd.stdin(Stdio::from(input));
+            checked(&mut cmd).context("Docker container filesystem import")?
+        }
         // Volume archives: the guest volume is a plain directory, so tar reads
         // or writes it through one SSH session with no helper image.
         "volume-export" | "volume-import" => {
@@ -296,6 +449,14 @@ fn run(args: &[String]) -> Result<Outcome> {
                 let cmd = build_command(&rest[0], &rest[1], rest.get(2).map(String::as_str))?;
                 call("build", &cmd.iter().map(String::as_str).collect::<Vec<_>>())?
             }
+        }
+        "create-network" => {
+            let name = arg(0)?;
+            let args = network_create_args(d, name, &rest[1..])?;
+            let args = args.iter().map(String::as_str).collect::<Vec<_>>();
+            let mut command = vec!["network", "create"];
+            command.extend(args);
+            call("network create", &command)?
         }
         "create-volume" => call("volume create", &["volume", "create", arg(0)?])?,
         "launch" if !d => {
@@ -587,6 +748,31 @@ fn run(args: &[String]) -> Result<Outcome> {
             }
         }
         "stats" => call("stats", &["stats", "--no-stream", arg(0)?])?,
+        "dashboard" if !d => {
+            let id = arg(0)?;
+            let output = match call("stats", &["stats", "--no-stream", "--format", "json", id]) {
+                Ok(raw) => serde_json::to_string(&dashboard_stats(false, &raw)?)?,
+                Err(error) if rejects_json_format(&format!("{error:#}")) => {
+                    let raw = call("stats", &["stats", "--no-stream", id])?;
+                    serde_json::to_string(&json!({"summary": stats_line(&raw)?}))?
+                }
+                Err(error) => return Err(error),
+            };
+            output
+        }
+        "dashboard" => {
+            let id = arg(0)?;
+            let raw = call(
+                "stats",
+                &["stats", "--no-stream", "--format", "{{json .}}", id],
+            )?;
+            let inspect = call("inspect", &["inspect", id])?;
+            let mut stats = dashboard_stats(true, &raw)?;
+            let details = dashboard_runtime_details(&inspect)?;
+            stats["health"] = details["health"].clone();
+            stats["restartCount"] = details["restartCount"].clone();
+            serde_json::to_string(&stats)?
+        }
         "exec" => {
             // `exec -it <id> [command]` is the interactive form; every other
             // shape keeps the one-shot JSON contract below.
@@ -663,7 +849,93 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::{add_docker_host_gateway, checkpoint_name, delete_target, run, runtime_running};
+    use super::{
+        add_docker_host_gateway, checkpoint_name, dashboard_runtime_details, dashboard_stats,
+        delete_target, network_create_args, run, runtime_running,
+    };
+
+    #[test]
+    fn network_creation_supports_provider_specific_ipv6() {
+        let docker = network_create_args(
+            true,
+            "dev",
+            &["--ipv6".to_owned(), "fd00:1234::/64".to_owned()],
+        )
+        .unwrap();
+        assert_eq!(docker, ["--ipv6", "--subnet", "fd00:1234::/64", "dev"]);
+
+        let apple = network_create_args(
+            false,
+            "dev",
+            &["--ipv6".to_owned(), "fd00:1234::/64".to_owned()],
+        )
+        .unwrap();
+        assert_eq!(apple, ["--subnet-v6", "fd00:1234::/64", "dev"]);
+        assert_eq!(
+            network_create_args(true, "dev", &["--ipv6".to_owned()]).unwrap(),
+            ["--ipv6", "dev"]
+        );
+    }
+
+    #[test]
+    fn dashboard_stats_normalize_both_provider_shapes() {
+        let apple = dashboard_stats(
+            false,
+            r#"[{"cpuUsageUsec":2500,"memoryUsageBytes":4096,"memoryLimitBytes":8192,"networkRxBytes":12,"networkTxBytes":34,"numProcesses":2}]"#,
+        )
+        .unwrap();
+        assert_eq!(apple["cpu"], "2.5ms");
+        assert_eq!(apple["memory"], "4 KiB / 8 KiB");
+        assert_eq!(apple["networkRx"], "12 B");
+        assert_eq!(apple["networkTx"], "34 B");
+        assert_eq!(apple["processes"], "2");
+
+        let docker = dashboard_stats(
+            true,
+            r#"{"CPUPerc":"12.50%","MemUsage":"4.1MiB / 1GiB","NetIO":"2.3kB / 1.1kB","PIDs":"7"}"#,
+        )
+        .unwrap();
+        assert_eq!(docker["cpu"], "12.50%");
+        assert_eq!(docker["memory"], "4.1MiB / 1GiB");
+        assert_eq!(docker["networkRx"], "2.3kB");
+        assert_eq!(docker["networkTx"], "1.1kB");
+        assert_eq!(docker["processes"], "7");
+    }
+
+    #[test]
+    fn dashboard_stats_reject_unexpected_provider_shapes() {
+        assert!(dashboard_stats(false, "not json").is_err());
+        assert!(dashboard_stats(false, "[]").is_err());
+        assert!(dashboard_stats(true, "not json").is_err());
+    }
+
+    #[test]
+    fn dashboard_runtime_details_extract_health_and_restart_count() {
+        let details = dashboard_runtime_details(
+            r#"[{"RestartCount":3,"State":{"Health":{"Status":"healthy"}}}]"#,
+        )
+        .unwrap();
+        assert_eq!(details["health"], "healthy");
+        assert_eq!(details["restartCount"], 3);
+
+        let no_health = dashboard_runtime_details(r#"[{"RestartCount":0,"State":{}}]"#).unwrap();
+        assert!(no_health["health"].is_null());
+        assert_eq!(no_health["restartCount"], 0);
+        assert!(dashboard_runtime_details("not json").is_err());
+    }
+
+    #[test]
+    fn network_creation_rejects_invalid_ipv6_options() {
+        assert!(network_create_args(false, "dev", &["--ipv6".to_owned()]).is_err());
+        for subnet in ["192.0.2.0/24", "fd00::/129", "fd00::/zero", "not-cidr"] {
+            assert!(
+                network_create_args(true, "dev", &["--ipv6".to_owned(), subnet.to_owned()])
+                    .is_err(),
+                "accepted {subnet}"
+            );
+        }
+        assert!(network_create_args(true, "dev", &["--subnet".to_owned()]).is_err());
+    }
 
     #[test]
     fn host_gateway_option_is_docker_only() {
@@ -711,6 +983,27 @@ mod tests {
         assert!(run(&args(&["apple", "image-save", "alpine", "relative.tar"])).is_err());
         assert!(run(&args(&["docker", "image-save", "-bad", "/tmp/x.tar"])).is_err());
         assert!(run(&args(&["apple", "image-load"])).is_err());
+        assert!(run(&args(&[
+            "apple",
+            "container-export",
+            "abc123",
+            "relative.tar"
+        ]))
+        .is_err());
+        assert!(run(&args(&[
+            "docker",
+            "container-export",
+            "abc123",
+            "relative.tar"
+        ]))
+        .is_err());
+        assert!(run(&args(&[
+            "apple",
+            "container-import",
+            "/tmp/rootfs.tar",
+            "kiln/imported:latest"
+        ]))
+        .is_err());
         // A missing input file fails on the host, before any runtime call.
         assert!(run(&args(&[
             "docker",

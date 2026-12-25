@@ -49,6 +49,7 @@ struct Workspace: View {
     @State private var updateStatus: UpdateStatus?
     @State private var showUpdate = false
     @State private var showStorage = false
+    @State private var showOpenPorts = false
     @State private var message = ""
     /// Keep the tail of long session output so memory stays bounded.
     private static let messageLimit = 256 * 1024
@@ -61,7 +62,10 @@ struct Workspace: View {
     @State private var showRun = false
     @State private var showQuickDatabase = false
     @State private var port = ""
+    @State private var dockerHostNetwork = false
     @State private var showCreate = false
+    @State private var ipv6Enabled = false
+    @State private var ipv6Subnet = ""
     @State private var showCompose = false
     /// Machines have their own create form; the run sheet never opens for them.
     @State private var showMachineCreate = false
@@ -69,13 +73,19 @@ struct Workspace: View {
     @State private var machineCPUs = 2
     @State private var machineMemory = 2048
     @State private var machineLogs: Item?
+    @State private var machineCloneTarget: Item?
+    @State private var machineImportTarget: MachinePackageURL?
+    @State private var machinePassthroughTarget: MachinePassthroughTarget?
+    @State private var containerImportTarget: ContainerArchiveTarget?
     @State private var machineDelete: Item?
     @State private var checkpointTarget: Item?
     @State private var confirmStop = false
     @State private var confirmDelete = false
+    @State private var confirmBatchDelete = false
     @State private var removal: RemovalRequest?
     @State private var selected: Item?
     @State private var selection: Item.ID?
+    @State private var selectedRows: Set<Item.ID> = []
     @State private var statsTarget: Item?
     @State private var logsTarget: Item?
     @State private var shellTarget: Item?
@@ -192,6 +202,7 @@ struct Workspace: View {
                 snapshot: snapshot,
                 busy: busy,
                 onStorage: { showStorage = true },
+                onOpenPorts: { showOpenPorts = true },
                 onSocket: { act("Docker socket", ["socket"]) },
                 onSocketStop: { act("Stop Docker socket", ["socket-stop"]) },
                 onCreateDockerContext: { act("Docker context", ["context"]) },
@@ -221,6 +232,11 @@ struct Workspace: View {
                         onCompose: { pickCompose() },
                         onQuickDatabase: { showQuickDatabase = true },
                         onNew: { newItem() },
+                        onMachineImport: { pickMachinePackage() },
+                        onContainerFilesystemImport: { pickContainerArchive() },
+                        selectedContainerCount: resource == .containers
+                            ? selectedContainerRows.count : 0,
+                        onBatchAction: { beginBatchAction($0) },
                         onPalette: { showPalette = true },
                         onLoadImage: { loadImage() }
                     )
@@ -238,6 +254,18 @@ struct Workspace: View {
             Button(request.actionTitle, role: .destructive) { remove(request) }
         } message: { request in
             Text(request.message)
+        }
+        .confirmationDialog(
+            "Remove \(selectedContainerRows.count) selected containers?",
+            isPresented: $confirmBatchDelete,
+            titleVisibility: .visible
+        ) {
+            Button("Remove Selected Containers", role: .destructive) {
+                performBatchAction("delete")
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("This permanently removes the selected containers. Their images and volumes are kept.")
         }
         .alert(updateStatus?.title ?? "Software Update", isPresented: $showUpdate) {
             if let url = updateStatus?.downloadURL {
@@ -267,7 +295,10 @@ struct Workspace: View {
         .sheet(isPresented: $showCreate) {
             CreateSheet(
                 resource: resource,
+                runtime: runtime,
                 name: $name,
+                ipv6Enabled: $ipv6Enabled,
+                ipv6Subnet: $ipv6Subnet,
                 isPresented: $showCreate,
                 focused: $focused,
                 onCreate: { create() }
@@ -280,6 +311,7 @@ struct Workspace: View {
                 name: $name,
                 command: $command,
                 port: $port,
+                dockerHostNetwork: $dockerHostNetwork,
                 network: $network,
                 volume: $volume,
                 folder: $folder,
@@ -301,7 +333,9 @@ struct Workspace: View {
                         let args = port.isEmpty
                             ? ["run", name, image]
                             : ["run-published", name, image, port]
-                        act("Run", args + (command.isEmpty ? [] : ["sh", "-c", command]))
+                        let networkArgs = dockerHostNetwork ? ["--network", "host"] : []
+                        act("Run", args + networkArgs
+                            + (command.isEmpty ? [] : ["sh", "-c", command]))
                     }
                 }
             )
@@ -344,6 +378,30 @@ struct Workspace: View {
         .sheet(item: $machineLogs) { item in
             MachineLogsSheet(item: item)
         }
+        .sheet(item: $machineCloneTarget) { item in
+            MachineCloneSheet(
+                item: item,
+                existing: (snapshot?.items ?? []).map(\.name),
+                onClone: { name in cloneMachine(item, name: name) }
+            )
+        }
+        .sheet(item: $machineImportTarget) { target in
+            MachineImportSheet(
+                package: target.url,
+                existing: (snapshot?.items ?? []).map(\.name),
+                onImport: { name in importMachine(target.url, name: name) }
+            )
+        }
+        .sheet(item: $machinePassthroughTarget) { target in
+            MachinePassthroughSheet(item: target.item) { usb, serial in
+                setMachinePassthrough(target.item, usb: usb, serial: serial)
+            }
+        }
+        .sheet(item: $containerImportTarget) { target in
+            ContainerImportSheet(archive: target.url) { reference in
+                importContainerFilesystem(target.url, as: reference)
+            }
+        }
         .sheet(item: $machineDelete) { item in
             MachineDeleteSheet(item: item) { stopFirst in
                 deleteMachine(item, stopFirst: stopFirst)
@@ -360,7 +418,7 @@ struct Workspace: View {
             )
         }
         .sheet(item: $statsTarget) { item in
-            LiveStats(runtime: runtime, item: item)
+            ContainerDashboard(runtime: runtime, item: item)
         }
         .sheet(item: $logsTarget) { item in
             LogSheet(runtime: runtime, item: item)
@@ -387,6 +445,9 @@ struct Workspace: View {
         .sheet(isPresented: $showStorage) {
             StorageSheet(runtime: runtime, isPresented: $showStorage)
         }
+        .sheet(isPresented: $showOpenPorts) {
+            OpenPortsSheet()
+        }
         .sheet(isPresented: $showPalette, onDismiss: runPendingCommand) {
             CommandPalette(context: commandContext) { invocation in
                 pendingCommand = invocation
@@ -404,6 +465,7 @@ struct Workspace: View {
             // serves another namespace's rows. Clear the table while it loads.
             guard resource.isKubernetes else { return }
             selection = nil
+            selectedRows = []
             snapshot = nil
             rows = []
             refresh = UUID()
@@ -481,20 +543,30 @@ struct Workspace: View {
             deleteSelection: { deleteSelected() },
             statsForSelection: {
                 if resource == .containers,
-                   let item = rows.first(where: { $0.id == selection })?.item { statsTarget = item }
+                   let item = commandSelectedRow?.item { statsTarget = item }
             },
             compose: { pickCompose() },
             openPalette: { showPalette = true },
-            selectedItem: rows.first(where: { $0.id == selection })?.item,
-            selectedContainer: resource == .containers ? rows.first(where: { $0.id == selection })?.item : nil,
+            selectedItem: commandSelectedRow?.item,
+            selectedContainer: resource == .containers ? commandSelectedRow?.item : nil,
             sidebarVisible: sidebarVisible,
             runtime: runtime
         )
     }
 
     private var commandSubject: CommandSubject? {
-        rows.first(where: { $0.id == selection })
-            .map { CommandSubject(row: $0, resource: resource) }
+        commandSelectedRow.map { CommandSubject(row: $0, resource: resource) }
+    }
+
+    private var selectedContainerRows: [Row] {
+        rows.filter { selectedRows.contains($0.id) }
+    }
+
+    private var commandSelectedRow: Row? {
+        if resource == .machines {
+            return rows.first(where: { $0.id == selection })
+        }
+        return rows.first(where: { selectedRows.contains($0.id) })
     }
 
     private var commandContext: CommandContext {
@@ -506,9 +578,12 @@ struct Workspace: View {
             hasSnapshot: snapshot?.items != nil,
             sidebarVisible: sidebarVisible,
             subject: commandSubject,
+            selectedContainerCount: resource == .containers ? selectedContainerRows.count : 0,
             blockingSheetPresented: showResult || showRun || showQuickDatabase || showCreate
                 || showCompose || showUpdate || showStorage || showMachineCreate
-                || machineLogs != nil || machineDelete != nil
+                || machineLogs != nil || machineCloneTarget != nil || machineDelete != nil
+                || machineImportTarget != nil || machinePassthroughTarget != nil
+                || containerImportTarget != nil
                 || statsTarget != nil || logsTarget != nil || shellTarget != nil
                 || guestShellShown
                 || logTarget != nil || kubeconfig != nil || forwardRequest != nil,
@@ -554,6 +629,8 @@ struct Workspace: View {
         case .openCreateSheet(let page):
             resource = page
             name = ""
+            ipv6Enabled = false
+            ipv6Subnet = ""
             showCreate = true
         case .openCompose:
             actions.compose()
@@ -585,6 +662,8 @@ struct Workspace: View {
                 removal = request
                 confirmDelete = true
             }
+        case .batchAction(let verb):
+            beginBatchAction(verb)
         case .engine(let caption, let arguments):
             if resource == .machines {
                 machineEngine(caption, arguments)
@@ -660,6 +739,9 @@ struct Workspace: View {
                     busy: inFlight,
                     onStart: { machineAct("start", $0) },
                     onStop: { machineAct("stop", $0) },
+                    onClone: { machineCloneTarget = $0 },
+                    onExport: { exportMachine($0) },
+                    onPassthrough: { machinePassthroughTarget = MachinePassthroughTarget(item: $0) },
                     onDelete: { machineDelete = $0 },
                     onSSHConfig: { copySSHConfig($0) },
                     onLogs: { machineLogs = $0 },
@@ -687,7 +769,7 @@ struct Workspace: View {
                     ResourceTable(
                         rows: rows,
                         resource: resource,
-                        selection: $selection,
+                        selection: $selectedRows,
                         sortOrder: sortBinding,
                         differentiateWithoutColor: differentiateWithoutColor,
                         onDelete: { deleteSelected() },
@@ -728,6 +810,7 @@ struct Workspace: View {
             Button("Run shell command…") { console(item) }
             Button("Live resource usage…") { statsTarget = item }
         }
+        Button("Export Filesystem…") { exportContainerFilesystem(row) }
         if resource == .containers,
            domainsProxy.domainNames.contains(item.name.lowercased()) {
             if case .running(let port) = domainsProxy.status,
@@ -910,6 +993,8 @@ struct Workspace: View {
         snapshot = nil
         baseRows = []
         rows = []
+        selection = nil
+        selectedRows = []
         pending = [:]
         settled = []
         inFlight = []
@@ -1050,18 +1135,99 @@ struct Workspace: View {
             showMachineCreate = true
         } else if resource == .networks || resource == .volumes {
             name = ""
+            ipv6Enabled = false
+            ipv6Subnet = ""
             showCreate = true
         } else { prepareRun() }
     }
 
     private func deleteSelected() {
-        guard let row = rows.first(where: { $0.id == selection }) else { return }
         if resource == .machines {
+            guard let row = rows.first(where: { $0.id == selection }) else { return }
             machineDelete = row.item
             return
         }
+        if resource == .containers, selectedContainerRows.count > 1 {
+            confirmBatchDelete = true
+            return
+        }
+        guard let row = commandSelectedRow else { return }
         removal = RemovalRequest(item: row.item, resource: resource)
         confirmDelete = true
+    }
+
+    private func beginBatchAction(_ verb: String) {
+        let targets = selectedContainerRows
+        guard resource == .containers, !targets.isEmpty, !busy else { return }
+        guard targets.allSatisfy({ !inFlight.contains($0.item.key) }) else {
+            title = "Batch Action"
+            message = "Wait for the selected container actions to finish before starting another batch."
+            showResult = true
+            return
+        }
+        if let problem = ContainerBatchAction.problem(
+            verb,
+            selectedCount: targets.count,
+            runningCount: targets.filter(\.running).count
+        ) {
+            title = "Batch \(verb.capitalized)"
+            message = problem
+            showResult = true
+            return
+        }
+        if verb == "delete" {
+            confirmBatchDelete = true
+        } else {
+            performBatchAction(verb)
+        }
+    }
+
+    private func performBatchAction(_ verb: String) {
+        let targets = selectedContainerRows
+        guard resource == .containers, !targets.isEmpty, !busy else { return }
+        let provider = runtime
+        let overlay = PendingAction.forAction(verb)
+        busy = true
+        for row in targets {
+            inFlight.insert(row.item.key)
+            if let overlay { pending[row.item.key] = overlay }
+        }
+        rebuildRows()
+        AccessibilityNotification.Announcement(
+            "\(verb.capitalized) \(targets.count) selected containers").post()
+        Task {
+            var failures: [String] = []
+            for row in targets {
+                let args = verb == "delete"
+                    ? ["delete", "container", row.item.key]
+                    : [verb, row.item.key]
+                let reply = await Reply.request(
+                    provider,
+                    args,
+                    timeout: Reply.actionTimeout
+                )
+                if let error = reply.error {
+                    failures.append("\(row.name): \(error)")
+                    pending[row.item.key] = nil
+                    inFlight.remove(row.item.key)
+                    settled.remove(row.item.key)
+                } else if overlay != nil {
+                    settled.insert(row.item.key)
+                } else {
+                    inFlight.remove(row.item.key)
+                }
+            }
+            busy = false
+            inventory.invalidate(provider)
+            if runtime == provider { refresh = UUID() }
+            if !failures.isEmpty {
+                title = "Batch \(verb.capitalized) Incomplete"
+                message = failures.joined(separator: "\n")
+                showResult = true
+                AccessibilityNotification.Announcement(
+                    "Batch \(verb) completed with \(failures.count) failures").post()
+            }
+        }
     }
 
     /// On-demand only: no request is made until the user asks. A failure is
@@ -1081,7 +1247,14 @@ struct Workspace: View {
     private func create() {
         guard !name.isEmpty else { return }
         showCreate = false
-        act("Create", [resource == .networks ? "create-network" : "create-volume", name])
+        if resource == .networks {
+            let options = ipv6Enabled
+                ? ["--ipv6"] + (ipv6Subnet.isEmpty ? [] : [ipv6Subnet])
+                : []
+            act("Create", ["create-network", name] + options)
+        } else {
+            act("Create", ["create-volume", name])
+        }
     }
 
     private func prepareRun(_ ref: String = "") {
@@ -1100,6 +1273,34 @@ struct Workspace: View {
             .replacingOccurrences(of: ":", with: "-") + ".tar"
         guard panel.runModal() == .OK, let url = panel.url else { return }
         act("Save Image", ["image-save", reference, url.path])
+    }
+
+    private func exportContainerFilesystem(_ row: Row) {
+        let panel = NSSavePanel()
+        panel.title = "Export Container Filesystem"
+        panel.prompt = "Export"
+        panel.canCreateDirectories = true
+        panel.nameFieldStringValue =
+            row.name.replacingOccurrences(of: "/", with: "-") + ".tar"
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        act("Export Container Filesystem", ["container-export", row.item.key, url.path])
+    }
+
+    private func pickContainerArchive() {
+        guard runtime == .docker else { return }
+        let panel = NSOpenPanel()
+        panel.title = "Import Container Filesystem"
+        panel.prompt = "Choose Archive"
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        containerImportTarget = ContainerArchiveTarget(url: url)
+    }
+
+    private func importContainerFilesystem(_ archive: URL, as reference: String) {
+        guard runtime == .docker, !busy else { return }
+        containerImportTarget = nil
+        act("Import Container Filesystem", ["container-import", archive.path, reference])
     }
 
     /// Export a Docker VM volume as a tar on the Mac. The engine tars the
@@ -1421,6 +1622,133 @@ struct Workspace: View {
             } else {
                 AccessibilityNotification.Announcement(
                     reply.output ?? "Created \(name)").post()
+            }
+            inventory.invalidate(.machines)
+            refresh = UUID()
+        }
+    }
+
+    private func cloneMachine(_ item: Item, name: String) {
+        let existing = (snapshot?.items ?? []).map(\.name)
+        guard MachinePresentation.nameProblem(name, existing: existing) == nil,
+              !busy, !inFlight.contains(item.key) else { return }
+        machineCloneTarget = nil
+        inFlight.insert(item.key)
+        busy = true
+        AccessibilityNotification.Announcement("Cloning \(item.name) as \(name)").post()
+        Task {
+            let reply = await Reply.request(
+                provider: "machine",
+                ["clone", item.name, name],
+                timeout: Reply.actionTimeout
+            )
+            busy = false
+            inFlight.remove(item.key)
+            if let error = reply.error {
+                title = "Clone Machine"
+                message = error
+                showResult = true
+                AccessibilityNotification.Announcement(
+                    "Cloning \(item.name) failed. \(error)").post()
+            } else {
+                AccessibilityNotification.Announcement(
+                    reply.output ?? "Cloned \(item.name) as \(name)").post()
+            }
+            inventory.invalidate(.machines)
+            refresh = UUID()
+        }
+    }
+
+    private func pickMachinePackage() {
+        let panel = NSOpenPanel()
+        panel.title = "Import Linux Machine"
+        panel.prompt = "Choose Package"
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.allowsMultipleSelection = false
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        machineImportTarget = MachinePackageURL(url: url)
+    }
+
+    private func exportMachine(_ item: Item) {
+        guard !busy, !inFlight.contains(item.key) else { return }
+        let panel = NSSavePanel()
+        panel.title = "Export Linux Machine"
+        panel.prompt = "Export"
+        panel.canCreateDirectories = true
+        panel.nameFieldStringValue = "\(item.name).kiln-machine"
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        performMachinePackageAction(
+            "Export Machine",
+            args: ["export", item.name, url.path],
+            rowKey: item.key
+        )
+    }
+
+    private func importMachine(_ package: URL, name: String) {
+        let existing = (snapshot?.items ?? []).map(\.name)
+        guard MachinePresentation.nameProblem(name, existing: existing) == nil,
+              !busy else { return }
+        machineImportTarget = nil
+        performMachinePackageAction(
+            "Import Machine",
+            args: ["import", package.path, name],
+            rowKey: nil
+        )
+    }
+
+    private func setMachinePassthrough(_ item: Item, usb: String, serial: String) {
+        guard !busy, !inFlight.contains(item.key) else { return }
+        machinePassthroughTarget = nil
+        inFlight.insert(item.key)
+        busy = true
+        Task {
+            let reply = await Reply.request(
+                provider: "machine",
+                ["set-passthrough", item.name, usb.lowercased(), serial],
+                timeout: Reply.actionTimeout
+            )
+            busy = false
+            inFlight.remove(item.key)
+            if let error = reply.error {
+                title = "Device Passthrough"
+                message = error
+                showResult = true
+                AccessibilityNotification.Announcement(
+                    "Updating device passthrough failed. \(error)").post()
+            } else {
+                AccessibilityNotification.Announcement(
+                    reply.output ?? "Device passthrough updated").post()
+            }
+            inventory.invalidate(.machines)
+            refresh = UUID()
+        }
+    }
+
+    private func performMachinePackageAction(
+        _ title: String,
+        args: [String],
+        rowKey: String?
+    ) {
+        guard !busy else { return }
+        if let rowKey { inFlight.insert(rowKey) }
+        busy = true
+        AccessibilityNotification.Announcement("\(title) in progress").post()
+        Task {
+            let reply = await Reply.request(
+                provider: "machine",
+                args,
+                timeout: Reply.actionTimeout
+            )
+            busy = false
+            if let rowKey { inFlight.remove(rowKey) }
+            if let error = reply.error {
+                self.title = title
+                message = error
+                showResult = true
+                AccessibilityNotification.Announcement("\(title) failed. \(error)").post()
+            } else {
+                AccessibilityNotification.Announcement(reply.output ?? "\(title) complete").post()
             }
             inventory.invalidate(.machines)
             refresh = UUID()
