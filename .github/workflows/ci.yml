@@ -55,6 +55,16 @@ jobs:
           swiftc -O -parse-as-library app/Sources/Inventory.swift app/Tests/InventoryTests.swift -o .build/inventory-tests
           .build/inventory-tests
 
+      - name: Test Swift terminal models
+        run: |
+          swiftc -O -parse-as-library app/Sources/Models/PTYProtocol.swift app/Sources/Models/TerminalBuffer.swift app/Sources/Models/VTParser.swift app/Tests/TerminalTests.swift -o .build/terminal-tests
+          .build/terminal-tests
+
+      - name: Test Swift feature models
+        run: |
+          swiftc -O -parse-as-library app/Sources/Inventory.swift app/Sources/Models/Checkpoint.swift app/Sources/Models/DockerVMSettings.swift app/Sources/Models/K8s.swift app/Tests/FeatureModelTests.swift -o .build/feature-model-tests
+          .build/feature-model-tests
+
       - name: Package app
         run: ditto -c -k --keepParent .build/Kiln.app .build/Kiln.zip
 

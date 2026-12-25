@@ -31,7 +31,37 @@ Then build the app with `./build.sh` and confirm the signature check it runs.
 
 ### Testing against a real runtime
 
-Runtime tests are manual and opt-in. If you use the Apple runtime or the Docker VM:
+The Swift model tests run in CI; they cover settings persistence and the
+checkpoint and Kubernetes state presented by the UI. They do not automate
+SwiftUI rendering because this repository has no Xcode project or UI-test
+target.
+
+Runtime tests are opt-in and operate only on uniquely named fixtures:
+
+```sh
+KILN_E2E=1 ./scripts/runtime-e2e.sh apple
+KILN_E2E=1 ./scripts/runtime-e2e.sh docker
+```
+
+Both provider runtimes must already be running. The script creates a
+disposable Alpine container, exercises exec/logs/stop/start, and removes the
+container. It pulls the configured image (`KILN_E2E_IMAGE`, default
+`alpine:3.22`) only when missing and removes that image afterward.
+
+Checkpoint tests additionally require checkpoint support to have been enabled
+already through Kiln Settings; the script never enables it or restarts Docker:
+
+```sh
+KILN_E2E=1 KILN_E2E_CHECKPOINTS=1 ./scripts/runtime-e2e.sh docker
+```
+
+Kubernetes tests require an already-running Kiln Kubernetes cluster and local
+`kubectl`. They create a uniquely named namespace, Deployment and Service,
+verify Kiln's pod/service listings, then delete only that namespace:
+
+```sh
+KILN_E2E=1 KILN_E2E_K8S=1 ./scripts/runtime-e2e.sh docker
+```
 
 - Use disposable images, containers, networks and volumes, and delete only the fixtures you created.
 - Never prune, delete or stop workloads you did not create.

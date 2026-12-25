@@ -193,7 +193,7 @@ final class DomainsProxy: ObservableObject {
             guard item.state.caseInsensitiveCompare("running") == .orderedSame else { continue }
             let ports = (item.localPorts ?? []).filter { $0 > 0 }
             guard !ports.isEmpty else { continue }
-            map[item.name] = ports
+            map[item.name.lowercased()] = ports
         }
         return map
     }

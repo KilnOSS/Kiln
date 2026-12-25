@@ -87,7 +87,7 @@ struct SettingsView: View {
             }
 
             Section("Local Domains") {
-                Toggle("Route Host-header requests to containers", isOn: $domainsProxyEnabled)
+                Toggle("Enable automatic container domains", isOn: $domainsProxyEnabled)
                     .accessibilityLabel("Local domains proxy")
                     .accessibilityHint("Listens on loopback and routes container.kiln.local names to published container ports")
                 HStack {
@@ -153,15 +153,27 @@ struct SettingsView: View {
                             .font(.caption.monospaced())
                             .accessibilityLabel("Domain for container \(name)")
                         HStack(spacing: 6) {
-                            Text("http://\(label).kiln.local:18080")
-                                .font(.caption2.monospaced())
-                                .textSelection(.enabled)
-                            Button("Copy") { copyToPasteboard("http://\(label).kiln.local:18080") }
+                            let httpURL = "http://\(label).kiln.local:\(proxyPort)"
+                            if case .running = domainsProxy.status, let url = URL(string: httpURL) {
+                                Link(httpURL, destination: url)
+                                    .font(.caption2.monospaced())
+                            } else {
+                                Text(httpURL)
+                                    .font(.caption2.monospaced())
+                                    .textSelection(.enabled)
+                            }
+                            Button("Copy") { copyToPasteboard(httpURL) }
                                 .accessibilityLabel("Copy HTTP URL for \(label)")
-                            Text("https://\(label).kiln.local:18443")
-                                .font(.caption2.monospaced())
-                                .textSelection(.enabled)
-                            Button("Copy") { copyToPasteboard("https://\(label).kiln.local:18443") }
+                            let httpsURL = "https://\(label).kiln.local:\(DomainsProxy.httpsPort)"
+                            if case .running = domainsProxy.httpsStatus, let url = URL(string: httpsURL) {
+                                Link(httpsURL, destination: url)
+                                    .font(.caption2.monospaced())
+                            } else {
+                                Text(httpsURL)
+                                    .font(.caption2.monospaced())
+                                    .textSelection(.enabled)
+                            }
+                            Button("Copy") { copyToPasteboard(httpsURL) }
                                 .accessibilityLabel("Copy HTTPS URL for \(label)")
                         }
                         .buttonStyle(.borderless)
@@ -311,17 +323,17 @@ struct SettingsView: View {
 
     private func load() {
         status = ""
-        guard let data = try? Data(contentsOf: configURL),
-              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
-        else {
+        let loaded = DockerVMSettings.decode(
+            from: try? Data(contentsOf: configURL),
+            fallback: DockerVMSettings(cpus: cpus, memoryMiB: memory)
+        )
+        guard let loaded else {
             configExists = false
             return
         }
         configExists = true
-        let c = object["cpus"] as? Int ?? object["vcpus"] as? Int ?? cpus
-        let m = object["memoryMiB"] as? Int ?? object["memory"] as? Int ?? memory
-        cpus = min(max(c, 1), 8)
-        memory = min(max(m, 1024), 8192)
+        cpus = loaded.cpus
+        memory = loaded.memoryMiB
     }
 
     private func save() {
@@ -334,16 +346,9 @@ struct SettingsView: View {
             // Read-modify-write: this sheet edits resources only, so other
             // boot settings in vm.json (the read-write share, for one) must
             // survive a save instead of being silently dropped.
-            var object: [String: Any] = [:]
-            if let existing = try? Data(contentsOf: configURL),
-               let parsed = try? JSONSerialization.jsonObject(with: existing) as? [String: Any] {
-                object = parsed
-            }
-            object["cpus"] = cpus
-            object["memoryMiB"] = memory
-            let data = try JSONSerialization.data(
-                withJSONObject: object,
-                options: [.prettyPrinted, .sortedKeys]
+            let settings = DockerVMSettings(cpus: cpus, memoryMiB: memory)
+            let data = try settings.encoded(
+                preserving: try? Data(contentsOf: configURL)
             )
             try data.write(to: configURL, options: .atomic)
             try FileManager.default.setAttributes(

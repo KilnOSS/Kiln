@@ -69,12 +69,11 @@ apt:
     Acquire::https::Timeout "30";
     Acquire::http::Pipeline-Depth "0";
 package_update: true
-# Install only what the guest cannot boot without: docker.io (daemon, CLI,
-# containerd, runc) and docker-compose-v2 for Compose files. sshd comes from the
-# base cloud image and 9p from the kernel, so neither needs a package here.
+# Install Docker (daemon, CLI, containerd, runc), Compose and CRIU for container
+# checkpoints. sshd comes from the base cloud image and 9p from the kernel.
 # Base-image extras (lxd-installer, ubuntu-fan, multipath-tools) are purged in
 # runcmd once Docker is up; the reasons each is safe to drop are there.
-packages: [docker.io, docker-compose-v2]
+packages: [docker.io, docker-compose-v2, criu]
 # Stop services this guest never uses before they start. Masking is
 # idempotent, `--now` also stops anything already running, and `|| true`
 # tolerates units this image does not ship.
@@ -119,7 +118,7 @@ runcmd:
       if [ -n "$fresh" ]; then
         pool='"default-address-pools": [{"base": "10.201.0.0/16", "size": 24}],'
       fi
-      printf '{\n  %s"log-driver": "json-file",\n  "log-opts": {"max-size": "10m", "max-file": "3"},\n  "default-ulimits": {"nofile": {"Name": "nofile", "Hard": 1048576, "Soft": 1048576}}\n}\n' "$pool" >/etc/docker/daemon.json
+      printf '{\n  %s"experimental": true,\n  "log-driver": "json-file",\n  "log-opts": {"max-size": "10m", "max-file": "3"},\n  "default-ulimits": {"nofile": {"Name": "nofile", "Hard": 1048576, "Soft": 1048576}}\n}\n' "$pool" >/etc/docker/daemon.json
       wrote=1
     fi
     # Enable socket and service together so activation and startup agree.

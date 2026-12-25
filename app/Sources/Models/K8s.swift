@@ -1,5 +1,51 @@
 import Foundation
 
+struct K8sStatusPresentation: Equatable {
+    let phase: String
+    let title: String
+    let canStart: Bool
+    let canManageKubeconfig: Bool
+    let symbol: String
+    let detail: String?
+
+    init(item: Item?, error: String?) {
+        let meta = item?.k8s
+        phase = meta?.phase ?? (error == nil ? "unknown" : "error")
+        let installed = meta?.isInstalled ?? false
+        canStart = phase == "stopped"
+        canManageKubeconfig = installed
+
+        var parts = ["Kubernetes", installed ? "installed" : "not installed"]
+        switch phase {
+        case "running": parts.append("running")
+        case "starting": parts.append("starting")
+        case "stopped": parts.append("stopped")
+        case "disabled": parts.append("not set up")
+        default: parts.append("unavailable")
+        }
+        if let version = meta?.version, !version.isEmpty {
+            parts.append("k3s \(version)")
+        }
+        title = parts.joined(separator: " · ")
+
+        switch phase {
+        case "running": symbol = "checkmark.circle.fill"
+        case "starting": symbol = "clock"
+        case "stopped": symbol = "pause.circle"
+        case "disabled": symbol = "circle.dashed"
+        default: symbol = "exclamationmark.triangle.fill"
+        }
+
+        if let value = item?.detail, !value.isEmpty {
+            detail = value
+        } else if let error, !error.isEmpty {
+            detail = error
+        } else {
+            detail = nil
+        }
+    }
+}
+
 extension K8sMeta {
     var isInstalled: Bool {
         version != nil || phase == "running" || phase == "starting" || phase == "stopped"

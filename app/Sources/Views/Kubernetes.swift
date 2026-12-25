@@ -13,26 +13,14 @@ struct K8sStatusBar: View {
     let onStart: () -> Void
     let onKubeconfig: () -> Void
 
-    private var meta: K8sMeta? { item?.k8s }
-    private var phase: String { meta?.phase ?? (error == nil ? "unknown" : "error") }
-    private var installed: Bool { meta?.isInstalled ?? false }
-    private var running: Bool { meta?.isRunning ?? false }
-    private var canStart: Bool { phase == "stopped" }
-    private var canManageKubeconfig: Bool { installed }
-
-    private var title: String {
-        var parts: [String] = ["Kubernetes"]
-        parts.append(installed ? "installed" : "not installed")
-        switch phase {
-        case "running": parts.append("running")
-        case "starting": parts.append("starting")
-        case "stopped": parts.append("stopped")
-        case "disabled": parts.append("not set up")
-        default: parts.append(running ? "running" : "unavailable")
-        }
-        if let version = meta?.version, !version.isEmpty { parts.append("k3s \(version)") }
-        return parts.joined(separator: " · ")
+    private var presentation: K8sStatusPresentation {
+        K8sStatusPresentation(item: item, error: error)
     }
+
+    private var phase: String { presentation.phase }
+    private var title: String { presentation.title }
+    private var canStart: Bool { presentation.canStart }
+    private var canManageKubeconfig: Bool { presentation.canManageKubeconfig }
 
     private var tint: Color {
         switch phase {
@@ -45,20 +33,10 @@ struct K8sStatusBar: View {
     }
 
     private var symbol: String {
-        switch phase {
-        case "running": "checkmark.circle.fill"
-        case "starting": "clock"
-        case "stopped": "pause.circle"
-        case "disabled": "circle.dashed"
-        default: "exclamationmark.triangle.fill"
-        }
+        presentation.symbol
     }
 
-    private var detailText: String? {
-        if let detail = item?.detail, !detail.isEmpty { return detail }
-        if let error, !error.isEmpty { return error }
-        return nil
-    }
+    private var detailText: String? { presentation.detail }
 
     var body: some View {
         HStack(spacing: 8) {

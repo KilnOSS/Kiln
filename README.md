@@ -30,13 +30,16 @@ Kiln does not use the host Docker CLI, a global Docker context, Docker Desktop o
 
 - Containers, images, networks and volumes with search and sortable columns.
 - A ⌘K command palette covering navigation, refresh, runtime actions and destructive commands with confirmation.
-- Start, stop, restart, logs, inspect, one-shot shell commands and live resource usage.
+- Start, stop, restart, streamed logs, inspect, interactive PTY shells, one-shot shell commands and live resource usage.
 - One-click PostgreSQL, MySQL and Redis containers on either runtime, with localhost-only ports and persistent named volumes.
-- Detached run with optional resource presets, TCP publication, networks, volumes and a shared folder.
+- Detached run with optional resource presets, TCP publication, networks, volumes and shared folders.
 - Safe removal with an explicit confirmation (keyboard delete included).
 - Docker Compose project workflows, including config, build, pull, logs, up and down on the Docker VM; Apple Container supports its config/up/ps/stop/down subset.
 - Docker storage reclamation for unused containers, networks, images and volumes, plus a separate build-cache prune.
 - Opt-in Kiln Docker context creation for `docker --context kiln` workflows.
+- Optional `kiln.local` domains for published containers, with loopback HTTP/HTTPS links and a local certificate authority.
+- Docker checkpoint listing and creation for running containers, with restore into stopped containers.
+- Opt-in, Docker-only single-node Kubernetes (k3s), with Pods and Services inventories, logs, kubeconfig management and port forwarding.
 - Storage usage summary and image pulling.
 - A native menu-bar extra with on-demand status and quick actions, plus a Settings window (⌘,) for Docker VM CPU and memory.
 - A Kiln-owned Docker API socket at `~/.kiln/docker.sock` (owner-only permissions), so real Docker tooling can connect with `DOCKER_HOST=unix://$HOME/.kiln/docker.sock`.
@@ -70,7 +73,7 @@ open .build/Kiln.app
   - a network, a named volume mounted at `/data`, and a read-only shared folder at `/workspace`.
 - **Images:** pull by reference, then run from the row.
 - **Networks and Volumes:** use `+` to create named resources.
-- **Row menu:** logs, inspection, shell commands, live stats, restart, stop/start and removal.
+- **Row menu:** streamed logs, inspection, interactive shell, live stats, restart, stop/start and removal.
 - **Refresh:** `⌘R`, or the toolbar button. The app does not poll.
 
 Port links open `http://127.0.0.1:<port>` for published containers. Shell commands require `sh` in the image.
@@ -94,9 +97,27 @@ Select **Kiln Docker VM → Start runtime**. The first boot downloads an Ubuntu 
 - Boot progress in `~/.kiln/boot.log`.
 - Stop the VM from the power menu when finished.
 
-Compose stages the selected project into the guest, so relative build contexts resolve correctly. Docker Compose builds and recent logs are available in the project sheet. Published TCP ports are forwarded to loopback, and supported local bind mounts are staged into the guest.
+Compose stages the selected project into the guest, so relative build contexts resolve correctly. Docker Compose builds and recent logs are available in the project sheet. Published TCP ports are forwarded to loopback. By default, local bind mounts are copied into private staged shares and mounted read-only; the per-container shared-folder option uses the same staged-share mechanism.
+
+For a live read-write share, set `shareRw` in `~/.kiln/vm.json` to one dedicated directory and restart the Docker VM:
+
+```json
+{
+  "shareRw": "/Users/you/Projects"
+}
+```
+
+The configured directory is mounted in the guest at `/mnt/kiln-rw`. Kiln refuses to share your home directory, its parents, or `~/.kiln`; ordinary bind mounts outside the configured root remain staged and read-only.
+
+The Docker API socket is opt-in from the runtime menu. It creates the user-owned `~/.kiln/docker.sock` SSH tunnel; access to it grants Docker-daemon-level control inside the guest.
+
+New Docker VM provisions include CRIU and Docker's experimental checkpoint support. Existing VMs keep their daemon configuration; use **Enable Checkpoint Support** in the checkpoint manager to install CRIU and opt in. Kiln refuses setup while any container is running and restores the previous daemon configuration if Docker fails to restart.
 
 Both providers keep separate storage. Switching providers does not stop either one.
+
+### Kubernetes (Docker VM only)
+
+Kubernetes is opt-in and runs k3s inside the Kiln Docker VM; it does not start with the VM. The app can set up and start the cluster, manage its kubeconfig, browse Pods and Services, view pod logs, and forward service ports. It uses additional guest resources; Apple Container does not provide this feature.
 
 ## Architecture
 
@@ -112,7 +133,7 @@ kiln-engine (Rust)
 ## Project layout
 
 - `app/Sources` - the SwiftUI app: `KilnApp.swift`, `Workspace.swift`, `Inventory.swift`, plus `Models/` and `Views/`.
-- `app/Tests` - Swift tests for the inventory model and engine calls.
+- `app/Tests` - standalone Swift tests for inventory, terminal and feature state models.
 - `engine/src` - the Rust engine, organised as modules rather than one file; provider-specific code lives under the `providers/` module (Apple and Docker). The module tree is still being split up, so treat it as a set of modules, not fixed file names.
 - `runtime/` - `provision.sh`, the Docker guest provisioning script embedded into the engine at build time.
 - `build.sh` - compiles the optimized Rust engine and Swift app, bundles the helper, ad hoc signs both and verifies the signature.
@@ -126,14 +147,15 @@ kiln-engine (Rust)
 
 ## Current limitations
 
-- No full interactive terminal/PTY; commands are one-shot.
-- No Docker API socket, Kubernetes, remote hosts, or file sharing into the Docker VM.
-- No file sharing into the Docker guest.
+- No x86 emulation or multi-architecture image builds.
+- Checkpoints require Docker experimental support and CRIU in the guest.
+- Docker bind mounts are staged read-only by default; live read-write sharing is opt-in for a configured root.
+- Kubernetes is available only with the Docker VM.
 - The app is ad hoc signed and not notarized.
 
 ## Roadmap
 
-Short term: streamed logs, PTY shells, file sharing, VM recovery, richer errors and safe reclamation. Longer term: image builds and registries, Dev Containers, snapshots, resource controls, Kubernetes, and opt-in remote hosts.
+Short term: broader live file sharing, VM recovery, richer errors and resource controls. Longer term: Dev Containers, VM snapshots, and opt-in remote hosts.
 
 ### Windows (future)
 

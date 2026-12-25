@@ -488,5 +488,182 @@ struct ResultSheet: View {
     }
 }
 
+struct CheckpointSheet: View {
+    let container: Item
+    let isRunning: Bool
+    let onChange: () -> Void
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var checkpointName = ""
+    @State private var checkpointList = ""
+    @State private var error = ""
+    @State private var busy = false
+    @State private var currentlyRunning = false
+    @State private var confirmEnable = false
+
+    private var controls: CheckpointControls {
+        CheckpointControls(
+            isRunning: currentlyRunning,
+            isBusy: busy,
+            checkpointName: checkpointName
+        )
+    }
+
+    init(container: Item, isRunning: Bool, onChange: @escaping () -> Void) {
+        self.container = container
+        self.isRunning = isRunning
+        self.onChange = onChange
+        _currentlyRunning = State(initialValue: isRunning)
+    }
+
+    var body: some View {
+        Form {
+            Section("Docker checkpoints") {
+                Text(container.name).font(.headline)
+                Text("Checkpoints capture a running container's process state. Docker must have checkpoint support and CRIU enabled.")
+                    .font(.caption).foregroundStyle(.secondary)
+                Button("Refresh Checkpoints") { refresh() }
+                    .disabled(busy)
+                Button("Enable Checkpoint Support…") { confirmEnable = true }
+                    .disabled(busy)
+                    .confirmationDialog(
+                        "Enable Docker checkpoint support?",
+                        isPresented: $confirmEnable,
+                        titleVisibility: .visible
+                    ) {
+                        Button("Enable and Restart Docker", role: .destructive) {
+                            enableSupport()
+                        }
+                        Button("Cancel", role: .cancel) {}
+                    } message: {
+                        Text("If needed, Kiln installs CRIU and enables Docker experimental support. Applying the change restarts Docker, so setup is allowed only when no containers are running; existing daemon settings are preserved.")
+                    }
+                if !checkpointList.isEmpty {
+                    ScrollView([.horizontal, .vertical]) {
+                        Text(verbatim: checkpointList)
+                            .font(.caption.monospaced())
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .frame(minHeight: 50, maxHeight: 120)
+                    .accessibilityLabel("Docker checkpoints for \(container.name)")
+                }
+            }
+
+            Section("Create") {
+                TextField("Checkpoint name", text: $checkpointName)
+                    .disabled(busy)
+                Button("Create Checkpoint") { perform("checkpoint-create") }
+                    .disabled(!controls.canCreate)
+                    .accessibilityHint(
+                        currentlyRunning
+                            ? "Saves this container's current process state"
+                            : "Start the container before creating a checkpoint"
+                    )
+            }
+
+            Section("Restore") {
+                Button("Restore Checkpoint") { perform("checkpoint-restore") }
+                    .disabled(!controls.canRestore)
+                    .accessibilityHint(
+                        currentlyRunning
+                            ? "Stop the container before restoring a checkpoint"
+                            : "Restores the named checkpoint and starts the container"
+                    )
+                Text("Restore requires a stopped container. Creating a checkpoint stops it unless Docker reports otherwise.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+
+            if busy {
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text("Working with Docker checkpoints…")
+                }
+                .accessibilityElement(children: .combine)
+            }
+            if !error.isEmpty {
+                Text(error)
+                    .foregroundStyle(.red)
+                    .textSelection(.enabled)
+                    .accessibilityLabel("Checkpoint operation failed")
+            }
+
+            HStack {
+                Button("Done") { dismiss() }.keyboardShortcut(.cancelAction)
+                Spacer()
+            }
+        }
+        .formStyle(.grouped)
+        .padding(16)
+        .frame(width: 500, height: 520)
+        .task { refresh() }
+    }
+
+    private func refresh() {
+        guard !busy else { return }
+        busy = true
+        Task {
+            await fetchCheckpoints()
+            busy = false
+        }
+    }
+
+    private func fetchCheckpoints() async {
+        let reply = await Reply.request(.docker, ["checkpoint-list", container.key])
+        checkpointList = reply.output ?? ""
+        error = reply.error ?? ""
+    }
+
+    private func enableSupport() {
+        guard !busy else { return }
+        busy = true
+        error = ""
+        Task {
+            let reply = await Reply.request(
+                .docker,
+                ["checkpoint-enable"],
+                timeout: Reply.actionTimeout
+            )
+            if let failure = reply.error {
+                busy = false
+                error = failure
+                return
+            }
+            await fetchCheckpoints()
+            busy = false
+            onChange()
+        }
+    }
+
+    private func perform(_ action: String) {
+        guard !busy else { return }
+        let name = checkpointName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty else { return }
+        busy = true
+        error = ""
+        Task {
+            let reply = await Reply.request(
+                .docker,
+                [action, container.key, name],
+                timeout: Reply.actionTimeout
+            )
+            if let failure = reply.error {
+                busy = false
+                error = failure
+                return
+            }
+            checkpointList = reply.output ?? "Checkpoint operation completed."
+            if action == "checkpoint-create" {
+                currentlyRunning = false
+                await fetchCheckpoints()
+            } else {
+                currentlyRunning = true
+            }
+            busy = false
+            onChange()
+        }
+    }
+}
+
 // MARK: - Live stats
 

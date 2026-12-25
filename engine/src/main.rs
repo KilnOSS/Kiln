@@ -9,8 +9,8 @@ use crate::providers::apple::{
     stats_line, stop_time,
 };
 use crate::providers::{
-    apple_compose, build, command, command_mounted, compose, ensure_context, forward, k8s, machine,
-    push_quoted, remove_command, share, socket, vm,
+    apple_compose, build, checkpoint, command, command_mounted, compose, ensure_context, forward,
+    k8s, machine, push_quoted, remove_command, share, socket, vm,
 };
 use anyhow::{bail, ensure, Context, Result};
 use serde_json::{json, Value};
@@ -48,6 +48,28 @@ fn host_path(path: &str) -> Result<&str> {
         "The file path must be absolute"
     );
     Ok(path)
+}
+
+fn checkpoint_name(name: &str) -> Result<&str> {
+    ensure!(
+        !name.is_empty()
+            && name.len() <= 64
+            && name
+                .as_bytes()
+                .first()
+                .is_some_and(u8::is_ascii_alphanumeric)
+            && name
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"_.-".contains(&byte)),
+        "Checkpoint names may contain only letters, digits, '.', '_' and '-' (up to 64 characters)"
+    );
+    Ok(name)
+}
+
+fn add_docker_host_gateway(docker: bool, command: &mut Vec<&str>) {
+    if docker {
+        command.extend(["--add-host", "host.docker.internal:host-gateway"]);
+    }
 }
 
 /// A normal action returns the one-shot JSON reply; a streaming action has
@@ -320,10 +342,9 @@ fn run(args: &[String]) -> Result<Outcome> {
                     name,
                     "-p",
                     published.as_str(),
-                    // The guest's daemon maps this to slirp's host address.
-                    "--add-host",
-                    "host.docker.internal:host-gateway",
                 ];
+                // The guest's daemon maps this to slirp's host address.
+                add_docker_host_gateway(d, &mut cmd);
                 cmd.extend(options.iter().map(String::as_str));
                 cmd.push(image);
                 cmd.extend(tail.iter().map(String::as_str));
@@ -357,14 +378,8 @@ fn run(args: &[String]) -> Result<Outcome> {
                     }
                 }
             }
-            let mut cmd = vec![
-                "run",
-                "-d",
-                "--name",
-                name,
-                "--add-host",
-                "host.docker.internal:host-gateway",
-            ];
+            let mut cmd = vec!["run", "-d", "--name", name];
+            add_docker_host_gateway(d, &mut cmd);
             let mut offset = 2;
             let binding;
             if action == "run-published" {
@@ -505,6 +520,52 @@ fn run(args: &[String]) -> Result<Outcome> {
                 call("start", &["start", id])?
             }
         }
+        "checkpoint-list" => {
+            ensure!(
+                d,
+                "Container checkpoints are only available with the Kiln Docker VM"
+            );
+            ensure!(rest.len() == 1, "Expected a container name");
+            call("checkpoint ls", &["checkpoint", "ls", arg(0)?])?
+        }
+        "checkpoint-enable" if d => {
+            ensure!(rest.is_empty(), "Checkpoint setup takes no arguments");
+            checkpoint::enable()?
+        }
+        "checkpoint-enable" => {
+            bail!("Container checkpoints are only available with the Kiln Docker VM")
+        }
+        "checkpoint-create" => {
+            ensure!(
+                d,
+                "Container checkpoints are only available with the Kiln Docker VM"
+            );
+            ensure!(rest.len() == 2, "Expected a container and checkpoint name");
+            let container = arg(0)?;
+            let checkpoint = checkpoint_name(rest[1].as_str())?;
+            let output = call(
+                "checkpoint create",
+                &["checkpoint", "create", container, checkpoint],
+            )?;
+            forward::deactivate(container)?;
+            output
+        }
+        "checkpoint-restore" => {
+            ensure!(
+                d,
+                "Container checkpoints are only available with the Kiln Docker VM"
+            );
+            ensure!(rest.len() == 2, "Expected a container and checkpoint name");
+            let container = arg(0)?;
+            let checkpoint = checkpoint_name(rest[1].as_str())?;
+            forward::deactivate(container)?;
+            let output = call(
+                "checkpoint restore",
+                &["start", "--checkpoint", checkpoint, container],
+            )?;
+            forward::activate(container)?;
+            output
+        }
         "logs" => {
             let cmd = log_command(d, rest)?;
             call("logs", &cmd.iter().map(String::as_str).collect::<Vec<_>>())?
@@ -602,7 +663,21 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::{delete_target, run, runtime_running};
+    use super::{add_docker_host_gateway, checkpoint_name, delete_target, run, runtime_running};
+
+    #[test]
+    fn host_gateway_option_is_docker_only() {
+        let mut apple = vec!["run"];
+        add_docker_host_gateway(false, &mut apple);
+        assert_eq!(apple, ["run"]);
+
+        let mut docker = vec!["run"];
+        add_docker_host_gateway(true, &mut docker);
+        assert_eq!(
+            docker,
+            ["run", "--add-host", "host.docker.internal:host-gateway"]
+        );
+    }
 
     #[test]
     fn runtime_status_is_parsed_conservatively() {
@@ -661,5 +736,34 @@ mod tests {
         assert_eq!(delete_target(&args).unwrap(), ("container", "web"));
         assert!(delete_target(&[]).is_err());
         assert!(delete_target(&["container".to_owned()]).is_err());
+    }
+
+    #[test]
+    fn checkpoint_names_reject_flags_and_shell_metacharacters() {
+        assert_eq!(
+            checkpoint_name("before-upgrade_1").unwrap(),
+            "before-upgrade_1"
+        );
+        for name in [
+            "",
+            "-latest",
+            "with space",
+            "bad/name",
+            "x;id",
+            &"x".repeat(65),
+        ] {
+            assert!(checkpoint_name(name).is_err(), "accepted {name:?}");
+        }
+    }
+
+    #[test]
+    fn checkpoint_actions_are_docker_only_and_validate_arguments() {
+        let args = |list: &[&str]| list.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert!(run(&args(&["apple", "checkpoint-list", "web"])).is_err());
+        assert!(run(&args(&["apple", "checkpoint-enable"])).is_err());
+        assert!(run(&args(&["docker", "checkpoint-enable", "unexpected"])).is_err());
+        assert!(run(&args(&["docker", "checkpoint-list"])).is_err());
+        assert!(run(&args(&["docker", "checkpoint-create", "web", "-latest"])).is_err());
+        assert!(run(&args(&["docker", "checkpoint-restore", "web", "bad name"])).is_err());
     }
 }

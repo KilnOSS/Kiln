@@ -6,6 +6,7 @@ struct Workspace: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.accessibilityDifferentiateWithoutColor) private var differentiateWithoutColor
+    @ObservedObject private var domainsProxy = DomainsProxy.shared
     /// Shared with the menu bar; owned by the app scene.
     let inventory: Inventory
     @State private var profile = "small"
@@ -69,6 +70,7 @@ struct Workspace: View {
     @State private var machineMemory = 2048
     @State private var machineLogs: Item?
     @State private var machineDelete: Item?
+    @State private var checkpointTarget: Item?
     @State private var confirmStop = false
     @State private var confirmDelete = false
     @State private var removal: RemovalRequest?
@@ -346,6 +348,16 @@ struct Workspace: View {
             MachineDeleteSheet(item: item) { stopFirst in
                 deleteMachine(item, stopFirst: stopFirst)
             }
+        }
+        .sheet(item: $checkpointTarget) { item in
+            CheckpointSheet(
+                container: item,
+                isRunning: item.state.caseInsensitiveCompare("running") == .orderedSame,
+                onChange: {
+                    inventory.invalidate(.docker)
+                    if runtime == .docker { refresh = UUID() }
+                }
+            )
         }
         .sheet(item: $statsTarget) { item in
             LiveStats(runtime: runtime, item: item)
@@ -716,9 +728,23 @@ struct Workspace: View {
             Button("Run shell command…") { console(item) }
             Button("Live resource usage…") { statsTarget = item }
         }
+        if resource == .containers,
+           domainsProxy.domainNames.contains(item.name.lowercased()) {
+            if case .running(let port) = domainsProxy.status,
+               let url = URL(string: "http://\(item.name.lowercased()).kiln.local:\(port)") {
+                Link("Open HTTP Domain", destination: url)
+            }
+            if case .running = domainsProxy.httpsStatus,
+               let url = URL(string: "https://\(item.name.lowercased()).kiln.local:\(DomainsProxy.httpsPort)") {
+                Link("Open HTTPS Domain", destination: url)
+            }
+        }
         Divider()
         Button("Logs") { logsTarget = item }
         Button("Inspect") { act("Inspect", ["inspect", item.key]) }
+        if runtime == .docker {
+            Button("Manage Checkpoints…") { checkpointTarget = item }
+        }
         Button("Copy ID") {
             NSPasteboard.general.clearContents()
             NSPasteboard.general.setString(item.key, forType: .string)
