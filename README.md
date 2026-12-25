@@ -121,8 +121,6 @@ kiln-engine (Rust)
 - Engine output is capped at 512 KiB and long commands time out, so memory stays bounded.
 - Ports are published on loopback by default.
 
-Measurements and known costs are in [docs/PERFORMANCE.md](docs/PERFORMANCE.md).
-
 ## Current limitations
 
 - No full interactive terminal/PTY; commands are one-shot.
@@ -132,17 +130,11 @@ Measurements and known costs are in [docs/PERFORMANCE.md](docs/PERFORMANCE.md).
 
 ## Roadmap
 
-Short term: streamed logs, PTY shells, file sharing, VM recovery, richer errors and safe reclamation. Longer term: image builds and registries, Dev Containers, snapshots, resource controls, Kubernetes, and opt-in remote hosts. See [docs/COMPARISON.md](docs/COMPARISON.md).
+Short term: streamed logs, PTY shells, file sharing, VM recovery, richer errors and safe reclamation. Longer term: image builds and registries, Dev Containers, snapshots, resource controls, Kubernetes, and opt-in remote hosts.
 
 ### Windows (future)
 
 The plan is a WinUI 3 shell over the same Rust engine contract, using a WSL 2 provider. No Windows code is developed in this repository yet.
-
-## Documentation
-
-- [.agents/AGENTS.md](.agents/AGENTS.md) - contributor guide, architecture and verification.
-- [.agents/SKILLS.md](.agents/SKILLS.md) - scoped agent skills kept in `.agents/skills`.
-- [docs/](docs/) - comparison, performance, security, accessibility and release notes.
 
 ## Contributing
 

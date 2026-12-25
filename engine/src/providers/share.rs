@@ -343,6 +343,71 @@ fn stage_into(canonical: &Path, root: &Path, temp: &Path) -> Result<PathBuf> {
     Ok(dest)
 }
 
+/// Remove staged share caches. They are immutable copies recreated on demand,
+/// so deleting them only costs a re-stage on the next bind mount.
+pub(crate) fn clean(home: &Path) -> Result<(u64, u64)> {
+    let root = shares_root(home);
+    if !root.exists() {
+        return Ok((0, 0));
+    }
+    let mut bytes = 0u64;
+    let mut entries = 0u64;
+    for entry in
+        fs::read_dir(&root).with_context(|| format!("Could not read {}", root.display()))?
+    {
+        let entry = entry?;
+        let path = entry.path();
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        // Only Kiln-managed entries: content-addressed dirs or in-flight temps.
+        if !(name.len() == 32 && name.chars().all(|c| c.is_ascii_hexdigit())
+            || name.starts_with(".tmp-"))
+        {
+            continue;
+        }
+        bytes += dir_size(&path);
+        let meta = fs::symlink_metadata(&path)?;
+        if meta.is_dir() {
+            fs::remove_dir_all(&path)?;
+        } else {
+            fs::remove_file(&path)?;
+        }
+        entries += 1;
+    }
+    Ok((entries, bytes))
+}
+
+fn dir_size(path: &Path) -> u64 {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(_) => return 0,
+    };
+    if meta.is_file() {
+        return meta.len();
+    }
+    if !meta.is_dir() {
+        return 0;
+    }
+    let mut total = 0u64;
+    let mut stack = vec![path.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(read) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in read.flatten() {
+            let Ok(meta) = fs::symlink_metadata(entry.path()) else {
+                continue;
+            };
+            if meta.is_dir() {
+                stack.push(entry.path());
+            } else if meta.is_file() {
+                total += meta.len();
+            }
+        }
+    }
+    total
+}
+
 /// Map a staged host path to its guest path. Rejects anything outside the
 /// export root, so a bug upstream cannot smuggle an arbitrary host path in.
 pub(crate) fn guest_path(staged: &Path, home: &Path) -> Result<String> {
@@ -742,6 +807,32 @@ mod tests {
         fs::remove_file(source.join("escape")).unwrap();
         std::os::unix::fs::symlink("missing", source.join("dangling")).unwrap();
         assert!(stage_in(source.to_str().unwrap(), &home).is_err());
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn clean_removes_only_kiln_owned_staged_entries() {
+        let home = temp_home("clean");
+        let source = home.join("project");
+        fs::create_dir_all(&source).unwrap();
+        fs::write(source.join("a.txt"), "hello world").unwrap();
+        let staged = stage_in(source.to_str().unwrap(), &home).unwrap();
+        assert!(staged.exists());
+        let root = shares_root(&home);
+        fs::write(root.join(".tmp-999-1"), "scratch").unwrap();
+        fs::write(root.join("not-kiln.txt"), "keep me").unwrap();
+
+        let (entries, bytes) = clean(&home).unwrap();
+        assert_eq!(entries, 2);
+        assert!(bytes >= 11);
+        assert!(!staged.exists());
+        assert!(!root.join(".tmp-999-1").exists());
+        assert_eq!(
+            fs::read_to_string(root.join("not-kiln.txt")).unwrap(),
+            "keep me"
+        );
+        // Re-staging recreates the exact immutable path on demand.
+        assert_eq!(stage_in(source.to_str().unwrap(), &home).unwrap(), staged);
         let _ = fs::remove_dir_all(&home);
     }
 

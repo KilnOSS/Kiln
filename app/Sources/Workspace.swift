@@ -193,6 +193,7 @@ struct Workspace: View {
                 onSocketStop: { act("Stop Docker socket", ["socket-stop"]) },
                 onGuestShell: { guestShellShown = true },
                 onTrim: { act("Trim disk", ["trim"]) },
+                onCleanShares: { act("Clean share cache", ["clean-shares"]) },
                 onK8sStart: { act("Kubernetes", ["k8s-start"]) },
                 onK8sStop: { act("Kubernetes", ["k8s-stop"]) },
                 onStart: { act("Start", ["boot"]) },

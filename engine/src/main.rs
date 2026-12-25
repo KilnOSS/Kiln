@@ -30,6 +30,17 @@ fn delete_target(args: &[String]) -> Result<(&str, &str)> {
 
 /// A host path the user typed. Absolute, so it never depends on the engine's
 /// working directory, and validated like any other argument.
+fn human_bytes(bytes: u64) -> String {
+    const KIB: f64 = 1024.0;
+    let value = bytes as f64;
+    for (unit, threshold) in [("KiB", KIB), ("MiB", KIB * KIB), ("GiB", KIB * KIB * KIB)] {
+        if value >= threshold {
+            return format!("{:.1} {unit}", value / threshold);
+        }
+    }
+    format!("{bytes} B")
+}
+
 fn host_path(path: &str) -> Result<&str> {
     let path = target(path)?;
     ensure!(
@@ -455,6 +466,14 @@ fn run(args: &[String]) -> Result<Outcome> {
             checked(&mut cmd)?
         }
         "trim" => bail!("Disk reclamation is only available with the Kiln Docker VM"),
+        // Drop staged bind-mount caches. Content-addressed, so the next mount
+        // re-stages on demand; nothing running is affected.
+        "clean-shares" if d => {
+            let home = vm::home()?;
+            let (entries, bytes) = share::clean(&home)?;
+            format!("Removed {entries} staged share(s), reclaimed {}.", human_bytes(bytes))
+        }
+        "clean-shares" => bail!("Share cleanup is only available with the Kiln Docker VM"),
         "restart" => {
             let id = arg(0)?;
             if d {
