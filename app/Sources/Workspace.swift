@@ -74,6 +74,8 @@ struct Workspace: View {
     @State private var machineMemory = 2048
     @State private var machineLogs: Item?
     @State private var machineCloneTarget: Item?
+    @State private var machineSnapshotsTarget: Item?
+    @State private var machineResourcesTarget: Item?
     @State private var machineImportTarget: MachinePackageURL?
     @State private var machinePassthroughTarget: MachinePassthroughTarget?
     @State private var containerImportTarget: ContainerArchiveTarget?
@@ -384,6 +386,17 @@ struct Workspace: View {
                 existing: (snapshot?.items ?? []).map(\.name),
                 onClone: { name in cloneMachine(item, name: name) }
             )
+        }
+        .sheet(item: $machineSnapshotsTarget) { item in
+            MachineSnapshotsSheet(item: item) {
+                inventory.invalidate(.machines)
+                refresh = UUID()
+            }
+        }
+        .sheet(item: $machineResourcesTarget) { item in
+            MachineResourcesSheet(item: item) { cpus, memoryMiB in
+                setMachineResources(item, cpus: cpus, memoryMiB: memoryMiB)
+            }
         }
         .sheet(item: $machineImportTarget) { target in
             MachineImportSheet(
@@ -741,6 +754,8 @@ struct Workspace: View {
                     onStop: { machineAct("stop", $0) },
                     onClone: { machineCloneTarget = $0 },
                     onExport: { exportMachine($0) },
+                    onSnapshots: { machineSnapshotsTarget = $0 },
+                    onResources: { machineResourcesTarget = $0 },
                     onPassthrough: { machinePassthroughTarget = MachinePassthroughTarget(item: $0) },
                     onDelete: { machineDelete = $0 },
                     onSSHConfig: { copySSHConfig($0) },
@@ -1593,6 +1608,33 @@ struct Workspace: View {
                 settled.insert(item.key)
                 AccessibilityNotification.Announcement(
                     reply.output ?? "Machine \(verb) finished").post()
+            }
+            inventory.invalidate(.machines)
+            refresh = UUID()
+        }
+    }
+
+    private func setMachineResources(_ item: Item, cpus: Int, memoryMiB: Int) {
+        guard !inFlight.contains(item.key) else { return }
+        machineResourcesTarget = nil
+        inFlight.insert(item.key)
+        AccessibilityNotification.Announcement(
+            "Updating resources for \(item.name)").post()
+        Task {
+            let reply = await Reply.request(
+                provider: "machine",
+                ["set-resources", item.name, String(cpus), String(memoryMiB)]
+            )
+            inFlight.remove(item.key)
+            if let error = reply.error {
+                title = "Machine Resources"
+                message = error
+                showResult = true
+                AccessibilityNotification.Announcement(
+                    "Updating resources failed. \(error)").post()
+            } else {
+                AccessibilityNotification.Announcement(
+                    reply.output ?? "Machine resources updated").post()
             }
             inventory.invalidate(.machines)
             refresh = UUID()

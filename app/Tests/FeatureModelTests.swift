@@ -24,8 +24,22 @@ struct FeatureModelTests {
     static func settingsDecodeAndClamp() throws {
         let legacy = Data(#"{"vcpus":99,"memory":512,"shareRw":"/repo"}"#.utf8)
         let loaded = DockerVMSettings.decode(from: legacy)
-        check(loaded == DockerVMSettings(cpus: 8, memoryMiB: 1024),
-              "legacy aliases clamp to the UI-supported range")
+        check(loaded == DockerVMSettings(
+            cpus: 8, memoryMiB: 1024, shareRoot: "/repo"
+        ), "legacy aliases clamp to the UI-supported range and preserve the share")
+
+        let multiple = Data(#"{"shareRws":["/code","/repos"]}"#.utf8)
+        check(
+            DockerVMSettings.decode(from: multiple)?.shareRoots == ["/code", "/repos"],
+            "multiple live roots decode in order"
+        )
+        let removedPrimary = Data(#"{"shareRw":null,"shareRws":["/repos"]}"#.utf8)
+        let decodedRemoval = DockerVMSettings.decode(from: removedPrimary)
+        check(
+            decodedRemoval?.shareRoot == nil
+                && decodedRemoval?.additionalShareRoots == ["/repos"],
+            "removing a primary share does not promote and remap additional roots"
+        )
 
         let partial = Data(#"{"cpus":"invalid","memoryMiB":4096}"#.utf8)
         let fallback = DockerVMSettings(cpus: 4, memoryMiB: 2048)
@@ -40,12 +54,17 @@ struct FeatureModelTests {
 
     static func settingsSavePreservesOtherOptions() throws {
         let existing = Data(#"{"shareRw":"/workspace","custom":{"keep":true}}"#.utf8)
-        let encoded = try DockerVMSettings(cpus: 6, memoryMiB: 4096).encoded(preserving: existing)
+        let encoded = try DockerVMSettings(
+            cpus: 6, memoryMiB: 4096, shareRoot: "/workspace",
+            additionalShareRoots: ["/repos"]
+        ).encoded(preserving: existing)
         let object = try JSONSerialization.jsonObject(with: encoded) as? [String: Any]
         check(object?["cpus"] as? Int == 6, "saved CPU count")
         check(object?["memoryMiB"] as? Int == 4096, "saved memory")
         check(object?["shareRw"] as? String == "/workspace",
-              "read-write share configuration survives resource edits")
+              "primary legacy share retains its guest mount path")
+        check(object?["shareRws"] as? [String] == ["/repos"],
+              "multiple read-write shares survive resource edits")
         let custom = object?["custom"] as? [String: Any]
         check(custom?["keep"] as? Bool == true, "unknown settings survive resource edits")
     }

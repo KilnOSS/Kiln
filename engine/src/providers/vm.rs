@@ -4,7 +4,7 @@ use std::{
     env, fs,
     fs::{File, OpenOptions},
     ops::RangeInclusive,
-    os::unix::fs::OpenOptionsExt,
+    os::unix::{ffi::OsStrExt, fs::OpenOptionsExt},
     path::{Path, PathBuf},
     process::{Command, Stdio},
     time::{SystemTime, UNIX_EPOCH},
@@ -16,6 +16,7 @@ const CPU_RANGE: RangeInclusive<u32> = 1..=8;
 const MEMORY_RANGE: RangeInclusive<u32> = 1024..=8192;
 const DEFAULT_CPUS: u32 = 2;
 const DEFAULT_MEMORY_MIB: u32 = 2048;
+pub(crate) const MAX_RW_SHARES: usize = 8;
 
 /// The slirp netdev is addressed by name from the QMP monitor, so it needs an
 /// explicit id instead of the `-nic` shorthand.
@@ -29,10 +30,18 @@ pub(crate) const SSH_PORT: u16 = 55229;
 struct VmConfig {
     cpus: u32,
     memory_mib: u32,
-    /// One host directory exported read-write at boot as the `kiln-rw` tag.
-    /// Adding or changing it needs a VM restart, so it is deliberately a boot
-    /// setting rather than a per-run flag.
+    /// The legacy-compatible primary export and additional stable-identity
+    /// exports. Changes need a VM restart, so these are boot settings.
     share_rw: Option<PathBuf>,
+    share_rws: Vec<PathBuf>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LiveShare {
+    pub root: PathBuf,
+    pub guest_root: String,
+    pub tag: String,
+    fsdev_id: String,
 }
 
 impl Default for VmConfig {
@@ -41,6 +50,7 @@ impl Default for VmConfig {
             cpus: DEFAULT_CPUS,
             memory_mib: DEFAULT_MEMORY_MIB,
             share_rw: None,
+            share_rws: Vec::new(),
         }
     }
 }
@@ -310,11 +320,24 @@ fn parse_config(raw: &str) -> VmConfig {
         ),
         // Validated again where it is exported: a config file is not trusted
         // input just because it is ours.
-        share_rw: value
-            .get("shareRw")
-            .and_then(serde_json::Value::as_str)
-            .filter(|path| !path.is_empty())
-            .map(PathBuf::from),
+        share_rw: match value.get("shareRw") {
+            Some(serde_json::Value::String(path)) if !path.is_empty() => Some(PathBuf::from(path)),
+            Some(serde_json::Value::Null) | None => None,
+            _ => Some(PathBuf::new()),
+        },
+        share_rws: match value.get("shareRws") {
+            None => Vec::new(),
+            Some(serde_json::Value::Array(roots)) => roots
+                .iter()
+                .map(|root| {
+                    root.as_str()
+                        .filter(|path| !path.is_empty())
+                        .map(PathBuf::from)
+                        .unwrap_or_default()
+                })
+                .collect(),
+            Some(_) => vec![PathBuf::new()],
+        },
     }
 }
 
@@ -325,11 +348,11 @@ fn load_config(home: &Path) -> VmConfig {
         .unwrap_or_default()
 }
 
-/// The validated read-write share root for the current boot, if configured.
-/// `home_dir` is the user's home (`$HOME` in production).
-pub(crate) fn configured_rw_share(home_dir: &Path) -> Option<PathBuf> {
-    let configured = load_config(&home_dir.join(".kiln")).share_rw?;
-    rw_share_root(home_dir, &configured).ok()
+/// The validated read-write roots for the current boot. `home_dir` is the
+/// user's home (`$HOME` in production).
+pub(crate) fn configured_rw_shares(home_dir: &Path) -> Result<Vec<LiveShare>> {
+    let config = load_config(&home_dir.join(".kiln"));
+    rw_share_roots(home_dir, config.share_rw.as_deref(), &config.share_rws)
 }
 
 /// The CPU and memory the next VM boot would use. Kubernetes warns from this
@@ -436,6 +459,10 @@ fn share_args(shares: &Path) -> Result<Vec<String>> {
 /// one of its ancestors, or `~/.kiln` itself is accepted: the guest gets write
 /// access, so the root must be a deliberate project tree.
 pub(crate) fn rw_share_root(home_dir: &Path, configured: &Path) -> Result<PathBuf> {
+    ensure!(
+        configured.is_absolute(),
+        "The read-write share path must be absolute"
+    );
     // $HOME itself may be a symlink (on macOS /var is one), so compare
     // canonical forms or an ancestor check would miss the real home.
     let home_dir = &fs::canonicalize(home_dir).unwrap_or_else(|_| home_dir.to_path_buf());
@@ -464,10 +491,76 @@ pub(crate) fn rw_share_root(home_dir: &Path, configured: &Path) -> Result<PathBu
     Ok(canonical)
 }
 
+fn share_identity(path: &Path) -> String {
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    for byte in path.as_os_str().as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("{hash:016x}")
+}
+
+fn rw_share_roots(
+    home_dir: &Path,
+    primary: Option<&Path>,
+    additional: &[PathBuf],
+) -> Result<Vec<LiveShare>> {
+    let configured_count = usize::from(primary.is_some()) + additional.len();
+    ensure!(
+        configured_count <= MAX_RW_SHARES,
+        "At most {MAX_RW_SHARES} live read-write folders can be configured"
+    );
+    let mut roots: Vec<LiveShare> = Vec::with_capacity(configured_count);
+    if let Some(path) = primary {
+        let root = rw_share_root(home_dir, path)?;
+        ensure!(
+            roots
+                .iter()
+                .all(|existing| !root.starts_with(&existing.root)
+                    && !existing.root.starts_with(&root)),
+            "Live read-write folders cannot overlap: {}",
+            root.display()
+        );
+        roots.push(LiveShare {
+            root,
+            guest_root: super::share::RW_GUEST_ROOT.to_owned(),
+            tag: "kiln-rw".to_owned(),
+            fsdev_id: "kilnrw".to_owned(),
+        });
+    }
+    for path in additional {
+        let root = rw_share_root(home_dir, path)?;
+        ensure!(
+            roots
+                .iter()
+                .all(|existing| !root.starts_with(&existing.root)
+                    && !existing.root.starts_with(&root)),
+            "Live read-write folders cannot overlap: {}",
+            root.display()
+        );
+        let id = share_identity(&root);
+        ensure!(
+            roots.iter().all(|existing| {
+                existing.tag != format!("kiln-rw-{id}")
+                    && existing.fsdev_id != format!("kilnrw{id}")
+            }),
+            "Live read-write folders have colliding identities"
+        );
+        roots.push(LiveShare {
+            root,
+            guest_root: format!("{}-{id}", super::share::RW_GUEST_ROOT),
+            tag: format!("kiln-rw-{id}"),
+            fsdev_id: format!("kilnrw{id}"),
+        });
+    }
+    Ok(roots)
+}
+
 /// QEMU flags for the gated second 9p export. Read-write, so the guest can
 /// change host files; the caller must have validated the root first.
-fn rw_share_args(root: &Path) -> Result<Vec<String>> {
-    let path = root
+fn rw_share_args(share: &LiveShare) -> Result<Vec<String>> {
+    let path = share
+        .root
         .to_str()
         .context("The read-write share path is not valid UTF-8")?;
     ensure!(
@@ -476,9 +569,15 @@ fn rw_share_args(root: &Path) -> Result<Vec<String>> {
     );
     Ok(vec![
         "-fsdev".to_owned(),
-        format!("local,id=kilnrw,path={path},security_model=none,readonly=off,multidevs=remap"),
+        format!(
+            "local,id={},path={path},security_model=none,readonly=off,multidevs=remap",
+            share.fsdev_id
+        ),
         "-device".to_owned(),
-        "virtio-9p-pci,fsdev=kilnrw,mount_tag=kiln-rw".to_owned(),
+        format!(
+            "virtio-9p-pci,fsdev={},mount_tag={}",
+            share.fsdev_id, share.tag
+        ),
     ])
 }
 
@@ -595,10 +694,11 @@ pub(crate) fn start() -> Result<String> {
     let config = load_config(&home);
     // The read-write export is a boot device: a configured root that no longer
     // validates is an error, not a silently missing mount.
-    let rw_args = match &config.share_rw {
-        Some(configured) => rw_share_args(&rw_share_root(&user_home, configured)?)?,
-        None => Vec::new(),
-    };
+    let rw_roots = rw_share_roots(&user_home, config.share_rw.as_deref(), &config.share_rws)?;
+    let mut rw_args = Vec::new();
+    for share in &rw_roots {
+        rw_args.extend(rw_share_args(share)?);
+    }
     let resources = resource_args(config);
     // Follow-up, not enabled: `-nodefaults` and direct kernel boot
     // (`-kernel`/`-initrd`/`-append` instead of `-bios` + edk2) are the largest
@@ -660,6 +760,7 @@ mod tests {
             cpus: 2,
             memory_mib: 2048,
             share_rw: None,
+            share_rws: Vec::new(),
         };
         assert_eq!(parse_config("{}"), default);
         assert_eq!(parse_config("not json"), default);
@@ -669,6 +770,7 @@ mod tests {
                 cpus: 4,
                 memory_mib: 4096,
                 share_rw: None,
+                share_rws: Vec::new(),
             }
         );
         assert_eq!(
@@ -677,6 +779,7 @@ mod tests {
                 cpus: 8,
                 memory_mib: 8192,
                 share_rw: None,
+                share_rws: Vec::new(),
             }
         );
         // Boundaries are inclusive.
@@ -686,6 +789,7 @@ mod tests {
                 cpus: 1,
                 memory_mib: 1024,
                 share_rw: None,
+                share_rws: Vec::new(),
             }
         );
         // Out-of-range, wrong-typed and negative values fall back.
@@ -704,7 +808,39 @@ mod tests {
                 cpus: 4,
                 memory_mib: 2048,
                 share_rw: None,
+                share_rws: Vec::new(),
             }
+        );
+    }
+
+    #[test]
+    fn live_share_configuration_migrates_legacy_and_preserves_multiple_roots() {
+        assert_eq!(
+            parse_config(r#"{"shareRw":"/Users/me/Projects"}"#).share_rw,
+            Some(PathBuf::from("/Users/me/Projects"))
+        );
+        assert_eq!(
+            parse_config(r#"{"shareRw":"/Users/me/Projects","shareRws":["/Volumes/work/Repos"]}"#),
+            VmConfig {
+                share_rw: Some(PathBuf::from("/Users/me/Projects")),
+                share_rws: vec![PathBuf::from("/Volumes/work/Repos")],
+                ..VmConfig::default()
+            }
+        );
+        assert_eq!(
+            parse_config(r#"{"shareRws":["/Users/me/Code","/Volumes/work/Repos"]}"#).share_rws,
+            [
+                PathBuf::from("/Users/me/Code"),
+                PathBuf::from("/Volumes/work/Repos")
+            ]
+        );
+        assert_eq!(
+            parse_config(r#"{"shareRws":[12]}"#).share_rws,
+            [PathBuf::new()]
+        );
+        assert_eq!(
+            parse_config(r#"{"shareRws":null}"#).share_rws,
+            [PathBuf::new()]
         );
     }
 
@@ -729,7 +865,71 @@ mod tests {
         assert!(rw_share_root(&home, &home.join(".kiln")).is_err());
         assert!(rw_share_root(&home, &home.join("missing")).is_err());
         assert!(rw_share_root(&project, &home).is_err());
+        assert!(rw_share_root(&home, Path::new("relative")).is_err());
+
+        let other = home.join("other");
+        let third = home.join("third");
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::create_dir_all(&third).unwrap();
+        let roots = rw_share_roots(&home, Some(&project), std::slice::from_ref(&other)).unwrap();
+        assert_eq!(roots[0].root, std::fs::canonicalize(&project).unwrap());
+        assert_eq!(roots[0].guest_root, super::super::share::RW_GUEST_ROOT);
+        assert_eq!(roots[1].root, std::fs::canonicalize(&other).unwrap());
+        assert_ne!(roots[1].guest_root, roots[0].guest_root);
+        let before_remove = rw_share_roots(&home, None, &[other.clone(), third.clone()]).unwrap();
+        let after_remove = rw_share_roots(&home, None, std::slice::from_ref(&third)).unwrap();
+        assert_eq!(before_remove[1].guest_root, after_remove[0].guest_root);
+        assert!(rw_share_roots(
+            &home,
+            Some(&home.join("code")),
+            std::slice::from_ref(&project)
+        )
+        .is_err());
+        assert!(rw_share_roots(
+            &home,
+            None,
+            &(0..=MAX_RW_SHARES)
+                .map(|index| home.join(format!("root-{index}")))
+                .collect::<Vec<_>>()
+        )
+        .is_err());
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn live_share_devices_have_stable_unique_tags() {
+        assert_eq!(
+            rw_share_args(&LiveShare {
+                root: PathBuf::from("/Users/me/Projects"),
+                guest_root: "/mnt/kiln-rw".to_owned(),
+                tag: "kiln-rw".to_owned(),
+                fsdev_id: "kilnrw".to_owned(),
+            })
+            .unwrap(),
+            [
+                "-fsdev",
+                "local,id=kilnrw,path=/Users/me/Projects,security_model=none,readonly=off,multidevs=remap",
+                "-device",
+                "virtio-9p-pci,fsdev=kilnrw,mount_tag=kiln-rw",
+            ]
+        );
+        let additional_root = Path::new("/Volumes/work");
+        let id = share_identity(additional_root);
+        assert_eq!(
+            rw_share_args(&LiveShare {
+                root: additional_root.to_path_buf(),
+                guest_root: format!("/mnt/kiln-rw-{id}"),
+                tag: format!("kiln-rw-{id}"),
+                fsdev_id: format!("kilnrw{id}"),
+            })
+            .unwrap(),
+            [
+                "-fsdev",
+                &format!("local,id=kilnrw{id},path=/Volumes/work,security_model=none,readonly=off,multidevs=remap"),
+                "-device",
+                &format!("virtio-9p-pci,fsdev=kilnrw{id},mount_tag=kiln-rw-{id}"),
+            ]
+        );
     }
 
     #[test]
@@ -756,6 +956,7 @@ mod tests {
                 cpus: 4,
                 memory_mib: 4096,
                 share_rw: None,
+                share_rws: Vec::new(),
             }),
             ["-smp", "4", "-m", "4096"]
         );

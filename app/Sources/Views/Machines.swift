@@ -40,6 +40,8 @@ struct MachineTable: View {
     let onStop: (Item) -> Void
     let onClone: (Item) -> Void
     let onExport: (Item) -> Void
+    let onSnapshots: (Item) -> Void
+    let onResources: (Item) -> Void
     let onPassthrough: (Item) -> Void
     let onDelete: (Item) -> Void
     let onSSHConfig: (Item) -> Void
@@ -138,6 +140,12 @@ struct MachineTable: View {
         Button("Export…") { onExport(row.item) }
             .disabled(state != .stopped || working)
             .help(state == .stopped ? "Save a package without Kiln's SSH private key; guest files are included" : "Stop the machine before exporting it")
+        Button("Snapshots…") { onSnapshots(row.item) }
+            .disabled(state != .stopped || working)
+            .help(state == .stopped ? "Create or restore an offline disk snapshot" : "Stop the machine before managing disk snapshots")
+        Button("Resources…") { onResources(row.item) }
+            .disabled(state != .stopped || working)
+            .help(state == .stopped ? "Change CPU and memory for the next start" : "Stop the machine before changing resources")
         Button("Devices…") { onPassthrough(row.item) }
             .disabled(state != .stopped || working)
             .help(state == .stopped ? "Configure USB or serial passthrough for the next start" : "Stop the machine before changing device passthrough")

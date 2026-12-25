@@ -108,7 +108,12 @@ pub(crate) fn command_mounted(args: &[&str], mounts: share::Mounts) -> Result<Co
     ensure!(vm::is_running(), "Start the Docker VM first");
     let mut c = vm::ssh()?;
     let prefix = vm::docker_prefix();
-    let script = share::mount_preamble(mounts);
+    let rw_shares = if mounts.read_write {
+        vm::configured_rw_shares(&vm::home()?)?
+    } else {
+        Vec::new()
+    };
+    let script = share::mount_preamble(mounts, &rw_shares);
     let mut remote = String::with_capacity(
         script.len() + prefix.len() + args.iter().map(|a| a.len() + 3).sum::<usize>() + 16,
     );

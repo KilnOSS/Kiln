@@ -1519,6 +1519,188 @@ fn import_machine(args: &[String]) -> Result<Value> {
     }))
 }
 
+fn validate_snapshot_name(name: &str) -> Result<()> {
+    ensure!(
+        !name.is_empty()
+            && name.len() <= 64
+            && name
+                .as_bytes()
+                .first()
+                .is_some_and(u8::is_ascii_alphanumeric)
+            && name
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"_.-".contains(&byte)),
+        "Snapshot names may contain only letters, digits, '.', '_' and '-' (up to 64 characters)"
+    );
+    Ok(())
+}
+
+fn snapshot_names(raw: &str) -> Result<Vec<String>> {
+    let info: Value = serde_json::from_str(raw).context("Unexpected qemu-img info format")?;
+    let Some(snapshots) = info.get("snapshots") else {
+        ensure!(
+            info.get("format").and_then(Value::as_str) == Some("qcow2"),
+            "qemu-img did not report disk snapshot metadata"
+        );
+        return Ok(Vec::new());
+    };
+    let snapshots = snapshots
+        .as_array()
+        .context("qemu-img reported invalid disk snapshot metadata")?;
+    snapshots
+        .iter()
+        .map(|snapshot| {
+            snapshot
+                .get("name")
+                .and_then(Value::as_str)
+                .filter(|name| !name.is_empty())
+                .map(str::to_owned)
+                .context("qemu-img reported a snapshot without a name")
+        })
+        .collect()
+}
+
+fn machine_disk_paths(name: &str) -> Result<(PathBuf, PathBuf, PathBuf)> {
+    validate_name(name)?;
+    ensure_native_arm()?;
+    let root = existing_root()?.context("Machine not found")?;
+    let dir = machine_dir(&root, name)?;
+    let metadata =
+        fs::symlink_metadata(&dir).with_context(|| format!("Machine {name} was not found"))?;
+    ensure!(
+        metadata.is_dir() && !metadata.file_type().is_symlink(),
+        "Machine {name} is not a regular machine directory"
+    );
+    let disk = dir.join("disk.qcow2");
+    let metadata = fs::symlink_metadata(&disk)
+        .with_context(|| format!("Machine {name} is missing its disk"))?;
+    ensure!(
+        metadata.file_type().is_file(),
+        "Refusing to manage snapshots for a disk that is not a regular file"
+    );
+    Ok((root, dir, disk))
+}
+
+fn validate_snapshot_disk(dir: &Path, disk: &Path) -> Result<()> {
+    let machine = read_machine(dir)?;
+    let image = verified_cached_image(&machine)?;
+    let (backing, virtual_size) = disk_info(disk)?;
+    ensure!(
+        backing.as_deref().map(Path::new) == Some(image.as_path()),
+        "The machine disk is not backed by its pinned base image"
+    );
+    ensure!(
+        virtual_size == u64::from(machine.disk_gib) * 1024 * 1024 * 1024,
+        "The machine disk size does not match machine.json"
+    );
+    Ok(())
+}
+
+fn list_snapshots(args: &[String]) -> Result<Value> {
+    ensure!(args.len() == 1, "Expected exactly one machine name");
+    let name = &args[0];
+    let (root, dir, disk) = machine_disk_paths(name)?;
+    let _lock = Lock::acquire(&root)?;
+    ensure!(
+        machine_state(&dir) == "stopped",
+        "Stop the machine before managing disk snapshots"
+    );
+    validate_snapshot_disk(&dir, &disk)?;
+    let raw = checked(
+        Command::new(QEMU_IMG)
+            .args(["info", "--output=json"])
+            .arg(&disk),
+    )?;
+    let snapshots = snapshot_names(&raw)?;
+    let items = snapshots
+        .iter()
+        .map(|snapshot| {
+            json!({
+                "key": snapshot,
+                "name": snapshot,
+                "source": "Disk snapshot",
+                "state": "stopped",
+                "detail": "Offline qcow2 snapshot",
+            })
+        })
+        .collect::<Vec<_>>();
+    Ok(json!({
+        "items": items,
+        "output": format!("{} disk snapshot(s) for {name}.", snapshots.len()),
+    }))
+}
+
+fn manage_snapshot(args: &[String], operation: &str) -> Result<Value> {
+    ensure!(
+        args.len() == 2,
+        "Expected a machine name and a snapshot name"
+    );
+    let name = &args[0];
+    let snapshot = &args[1];
+    validate_snapshot_name(snapshot)?;
+    let (root, dir, disk) = machine_disk_paths(name)?;
+    let _lock = Lock::acquire(&root)?;
+    ensure!(
+        machine_state(&dir) == "stopped",
+        "Stop the machine before managing disk snapshots"
+    );
+    validate_snapshot_disk(&dir, &disk)?;
+    let raw = checked(
+        Command::new(QEMU_IMG)
+            .args(["info", "--output=json"])
+            .arg(&disk),
+    )?;
+    let snapshots = snapshot_names(&raw)?;
+    match operation {
+        "create" => {
+            ensure!(
+                !snapshots.iter().any(|existing| existing == snapshot),
+                "A snapshot named {snapshot} already exists"
+            );
+            checked(
+                Command::new(QEMU_IMG)
+                    .args(["snapshot", "-c", snapshot])
+                    .arg(&disk),
+            )
+            .context("Could not create the disk snapshot")?;
+            Ok(json!({
+                "output": format!("Created disk snapshot {snapshot} for {name}.")
+            }))
+        }
+        "restore" => {
+            ensure!(
+                snapshots.iter().any(|existing| existing == snapshot),
+                "Snapshot {snapshot} was not found"
+            );
+            checked(
+                Command::new(QEMU_IMG)
+                    .args(["snapshot", "-a", snapshot])
+                    .arg(&disk),
+            )
+            .context("Could not restore the disk snapshot")?;
+            Ok(json!({
+                "output": format!("Restored {name} to disk snapshot {snapshot}.")
+            }))
+        }
+        "delete" => {
+            ensure!(
+                snapshots.iter().any(|existing| existing == snapshot),
+                "Snapshot {snapshot} was not found"
+            );
+            checked(
+                Command::new(QEMU_IMG)
+                    .args(["snapshot", "-d", snapshot])
+                    .arg(&disk),
+            )
+            .context("Could not delete the disk snapshot")?;
+            Ok(json!({
+                "output": format!("Deleted disk snapshot {snapshot} for {name}.")
+            }))
+        }
+        _ => bail!("Unsupported snapshot operation"),
+    }
+}
+
 fn machine_devices() -> Result<Value> {
     let mut serial = Vec::new();
     if let Ok(entries) = fs::read_dir("/dev") {
@@ -1576,6 +1758,39 @@ fn set_passthrough(args: &[String]) -> Result<Value> {
     Ok(json!({
         "items": [machine_item(&dir, &machine, "stopped")],
         "output": "Device passthrough settings updated. They apply on the next start.",
+    }))
+}
+
+fn set_resources(args: &[String]) -> Result<Value> {
+    ensure!(
+        args.len() == 3,
+        "Expected a machine name, CPU count and memory in MiB"
+    );
+    let name = &args[0];
+    validate_name(name)?;
+    ensure_native_arm()?;
+    let cpus = parse_number(&args[1], "CPU count")?;
+    let memory_mib = parse_number(&args[2], "Memory")?;
+    check_cpus(cpus, host_cpus())?;
+    check_memory(memory_mib, host_memory_mib() / 2)?;
+
+    let root = existing_root()?.context("Machine not found")?;
+    let dir = machine_dir(&root, name)?;
+    let _lock = Lock::acquire(&root)?;
+    let mut machine = read_machine(&dir)?;
+    ensure!(
+        machine_state(&dir) == "stopped",
+        "Only a stopped machine can change resource settings"
+    );
+    machine.cpus = cpus;
+    machine.memory_mib = memory_mib;
+    let config = serde_json::to_string_pretty(&machine.to_json())?;
+    write_atomic(&config_path(&dir), format!("{config}\n").as_bytes(), 0o600)?;
+    Ok(json!({
+        "items": [machine_item(&dir, &machine, "stopped")],
+        "output": format!(
+            "Updated {name} to {cpus} CPU(s) and {memory_mib} MiB. Changes apply on the next start."
+        ),
     }))
 }
 
@@ -1793,8 +2008,13 @@ pub(crate) fn run(action: &str, args: &[String]) -> Result<Value> {
         "clone" => clone_machine(args),
         "export" => export_machine(args),
         "import" => import_machine(args),
+        "snapshots" => list_snapshots(args),
+        "snapshot-create" => manage_snapshot(args, "create"),
+        "snapshot-restore" => manage_snapshot(args, "restore"),
+        "snapshot-delete" => manage_snapshot(args, "delete"),
         "devices" => machine_devices(),
         "set-passthrough" => set_passthrough(args),
+        "set-resources" => set_resources(args),
         "start" => start(args),
         "stop" => stop(args),
         "delete" => delete(args),
@@ -1967,6 +2187,36 @@ mod tests {
             "../outside".to_owned(),
         ]);
         assert!(validate_package_entries(&unexpected).is_err());
+    }
+
+    #[test]
+    fn snapshots_accept_safe_names_and_parse_qemu_metadata() {
+        let longest = "a".repeat(64);
+        for name in ["before-upgrade", "release_1.0", "123", longest.as_str()] {
+            assert!(validate_snapshot_name(name).is_ok(), "{name}");
+        }
+        let too_long = "a".repeat(65);
+        for name in ["", "-leading", "has space", "slash/name", too_long.as_str()] {
+            assert!(validate_snapshot_name(name).is_err(), "{name:?}");
+        }
+
+        let raw = r#"{"filename":"disk.qcow2","snapshots":[{"name":"before-upgrade","date-sec":12},{"name":"release_1.0","date-sec":20}]}"#;
+        assert_eq!(
+            snapshot_names(raw).unwrap(),
+            ["before-upgrade", "release_1.0"]
+        );
+        assert!(
+            snapshot_names(r#"{"filename":"disk.qcow2","snapshots":[]}"#)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            snapshot_names(r#"{"filename":"disk.qcow2","format":"qcow2"}"#)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(snapshot_names(r#"{"filename":"disk.qcow2"}"#).is_err());
+        assert!(snapshot_names(r#"{"snapshots":[{"date-sec":12}]}"#).is_err());
     }
 
     #[test]

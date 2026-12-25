@@ -418,18 +418,33 @@ pub(crate) fn guest_path(staged: &Path, home: &Path) -> Result<String> {
     Ok(format!("{GUEST_ROOT}/{}", relative.to_string_lossy()))
 }
 
+fn rw_mount_script(share: &vm::LiveShare) -> String {
+    if share.tag == "kiln-rw" {
+        return RW_MOUNT_SCRIPT.to_owned();
+    }
+    format!(
+        "set -e; if ! grep -qs \" {} \" /proc/mounts; then \
+install -d -m 0755 {}; \
+mount -t 9p -o trans=virtio,version=9p2000.L,rw,cache=none,msize=1048576,access=any {} {}; \
+fi",
+        share.guest_root, share.guest_root, share.tag, share.guest_root
+    )
+}
+
 /// The mount preamble for one SSH session, or an empty string when no share is
-/// needed. Both tags are mounted in the same `sh -c` when a run uses both.
-pub(crate) fn mount_preamble(mounts: Mounts) -> String {
+/// needed. All configured live roots are mounted together when one is used.
+pub(crate) fn mount_preamble(mounts: Mounts, rw_shares: &[vm::LiveShare]) -> String {
     let mut script = String::new();
     if mounts.read_only {
         script.push_str(MOUNT_SCRIPT);
     }
     if mounts.read_write {
-        if !script.is_empty() {
-            script.push_str("; ");
+        for share in rw_shares {
+            if !script.is_empty() {
+                script.push_str("; ");
+            }
+            script.push_str(&rw_mount_script(share));
         }
-        script.push_str(RW_MOUNT_SCRIPT);
     }
     script
 }
@@ -438,11 +453,20 @@ pub(crate) fn mount_preamble(mounts: Mounts) -> String {
 /// running guest cannot gain them without a restart; that case must be a clear
 /// message, never an automatic restart.
 pub(crate) fn ensure_mounted(mounts: Mounts) -> Result<()> {
-    let script = mount_preamble(mounts);
-    if script.is_empty() {
+    if !mounts.any() {
         return Ok(());
     }
     ensure!(vm::is_running(), "Start the Docker VM first");
+    let rw_shares = if mounts.read_write {
+        vm::configured_rw_shares(&vm::home()?)?
+    } else {
+        Vec::new()
+    };
+    let script = mount_preamble(mounts, &rw_shares);
+    ensure!(
+        !script.is_empty(),
+        "No configured live shared folders are available"
+    );
     let mut command = vm::ssh()?;
     command.arg(format!("sudo -n sh -c '{script}'"));
     crate::engine::output::checked(&mut command)
@@ -455,14 +479,23 @@ pub(crate) fn ensure_mounted(mounts: Mounts) -> Result<()> {
 /// resolves into the root is treated as inside it, and one that resolves out
 /// is not.
 fn live_guest_path(source: &str, home: &Path) -> Option<String> {
-    let root = vm::configured_rw_share(home)?;
     let canonical = fs::canonicalize(source).ok()?;
-    let relative = canonical.strip_prefix(&root).ok()?;
-    if relative.as_os_str().is_empty() {
-        Some(RW_GUEST_ROOT.to_owned())
-    } else {
-        Some(format!("{RW_GUEST_ROOT}/{}", relative.to_string_lossy()))
+    let roots = vm::configured_rw_shares(home).ok()?;
+    for share in &roots {
+        let Ok(relative) = canonical.strip_prefix(&share.root) else {
+            continue;
+        };
+        return if relative.as_os_str().is_empty() {
+            Some(share.guest_root.clone())
+        } else {
+            Some(format!(
+                "{}/{}",
+                share.guest_root,
+                relative.to_string_lossy()
+            ))
+        };
     }
+    None
 }
 
 /// Rewrite one `-v`/`--volume` value. Named volumes are untouched; an absolute
@@ -966,6 +999,38 @@ mod tests {
                 read_write: false
             }
         );
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn multiple_live_roots_get_distinct_guest_mounts() {
+        let home = temp_home("rw-multiple");
+        let first = home.join("projects");
+        let second = home.join("datasets");
+        fs::create_dir_all(first.join("app")).unwrap();
+        fs::create_dir_all(second.join("shared")).unwrap();
+        fs::create_dir_all(home.join(".kiln")).unwrap();
+        fs::write(
+            home.join(".kiln/vm.json"),
+            format!(
+                r#"{{"shareRw":"{}","shareRws":["{}"]}}"#,
+                first.display(),
+                second.display()
+            ),
+        )
+        .unwrap();
+
+        let source = second.join("shared").to_str().unwrap().to_owned();
+        let roots = vm::configured_rw_shares(&home).unwrap();
+        let mut mounts = Mounts::default();
+        assert_eq!(
+            rewrite_volume(&format!("{source}:/data"), &home, &mut mounts).unwrap(),
+            format!("{}/shared:/data", roots[1].guest_root)
+        );
+        assert!(mounts.read_write);
+        let script = mount_preamble(mounts, &roots);
+        assert!(script.contains("kiln-rw /mnt/kiln-rw"));
+        assert!(script.contains(&format!("{} {}", roots[1].tag, roots[1].guest_root)));
         let _ = fs::remove_dir_all(&home);
     }
 

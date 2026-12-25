@@ -16,6 +16,8 @@ struct SettingsView: View {
 
     @State private var cpus = 2
     @State private var memory = 2048
+    @State private var shareRoot: String?
+    @State private var additionalShareRoots: [String] = []
     @State private var status = ""
     @State private var configExists = false
     @State private var updateState = UpdateState.idle
@@ -72,6 +74,47 @@ struct SettingsView: View {
                     Text(configExists ? "Loaded from this file." : "Not created yet; using the engine defaults.")
                         .font(.caption2).foregroundStyle(.tertiary)
                 }
+            }
+
+            Section("Live file shares") {
+                Text("Allow the Docker guest to read and write up to \(DockerVMSettings.maxShareRoots) selected folders. Changes take effect after restarting the Docker VM.")
+                    .font(.callout).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                if liveShareRoots.isEmpty {
+                    Text("No live folders configured. Bind mounts are staged read-only by default.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                ForEach(liveShareRoots, id: \.self) { root in
+                    HStack(spacing: 8) {
+                        Text(root)
+                            .font(.caption.monospaced())
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                            .textSelection(.enabled)
+                            .accessibilityLabel("Live shared folder")
+                            .accessibilityValue(root)
+                        Spacer(minLength: 4)
+                        Button("Remove", systemImage: "minus.circle") {
+                            if shareRoot == root {
+                                shareRoot = nil
+                            } else {
+                                additionalShareRoots.removeAll { $0 == root }
+                            }
+                        }
+                        .accessibilityLabel("Remove live shared folder \(root)")
+                    }
+                }
+                Button("Add Folder…", systemImage: "folder.badge.plus") {
+                    chooseShareRoot()
+                }
+                .disabled(liveShareRoots.count >= DockerVMSettings.maxShareRoots)
+                if shareRoot != nil {
+                    Text("The primary folder keeps its existing guest path at /mnt/kiln-rw. Additional folders use stable guest paths.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                Text("The guest gets write access to each selected folder. Kiln rejects your home folder, its parents, and Kiln's own state directory.")
+                    .font(.caption).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
 
             Section("Inventory cache") {
@@ -268,6 +311,10 @@ struct SettingsView: View {
         return false
     }
 
+    private var liveShareRoots: [String] {
+        [shareRoot].compactMap { $0 } + additionalShareRoots
+    }
+
     private var installCommands: String {
         """
         # Install (one administrator prompt)
@@ -334,9 +381,15 @@ struct SettingsView: View {
         configExists = true
         cpus = loaded.cpus
         memory = loaded.memoryMiB
+        shareRoot = loaded.shareRoot
+        additionalShareRoots = loaded.additionalShareRoots
     }
 
     private func save() {
+        guard liveShareRoots.count <= DockerVMSettings.maxShareRoots else {
+            status = "Choose at most \(DockerVMSettings.maxShareRoots) live folders."
+            return
+        }
         do {
             let directory = configURL.deletingLastPathComponent()
             try FileManager.default.createDirectory(
@@ -346,7 +399,9 @@ struct SettingsView: View {
             // Read-modify-write: this sheet edits resources only, so other
             // boot settings in vm.json (the read-write share, for one) must
             // survive a save instead of being silently dropped.
-            let settings = DockerVMSettings(cpus: cpus, memoryMiB: memory)
+            let settings = DockerVMSettings(
+                cpus: cpus, memoryMiB: memory,
+                shareRoot: shareRoot, additionalShareRoots: additionalShareRoots)
             let data = try settings.encoded(
                 preserving: try? Data(contentsOf: configURL)
             )
@@ -359,5 +414,31 @@ struct SettingsView: View {
         } catch {
             status = "Could not save: \(error.localizedDescription)"
         }
+    }
+
+    private func chooseShareRoot() {
+        let panel = NSOpenPanel()
+        panel.title = "Choose a Live Docker Share"
+        panel.prompt = "Share Folder"
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = false
+        guard panel.runModal() == .OK,
+              let url = panel.url?.standardizedFileURL else { return }
+        let path = url.path
+        guard !liveShareRoots.contains(path) else {
+            status = "That folder is already configured."
+            return
+        }
+        guard liveShareRoots.count < DockerVMSettings.maxShareRoots else {
+            status = "Choose at most \(DockerVMSettings.maxShareRoots) live folders."
+            return
+        }
+        if shareRoot == nil {
+            shareRoot = path
+        } else {
+            additionalShareRoots.append(path)
+        }
+        status = "Folder added. Save to apply it after the next VM restart."
     }
 }

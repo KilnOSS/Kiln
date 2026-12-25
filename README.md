@@ -119,20 +119,23 @@ Select **Kiln Docker VM → Start runtime**. The first boot downloads an Ubuntu 
 
 Compose stages the selected project into the guest, so relative build contexts resolve correctly. Docker Compose builds and recent logs are available in the project sheet. Published TCP ports are forwarded to loopback. By default, local bind mounts are copied into private staged shares and mounted read-only; the per-container shared-folder option uses the same staged-share mechanism.
 
-For a live read-write share, set `shareRw` in `~/.kiln/vm.json` to one dedicated directory and restart the Docker VM:
+For live read-write shares, choose folders under **Settings → Live file shares**. The equivalent `~/.kiln/vm.json` settings retain one primary path and a list of additional paths:
 
 ```json
 {
-  "shareRw": "/Users/you/Projects"
+  "shareRw": "/Users/you/Projects",
+  "shareRws": ["/Volumes/work/Shared"]
 }
 ```
 
-The configured directory is mounted in the guest at `/mnt/kiln-rw`. Kiln refuses to share your home directory, its parents, or `~/.kiln`; ordinary bind mounts outside the configured root remain staged and read-only.
+Up to eight non-overlapping folders are mounted read-write in the guest. Press **Save** in Settings, then restart the Docker VM to apply changes. The primary folder keeps its existing `/mnt/kiln-rw` path; additional folders get stable guest paths, so removing another share does not remap existing containers. The former single-folder `shareRw` setting remains supported. Kiln refuses to share your home directory, its parents, or `~/.kiln`; ordinary bind mounts outside configured roots remain staged and read-only.
 
 ### Linux machines
 
 Open **Machines** in the sidebar to create and manage standalone Ubuntu ARM64 virtual machines. A stopped machine can be cloned from its row menu or exported as a `.kiln-machine` folder. Import accepts that folder on another Mac. Packages include the pinned Ubuntu base image, guest disk and configuration, but omit Kiln's host-side SSH private key; guest files remain included. Clones and imports get new SSH keys and refresh the guest machine ID and SSH host keys on first boot. Machines must be stopped before cloning or exporting.
 Stopped machines can also configure USB passthrough with a host `vendor:product` ID or serial passthrough with a `/dev/cu.*` path. Device settings are applied only on the next start, and macOS may require access or permissions for the selected device.
+Stopped machines can create, restore and delete named qcow2 disk snapshots from the row menu. Snapshots do not capture RAM or device state; restoring one discards disk changes made since it was created. Exported machine packages and clones do not preserve internal snapshots.
+CPU and memory can be changed from a stopped machine's row menu; the engine checks the requested values against the host before saving them for the next start.
 
 The Docker API socket is opt-in from the runtime menu. It creates the user-owned `~/.kiln/docker.sock` SSH tunnel; access to it grants Docker-daemon-level control inside the guest.
 
@@ -180,7 +183,7 @@ kiln-engine (Rust)
 
 ## Roadmap
 
-Short term: broader live file sharing, VM recovery, richer errors and resource controls. Longer term: Dev Containers, VM snapshots, and opt-in remote hosts.
+Short term: broaden live file sharing, improve VM recovery and resource controls, and continue Dev Containers and opt-in remote hosts. Git-to-environment and Finder integration remain future work.
 
 ### Windows (future)
 
