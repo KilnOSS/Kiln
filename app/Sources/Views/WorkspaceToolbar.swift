@@ -8,6 +8,7 @@ struct WorkspaceToolbar: View {
     let onUsage: () -> Void
     let onRefresh: () -> Void
     let onCompose: () -> Void
+    let onQuickDatabase: () -> Void
     let onNew: () -> Void
     let onPalette: () -> Void
     let onLoadImage: () -> Void
@@ -37,6 +38,9 @@ struct WorkspaceToolbar: View {
             Button("Resource snapshot", systemImage: "gauge.with.dots.needle.67percent") { onUsage() }
                 .disabled(busy || !hasSnapshot)
                 .help("Show live resource usage for running containers")
+            Button("Quick Database", systemImage: "cylinder.split.1x2") { onQuickDatabase() }
+                .disabled(busy || !hasSnapshot)
+                .help("Start PostgreSQL, MySQL, or Redis with persistent storage")
         }
         if resource == .images {
             Button("Load Image", systemImage: "square.and.arrow.down") { onLoadImage() }

@@ -31,9 +31,10 @@ Kiln does not use the host Docker CLI, a global Docker context, Docker Desktop o
 - Containers, images, networks and volumes with search and sortable columns.
 - A ⌘K command palette covering navigation, refresh, runtime actions and destructive commands with confirmation.
 - Start, stop, restart, logs, inspect, one-shot shell commands and live resource usage.
+- One-click PostgreSQL, MySQL and Redis containers on either runtime, with localhost-only ports and persistent named volumes.
 - Detached run with optional resource presets, TCP publication, networks, volumes and a shared folder.
 - Safe removal with an explicit confirmation (keyboard delete included).
-- Docker Compose (`config`, `up`, `ps`, `stop`) from a trusted standalone file.
+- Docker Compose project workflows, including config, build, pull, logs, up and down on the Docker VM; Apple Container supports its config/up/ps/stop/down subset.
 - Storage usage summary and image pulling.
 - A native menu-bar extra with on-demand status and quick actions, plus a Settings window (⌘,) for Docker VM CPU and memory.
 - A Kiln-owned Docker API socket at `~/.kiln/docker.sock` (owner-only permissions), so real Docker tooling can connect with `DOCKER_HOST=unix://$HOME/.kiln/docker.sock`.
@@ -91,7 +92,7 @@ Select **Kiln Docker VM → Start runtime**. The first boot downloads an Ubuntu 
 - Boot progress in `~/.kiln/boot.log`.
 - Stop the VM from the power menu when finished.
 
-Compose accepts trusted, standalone YAML over stdin. Relative paths resolve inside the guest. Published TCP ports are forwarded to loopback; local build contexts and local bind mounts are not implemented yet.
+Compose stages the selected project into the guest, so relative build contexts resolve correctly. Docker Compose builds and recent logs are available in the project sheet. Published TCP ports are forwarded to loopback, and supported local bind mounts are staged into the guest.
 
 Both providers keep separate storage. Switching providers does not stop either one.
 

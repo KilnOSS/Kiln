@@ -58,6 +58,7 @@ struct Workspace: View {
     @State private var title = ""
     @State private var showResult = false
     @State private var showRun = false
+    @State private var showQuickDatabase = false
     @State private var port = ""
     @State private var showCreate = false
     @State private var showCompose = false
@@ -215,6 +216,7 @@ struct Workspace: View {
                         onUsage: { act("Running containers", ["usage"]) },
                         onRefresh: { reload() },
                         onCompose: { pickCompose() },
+                        onQuickDatabase: { showQuickDatabase = true },
                         onNew: { newItem() },
                         onPalette: { showPalette = true },
                         onLoadImage: { loadImage() }
@@ -300,6 +302,12 @@ struct Workspace: View {
                     }
                 }
             )
+        }
+        .sheet(isPresented: $showQuickDatabase) {
+            QuickDatabaseSheet(runtime: runtime, isPresented: $showQuickDatabase) {
+                preset, name, hostPort, password in
+                startQuickDatabase(preset, name: name, hostPort: hostPort, password: password)
+            }
         }
         .sheet(isPresented: $showCompose) {
             ComposeSheet(
@@ -485,7 +493,7 @@ struct Workspace: View {
             hasSnapshot: snapshot?.items != nil,
             sidebarVisible: sidebarVisible,
             subject: commandSubject,
-            blockingSheetPresented: showResult || showRun || showCreate
+            blockingSheetPresented: showResult || showRun || showQuickDatabase || showCreate
                 || showCompose || showUpdate || showStorage || showMachineCreate
                 || machineLogs != nil || machineDelete != nil
                 || statsTarget != nil || logsTarget != nil || shellTarget != nil
@@ -898,6 +906,112 @@ struct Workspace: View {
     private func resetComposeOutput() {
         composeError = nil
         composeOutput = nil
+    }
+
+    private func startQuickDatabase(
+        _ preset: QuickDatabasePreset,
+        name: String,
+        hostPort: Int,
+        password: String
+    ) {
+        guard !busy,
+              (1...65_535).contains(hostPort),
+              !name.isEmpty,
+              name.utf8.count <= 63,
+              name.first?.isASCII == true,
+              name.first?.isLetter == true || name.first?.isNumber == true,
+              name.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || "_.-".contains($0)) }),
+              !preset.requiresPassword || !password.isEmpty
+        else { return }
+
+        let provider = runtime
+        let slug = String(name.lowercased().prefix(48))
+        let suffix = String(UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(8).lowercased())
+        let volume = "kiln-\(slug)-data-\(suffix)"
+        let environment = preset.environment(password: password)
+        busy = true
+        AccessibilityNotification.Announcement("Starting \(preset.title)").post()
+
+        Task {
+            let created = await Reply.request(
+                provider,
+                ["create-volume", volume],
+                timeout: Reply.actionTimeout
+            )
+            if let error = created.error {
+                busy = false
+                title = "Could not create database storage"
+                message = error
+                showResult = true
+                AccessibilityNotification.Announcement(
+                    "Could not create \(preset.title) storage. \(error)"
+                ).post()
+                return
+            }
+
+            var args: [String]
+            if provider == .apple {
+                args = [
+                    "launch", name, preset.image, "balanced",
+                    "\(hostPort):\(preset.port)", "", "\(volume):\(preset.dataDirectory)", "",
+                ]
+                for value in environment {
+                    args.append(contentsOf: ["--env", value])
+                }
+                args.append("--")
+            } else {
+                args = [
+                    "run-published", name, preset.image, "\(hostPort):\(preset.port)",
+                    "-v", "\(volume):\(preset.dataDirectory)",
+                ]
+                for value in environment {
+                    args.append(contentsOf: ["-e", value])
+                }
+            }
+            let launched = await Reply.request(provider, args, timeout: Reply.actionTimeout)
+            busy = false
+            inventory.invalidate(provider)
+            if runtime == provider { refresh = UUID() }
+
+            if let error = launched.error {
+                let cleanup = await Reply.request(
+                    provider,
+                    ["delete", "volume", volume],
+                    timeout: Reply.actionTimeout
+                )
+                let cleanupError = cleanup.error.map { "\nStorage cleanup also failed: \($0)" } ?? ""
+                title = "Could not start \(preset.title)"
+                message = error + cleanupError
+                showResult = true
+                AccessibilityNotification.Announcement(
+                    "Could not start \(preset.title). \(error)"
+                ).post()
+                return
+            }
+
+            var details = [
+                "\(preset.title) is running.",
+                "Endpoint: 127.0.0.1:\(hostPort)",
+                "Container: \(name)",
+                "Persistent volume: \(volume)",
+            ]
+            if let username = preset.username {
+                details.append("Username: \(username)")
+            }
+            if let database = preset.databaseName {
+                details.append("Database: \(database)")
+            }
+            if preset.requiresPassword {
+                details.append("Password: \(password)")
+                details.append("Kiln does not save this password; copy it now.")
+            } else {
+                details.append("Authentication: disabled; access is limited to this Mac.")
+            }
+            title = "\(preset.title) ready"
+            message = details.joined(separator: "\n")
+            showResult = true
+            AccessibilityNotification.Announcement("\(preset.title) is running").post()
+        }
     }
 
     private func newItem() {

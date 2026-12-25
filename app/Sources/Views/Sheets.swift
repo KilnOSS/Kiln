@@ -167,8 +167,10 @@ struct ComposeSheet: View {
     private static let verbs: [Verb] = [
         Verb(id: "config", title: "Config", engineVerb: "config", confirmation: nil),
         Verb(id: "pull", title: "Pull", engineVerb: "pull", confirmation: nil),
+        Verb(id: "build", title: "Build", engineVerb: "build", confirmation: nil),
         Verb(id: "up", title: "Up", engineVerb: "up", confirmation: nil),
         Verb(id: "ps", title: "Ps", engineVerb: "ps", confirmation: nil),
+        Verb(id: "logs", title: "Logs", engineVerb: "logs", confirmation: nil),
         Verb(id: "top", title: "Top", engineVerb: "top", confirmation: nil),
         Verb(id: "images", title: "Images", engineVerb: "images", confirmation: nil),
         Verb(id: "stop", title: "Stop…", engineVerb: "stop", confirmation: .stop),
@@ -176,6 +178,7 @@ struct ComposeSheet: View {
         Verb(id: "down-keep", title: "Down (keep volumes)…", engineVerb: "down",
              confirmation: .downKeepVolumes),
     ]
+    private static let dockerOnlyVerbs: Set<String> = ["build", "images", "logs", "pull", "top"]
 
     let runtime: Runtime
     @Binding var composeFile: String
@@ -285,7 +288,7 @@ struct ComposeSheet: View {
                     alignment: .leading, spacing: 8
                 ) {
                     ForEach(Self.verbs.filter {
-                        runtime == .docker || !["top", "images"].contains($0.id)
+                        runtime == .docker || !Self.dockerOnlyVerbs.contains($0.id)
                     }) { verb in
                         Button(verb.title) {
                             if let confirmation = verb.confirmation {
@@ -408,6 +411,8 @@ struct ComposeSheet: View {
         case "stop": "Stopping containers…"
         case "down": "Removing containers and networks…"
         case "pull": "Pulling images…"
+        case "build": "Building images…"
+        case "logs": "Loading recent logs…"
         case "ps": "Reading project status…"
         case "config": "Rendering configuration…"
         default: "Running \(verb)…"

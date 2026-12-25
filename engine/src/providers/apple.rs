@@ -248,6 +248,42 @@ pub(crate) fn launch<S: AsRef<str>>(args: &[S]) -> Result<Vec<String>> {
     let [name, image, profile, port, network, volume, folder, command @ ..] = args else {
         bail!("Missing launch settings")
     };
+    let (environment, command) = if command.first().is_some_and(|arg| arg.as_ref() == "--env") {
+        let separator = command
+            .iter()
+            .position(|arg| arg.as_ref() == "--")
+            .context("Environment options must end with --")?;
+        let options = &command[..separator];
+        ensure!(
+            options.len() % 2 == 0,
+            "Each --env option needs a KEY=value argument"
+        );
+        let mut environment = Vec::with_capacity(options.len() / 2);
+        for pair in options.as_chunks::<2>().0 {
+            ensure!(pair[0].as_ref() == "--env", "Unsupported launch option");
+            let assignment = pair[1].as_ref();
+            let (key, value) = assignment
+                .split_once('=')
+                .context("Environment values must use KEY=value format")?;
+            ensure!(
+                !key.is_empty()
+                    && key.bytes().enumerate().all(|(index, byte)| {
+                        byte == b'_'
+                            || byte.is_ascii_uppercase()
+                            || (index > 0 && byte.is_ascii_digit())
+                    }),
+                "Environment variable names must use uppercase letters, digits and underscores"
+            );
+            ensure!(
+                !value.contains(['\n', '\r']),
+                "Environment values cannot contain line breaks"
+            );
+            environment.push(assignment.to_owned());
+        }
+        (environment, &command[separator + 1..])
+    } else {
+        (Vec::new(), command)
+    };
     let mut cmd = vec![
         "run".into(),
         "-d".into(),
@@ -274,10 +310,18 @@ pub(crate) fn launch<S: AsRef<str>>(args: &[S]) -> Result<Vec<String>> {
     }
     let volume = volume.as_ref();
     if !volume.is_empty() {
-        ensure!(!volume.contains([',', '/']), "Enter a named volume");
+        let (source, target_path) = volume
+            .split_once(':')
+            .map_or((volume, "/data"), |(source, target)| (source, target));
+        ensure!(!source.contains([',', '/', ':']), "Enter a named volume");
+        let source = target(source)?;
+        ensure!(
+            target_path.starts_with('/') && !target_path.contains([',', '\n', '\r', ':']),
+            "Enter an absolute volume mount path"
+        );
         cmd.extend([
             "--mount".into(),
-            format!("type=volume,source={},target=/data", target(volume)?),
+            format!("type=volume,source={source},target={target_path}"),
         ]);
     }
     let folder = folder.as_ref();
@@ -291,6 +335,9 @@ pub(crate) fn launch<S: AsRef<str>>(args: &[S]) -> Result<Vec<String>> {
             "--mount".into(),
             format!("type=bind,source={folder},target=/workspace,readonly"),
         ]);
+    }
+    for value in &environment {
+        cmd.extend(["--env".into(), value.to_owned()]);
     }
     cmd.push(target(image.as_ref())?.into());
     cmd.extend(command.iter().map(|s| s.as_ref().to_owned()));
@@ -354,6 +401,61 @@ mod tests {
             ["run", "-d", "--name", "web", "nginx"]
         );
         assert!(launch(&["web", "--privileged", "balanced", "", "", "", ""]).is_err());
+    }
+
+    #[test]
+    fn launch_adds_database_volume_and_environment_before_image() {
+        let args = [
+            "database",
+            "postgres:17-alpine",
+            "balanced",
+            "15432:5432",
+            "",
+            "kiln-database-data:/var/lib/postgresql/data",
+            "",
+            "--env",
+            "POSTGRES_USER=kiln",
+            "--env",
+            "POSTGRES_PASSWORD=local-secret",
+            "--",
+        ];
+        let command = launch(&args).unwrap();
+        let mount = command
+            .iter()
+            .position(|arg| {
+                arg == "type=volume,source=kiln-database-data,target=/var/lib/postgresql/data"
+            })
+            .unwrap();
+        let first_environment = command
+            .iter()
+            .position(|arg| arg == "POSTGRES_USER=kiln")
+            .unwrap();
+        let second_environment = command
+            .iter()
+            .position(|arg| arg == "POSTGRES_PASSWORD=local-secret")
+            .unwrap();
+        let image = command
+            .iter()
+            .position(|arg| arg == "postgres:17-alpine")
+            .unwrap();
+
+        assert!(mount < first_environment && first_environment < second_environment);
+        assert!(second_environment < image);
+        assert!(command
+            .windows(2)
+            .any(|pair| pair[0] == "--env" && pair[1] == "POSTGRES_USER=kiln"));
+    }
+
+    #[test]
+    fn launch_rejects_invalid_database_environment_and_mount_paths() {
+        let base = ["db", "postgres:17-alpine", "balanced", "", "", "", ""];
+        let mut bad_environment = base.to_vec();
+        bad_environment.extend(["--env", "password=unsafe", "--"]);
+        assert!(launch(&bad_environment).is_err());
+
+        let mut bad_mount = base.to_vec();
+        bad_mount[5] = "kiln-data:relative";
+        assert!(launch(&bad_mount).is_err());
     }
 
     #[test]
