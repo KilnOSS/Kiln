@@ -95,4 +95,3 @@ struct WorkspaceToolbar: View {
 }
 
 // MARK: - Content states
-

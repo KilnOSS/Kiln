@@ -32,6 +32,7 @@ extension FocusedValues {
 
 struct WorkspaceCommands: Commands {
     @FocusedValue(\.workspaceActions) private var actions
+    @Environment(\.openWindow) private var openWindow
 
     /// Kept local to avoid a second definition of `Resource.shortcut` in
     /// Inventory.swift.
@@ -53,6 +54,10 @@ struct WorkspaceCommands: Commands {
             Button("New…") { actions?.newItem() }
                 .keyboardShortcut("n")
                 .disabled(actions == nil)
+        }
+        CommandGroup(after: .newItem) {
+            Button("New Window") { openWindow(id: "kiln") }
+                .keyboardShortcut("n", modifiers: [.command, .shift])
         }
 
         // Edit > Delete Selected… makes the existing ⌘⌫ path discoverable.
@@ -120,10 +125,12 @@ struct WorkspaceCommands: Commands {
     @State private var inventory = Inventory()
 
     var body: some Scene {
-        Window("Kiln", id: "kiln") {
+        WindowGroup("Kiln", id: "kiln") {
             Workspace(inventory: inventory).frame(minWidth: 840, minHeight: 480)
         }.defaultSize(width: 1040, height: 650)
+            .defaultPosition(.center)
             .windowResizability(.contentMinSize)
+            .windowToolbarStyle(.unified)
             .commands { WorkspaceCommands() }
         MenuBarExtra("Kiln", systemImage: "shippingbox") {
             MenuBarView(inventory: inventory)

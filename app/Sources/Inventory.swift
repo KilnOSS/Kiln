@@ -149,6 +149,10 @@ final class Inventory {
     /// evicts a warm entry; tests use a smaller value.
     private let capacity: Int
     private var tick: UInt64 = 0
+    private static let signposter = OSSignposter(
+        subsystem: "dev.kiln.Kiln",
+        category: "Inventory"
+    )
     /// Inventory changes slowly between explicit actions, so a short-lived
     /// cache only costs engine round trips when moving between pages. Every
     /// deliberate refresh, runtime switch or mutation calls `invalidate`
@@ -219,7 +223,15 @@ final class Inventory {
         counters.requests += 1
         let flight = Flight()
         flights[key] = flight
-        flight.start(fetch)
+        let interval = Self.signposter.beginInterval(
+            "Inventory Fetch",
+            id: .exclusive,
+            "runtime: \(runtime.rawValue), resource: \(resource.rawValue)"
+        )
+        flight.start {
+            defer { Self.signposter.endInterval("Inventory Fetch", interval) }
+            return await fetch()
+        }
         let reply = await wait(flight)
         let settled = settle(key, flight, reply)
         return Task.isCancelled ? Reply(error: Reply.cancelledMessage) : settled
