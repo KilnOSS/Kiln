@@ -7,12 +7,22 @@ pre-release (`0.x`). The project is hosted at
 [github.com/ranveersoni98/Kiln](https://github.com/ranveersoni98/Kiln), which currently
 publishes pre-release developer builds only.
 
-## [Unreleased]
+## [0.1.1] - 2026-12-28
 
-Work after the first snapshot.
+Container operations, Apple/Docker parity, engine and UI performance work, and a bundled DMG.
 
 ### Added
 
+- Container operations across the workspace: pause/unpause, rename, live CPU/memory
+  limit updates, commit to image, registry login/logout, and network
+  connect/disconnect.
+- Resource inspect for containers, images, networks and volumes on both providers.
+- Image tag and push workflows with reference validation.
+- Stop with timeout, kill with allowlisted signals, and per-kind prune for
+  containers, images, networks and volumes on Apple Container and the Docker VM.
+- Performance: allocation-light log and PTY frame decoding, byte-level log
+  sanitizing, batched terminal parsing, ring scrollback, ASCII-fast row filtering,
+  and typed engine listing serialization.
 - Menu-bar commands backed by `FocusedValue`: New (⌘N), Refresh (⌘R), Storage Usage
   (⌘⇧D) and Stop Runtime.
 - Native row context menu with a double-click primary action on the container table.
