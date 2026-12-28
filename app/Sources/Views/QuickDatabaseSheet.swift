@@ -33,7 +33,7 @@ struct QuickDatabaseSheet: View {
                     .foregroundStyle(.secondary)
                     .textSelection(.enabled)
                 TextField("Container name", text: $name)
-                TextField("Local port", value: $hostPort, format: .number)
+                TextField("Local port", value: $hostPort, format: .number.grouping(.never))
                     .accessibilityHint("The database port is published on localhost only")
             } header: {
                 Text("Database")
@@ -53,7 +53,7 @@ struct QuickDatabaseSheet: View {
                 }
             } else {
                 Section("Access") {
-                    Label("Redis starts without authentication and is reachable only from this Mac.", systemImage: "exclamationmark.triangle")
+                    Label("\(preset.title) starts without authentication. Kiln publishes its port on localhost only.", systemImage: "exclamationmark.triangle")
                         .font(.callout)
                         .foregroundStyle(.secondary)
                 }

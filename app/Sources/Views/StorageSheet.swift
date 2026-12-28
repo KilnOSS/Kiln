@@ -21,6 +21,7 @@ struct StorageSheet: View {
     @State private var reload = UUID()
     @State private var confirmPrune = false
     @State private var confirmBuildCache = false
+    @State private var pruneKind: ResourcePruneKind?
     @State private var pruning = false
     /// Largest resources first is the useful default; any column with a sort
     /// value becomes clickable in the table header.
@@ -41,7 +42,7 @@ struct StorageSheet: View {
             isPresented: $confirmPrune,
             titleVisibility: .visible
         ) {
-            Button("Prune Resources", role: .destructive) { prune("prune") }
+            Button("Prune Resources", role: .destructive) { prune(["prune"]) }
         } message: {
             Text("This removes stopped containers, unused networks, unused images and unused volumes.")
         }
@@ -51,10 +52,30 @@ struct StorageSheet: View {
             titleVisibility: .visible
         ) {
             Button("Prune Build Cache", role: .destructive) {
-                prune("prune-build-cache")
+                prune(["prune-build-cache"])
             }
         } message: {
             Text("This removes Docker build cache entries. Running builds are not affected.")
+        }
+        .confirmationDialog(
+            pruneKind?.confirmationTitle ?? "Prune unused resources?",
+            isPresented: Binding(
+                get: { pruneKind != nil },
+                set: { if !$0 { pruneKind = nil } }
+            ),
+            titleVisibility: .visible
+        ) {
+            if let kind = pruneKind {
+                Button(kind.buttonTitle, role: .destructive) {
+                    pruneKind = nil
+                    prune(["prune-resource", kind.rawValue])
+                }
+            }
+            Button("Cancel", role: .cancel) { pruneKind = nil }
+        } message: {
+            if let kind = pruneKind {
+                Text(kind.message)
+            }
         }
     }
 
@@ -213,13 +234,18 @@ struct StorageSheet: View {
                 .disabled(copyableSummary == nil)
                 .help("Copy the storage summary to the clipboard")
                 .accessibilityLabel("Copy storage summary")
-            if runtime == .docker {
-                Menu("Prune", systemImage: "trash") {
+            Menu("Prune", systemImage: "trash") {
+                ForEach(ResourcePruneKind.allCases) { kind in
+                    Button("\(kind.title)…", role: .destructive) { pruneKind = kind }
+                }
+                if runtime == .docker {
+                    Divider()
                     Button("Unused Resources…", role: .destructive) { confirmPrune = true }
                     Button("Build Cache…", role: .destructive) { confirmBuildCache = true }
                 }
-                .disabled(pruning)
             }
+            .disabled(pruning)
+            .help("Remove unused resources from \(runtime.title)")
             Spacer()
             Button("Done") { isPresented = false }
                 .buttonStyle(.borderedProminent)
@@ -264,13 +290,13 @@ struct StorageSheet: View {
         pasteboard.setString(text, forType: .string)
     }
 
-    private func prune(_ action: String) {
+    private func prune(_ args: [String]) {
         guard !pruning else { return }
         pruning = true
         Task {
             let reply = await Reply.request(
                 runtime,
-                [action],
+                args,
                 timeout: Reply.actionTimeout
             )
             pruning = false

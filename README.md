@@ -31,16 +31,23 @@ Kiln's engine does not depend on the host Docker CLI or change your active Docke
 - Containers, images, networks and volumes with search and sortable columns.
 - Container filesystem export on both runtimes; Docker can import an exported rootfs tar as an image. Importing a rootfs does not restore container configuration.
 - Multi-select container start, stop, restart and confirmed removal, with mixed-state batches rejected instead of partially applied.
-- Live container dashboard with CPU, memory, network totals, process count and Docker health/restart details.
+- Live container dashboard with CPU, memory and network history for the last 30 visible samples, process count and Docker health/restart details.
+- Export buffered logs or matching lines as text, copy the visible terminal screen with ⇧⌘C, and copy selected resource details in table order.
+- Filter open ports by protocol and bound address exposure, Linux machines by state, and Kubernetes resources by status and multiple search terms.
 - Docker containers can opt into host networking inside the Linux VM (not the macOS host namespace).
 - User-created networks can enable IPv6; Apple Container uses an explicit IPv6 subnet and Docker supports an optional custom subnet.
 - A ⌘K command palette covering navigation, refresh, runtime actions and destructive commands with confirmation.
-- Start, stop, restart, streamed logs, inspect, interactive PTY shells, one-shot shell commands and live resource usage.
-- One-click PostgreSQL, MySQL and Redis containers on either runtime, with localhost-only ports and persistent named volumes.
+- Start, stop, restart, streamed logs, interactive PTY shells, one-shot shell commands and live resource usage.
+- Resource-type-aware Inspect for containers, images, networks and volumes on both providers, including from the command palette and context menus.
+- Stop with Timeout (a chosen 0–300 second grace period) and Kill with a chosen signal (KILL, TERM, INT, HUP, QUIT, USR1, USR2, STOP or CONT) on both providers.
+- Image Tag and Image Push from the Images menu or command palette, with reference validation on both providers. Push and other long transfers use the long-running action timeout.
+- Docker VM container operations: pause/unpause, rename, live CPU/memory limit updates and commit to a new image; Apple Container reports a clear unsupported-runtime error for these.
+- Network connect/disconnect for Docker VM networks, and registry login/logout for both providers (passwords are sent to the engine on stdin, never argv or output).
+- One-click PostgreSQL, MySQL, MariaDB, MongoDB, Redis and Valkey containers on either runtime, with localhost-only ports and persistent named volumes.
 - Detached run with optional resource presets, TCP publication, networks, volumes and shared folders.
 - Safe removal with an explicit confirmation (keyboard delete included).
 - Docker Compose project workflows, including config, build, pull, logs, up and down on the Docker VM; Apple Container supports its config/up/ps/stop/down subset.
-- Docker storage reclamation for unused containers, networks, images and volumes, plus a separate build-cache prune.
+- Per-resource-type storage pruning for stopped containers, unused images, unused networks and unused volumes on both providers, each behind its own destructive confirmation; Docker also offers a full unused-resource prune and a separate build-cache prune.
 - Opt-in Kiln Docker context creation for `docker --context kiln`, Compose and Buildx workflows; Kiln never switches your active context.
 - Optional `kiln.local` domains for published containers, with loopback HTTP/HTTPS links and a local certificate authority.
 - Docker checkpoint listing and creation for running containers, with restore into stopped containers.
@@ -80,7 +87,9 @@ open .build/Kiln.app
   - a network, a named volume mounted at `/data`, and a read-only shared folder at `/workspace`.
 - **Images:** pull by reference, then run from the row.
 - **Networks and Volumes:** use `+` to create named resources.
-- **Row menu:** streamed logs, inspection, interactive shell, live stats, restart, stop/start and removal.
+- **Row menu:** streamed logs, inspection, interactive shell, live stats, restart, stop/start, pause/unpause, rename, live resource limits and commit to image (the last four are Docker VM only), plus removal.
+- **Networks:** on the Docker VM, connect or disconnect a container from a network's row menu or context menu without forcing the disconnect. Apple Container networks remain create/list/inspect/remove.
+- **Registry credentials:** use **Kiln → Registry Login…** or **Registry Logout…** from the menu bar or ⌘K palette with either runtime. Login prompts for a registry, username and masked password; the password is streamed to the runtime on standard input and is never stored by Kiln.
 - **Container filesystem:** export a container's root filesystem from its row menu. On Docker, import a filesystem tar from the Containers toolbar to create an image; use **Load Image** on the Images page for OCI archives.
 - **Batch actions:** select multiple containers with ⌘-click or Shift-click, then start, stop, restart or remove them from the toolbar. Start/stop/restart require every selected container to be in the matching state.
 - **Refresh:** `⌘R`, or the toolbar button. The app does not poll.
@@ -117,7 +126,9 @@ Select **Kiln Docker VM → Start runtime**. The first boot downloads an Ubuntu 
 - Boot progress in `~/.kiln/boot.log`.
 - Stop the VM from the power menu when finished.
 
-Compose stages the selected project into the guest, so relative build contexts resolve correctly. Docker Compose builds and recent logs are available in the project sheet. Published TCP ports are forwarded to loopback. By default, local bind mounts are copied into private staged shares and mounted read-only; the per-container shared-folder option uses the same staged-share mechanism.
+Drop a folder or YAML file into the Compose sheet, or use **Choose File or Folder**. Kiln looks for `compose.yaml`, `compose.yml`, `docker-compose.yaml`, then `docker-compose.yml` in the selected folder. Review the file and project name before choosing an action.
+
+Docker Compose stages the selected project into the guest, so relative build contexts resolve correctly. Docker Compose builds and recent logs are available in the project sheet. Published TCP ports are forwarded to loopback. By default, local bind mounts are copied into private staged shares and mounted read-only; the per-container shared-folder option uses the same staged-share mechanism.
 
 For live read-write shares, choose folders under **Settings → Live file shares**. The equivalent `~/.kiln/vm.json` settings retain one primary path and a list of additional paths:
 
@@ -178,7 +189,7 @@ kiln-engine (Rust)
 - No x86 emulation or multi-architecture image builds.
 - Checkpoints require Docker experimental support and CRIU in the guest.
 - Docker bind mounts are staged read-only by default; live read-write sharing is opt-in for a configured root.
-- Kubernetes is available only with the Docker VM.
+- Kubernetes, container pause/unpause, rename, live resource limits, commit-to-image and network connect/disconnect are available only with the Docker VM; Apple Container does not expose those commands.
 - The app is ad hoc signed and not notarized.
 
 ## Roadmap
@@ -196,3 +207,7 @@ Read [CONTRIBUTING.md](CONTRIBUTING.md). Use disposable resources when testing a
 ## License
 
 Kiln is licensed under the [GNU General Public License v3.0](LICENSE).
+
+### Swift performance checks
+
+Run `scripts/benchmark-swift.sh` to compare optimized log and terminal workloads against HEAD. It reports median times after warmup and fails on checksum differences. These synthetic workloads do not measure app startup or idle power.

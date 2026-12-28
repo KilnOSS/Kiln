@@ -48,8 +48,11 @@ struct MachineTable: View {
     let onLogs: (Item) -> Void
     let onPrimary: (Row) -> Void
 
+    @State private var stateFilter: MachineState?
+
     var body: some View {
-        Table(rows, selection: $selection, sortOrder: sortOrder) {
+        let visible = stateFilter.map { state in rows.filter { $0.machineState == state } } ?? rows
+        Table(visible, selection: $selection, sortOrder: sortOrder) {
             TableColumn("Name", value: \.name) { row in
                 let summary = MachinePresentation.summary(
                     row.machineInfo, fallback: row.limits)
@@ -103,16 +106,47 @@ struct MachineTable: View {
             }.width(56)
         }
         .tableStyle(.inset(alternatesRowBackgrounds: true))
+        .safeAreaInset(edge: .top, spacing: 0) {
+            HStack {
+                Picker("State", selection: $stateFilter) {
+                    Text("All States").tag(nil as MachineState?)
+                    ForEach(MachineState.allCases, id: \.self) { state in
+                        Text(state.title).tag(Optional(state))
+                    }
+                }
+                .fixedSize()
+                Spacer()
+                Text("\(visible.count) of \(rows.count) machines")
+                    .foregroundStyle(.secondary)
+                    .monospacedDigit()
+            }
+            .padding(.horizontal)
+            .padding(.vertical, 6)
+        }
+        .overlay {
+            if visible.isEmpty, let stateFilter {
+                ContentUnavailableView {
+                    Label("No matching machines", systemImage: "line.3.horizontal.decrease.circle")
+                } description: {
+                    Text("No machines in the current results have the state “\(stateFilter.title)”.")
+                } actions: {
+                    Button("Show All States") { self.stateFilter = nil }
+                }
+            }
+        }
+        .onChange(of: selection.map { id in visible.contains { $0.id == id } }, initial: true) { _, isVisible in
+            if isVisible == false { selection = nil }
+        }
         .onDeleteCommand {
-            guard let row = rows.first(where: { $0.id == selection }) else { return }
+            guard let row = visible.first(where: { $0.id == selection }) else { return }
             onDelete(row.item)
         }
         .contextMenu(forSelectionType: Item.ID.self) { ids in
-            if let row = rows.first(where: { ids.contains($0.id) }) {
+            if let row = visible.first(where: { ids.contains($0.id) }) {
                 machineMenu(row)
             }
         } primaryAction: { ids in
-            guard let row = rows.first(where: { ids.contains($0.id) }) else { return }
+            guard let row = visible.first(where: { ids.contains($0.id) }) else { return }
             onPrimary(row)
         }
     }

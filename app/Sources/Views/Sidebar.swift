@@ -40,11 +40,18 @@ struct Sidebar: View {
                 }
             }
         }
+        .listStyle(.sidebar)
         .safeAreaInset(edge: .bottom) {
             VStack(alignment: .leading, spacing: 10) {
                 Picker("Runtime", selection: $runtime) {
-                    ForEach(Runtime.allCases) { Text($0.title).tag($0) }
-                }.labelsHidden().frame(maxWidth: .infinity, alignment: .leading)
+                    ForEach(Runtime.allCases) { provider in
+                        Label(provider.title, systemImage: provider == .apple ? "shippingbox" : "desktopcomputer")
+                            .tag(provider)
+                    }
+                }
+                    .pickerStyle(.menu)
+                    .labelsHidden()
+                    .frame(maxWidth: .infinity, alignment: .leading)
                     .accessibilityLabel("Runtime")
                 HStack {
                     Circle().fill(statusColor).frame(width: 7, height: 7)
@@ -53,34 +60,51 @@ struct Sidebar: View {
                         .font(.callout).foregroundStyle(.secondary)
                         .accessibilityLabel("Provider status: \(status.title)")
                     Spacer()
-                    Menu {
-                        Button("Storage usage") { onStorage() }
-                        Button("Open Ports") { onOpenPorts() }
-                        if runtime == .docker {
-                            Divider()
-                            Button("Start Docker socket") { onSocket() }
-                            Button("Stop Docker socket") { onSocketStop() }
-                            Button("Create Docker context") { onCreateDockerContext() }
-                            Button("Open guest shell") { onGuestShell() }
-                            Button("Trim disk") { onTrim() }
-                            Button("Clean share cache") { onCleanShares() }
-                            Divider()
-                            Button("Start Kubernetes") { onK8sStart() }
-                            Button("Stop Kubernetes") { onK8sStop() }
-                        }
-                        Divider()
-                        Button("Start runtime") { onStart() }
-                        Button("Stop runtime", role: .destructive) { onStop() }
-                    } label: { Image(systemName: "power") }
-                    .menuStyle(.borderlessButton).fixedSize()
-                    .help("Runtime actions")
-                    .accessibilityLabel("Runtime actions")
-                    .accessibilityHint("Start or stop \(runtime.title)")
+                    Button("Open Ports", systemImage: "network") { onOpenPorts() }
+                        .labelStyle(.iconOnly)
+                        .buttonStyle(.borderless)
+                        .help("Show listening ports on this Mac")
+                    runtimeMenu
                 }
             }.modifier(GlassFooter())
         }
-        .navigationSplitViewColumnWidth(min: 190, ideal: 205)
+        .navigationSplitViewColumnWidth(min: 210, ideal: 230)
         .disabled(busy)
+    }
+
+    private var runtimeMenu: some View {
+        Menu {
+            Button("Storage Usage", systemImage: "internaldrive", action: onStorage)
+            Button("Open Ports", systemImage: "network", action: onOpenPorts)
+            if runtime == .docker {
+                Section("Docker") {
+                    Button("Open Guest Shell", systemImage: "terminal", action: onGuestShell)
+                    Button("Start Docker Socket", systemImage: "play", action: onSocket)
+                    Button("Stop Docker Socket", systemImage: "stop", action: onSocketStop)
+                    Button("Create Docker Context", systemImage: "plus.square", action: onCreateDockerContext)
+                }
+                Section("Maintenance") {
+                    Button("Trim Disk", systemImage: "internaldrive", action: onTrim)
+                    Button("Clean Share Cache", systemImage: "folder", action: onCleanShares)
+                }
+                Section("Kubernetes") {
+                    Button("Start Kubernetes", systemImage: "play", action: onK8sStart)
+                    Button("Stop Kubernetes", systemImage: "stop", action: onK8sStop)
+                }
+            }
+            Divider()
+            Button("Start Runtime", systemImage: "power", action: onStart)
+            Button("Stop Runtime…", systemImage: "power", role: .destructive, action: onStop)
+        } label: {
+            Label("Runtime Actions", systemImage: "ellipsis.circle")
+                .labelStyle(.iconOnly)
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .help("Manage \(runtime.title)")
+        .accessibilityLabel("Runtime actions")
+        .accessibilityHint("Manage storage and services, or start or stop \(runtime.title)")
     }
 
     /// Literal titles instead of `rawValue.capitalized`, which is locale-aware

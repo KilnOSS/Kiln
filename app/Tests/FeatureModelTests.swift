@@ -13,6 +13,8 @@ struct FeatureModelTests {
         openPortScannerParsesListeningEndpoints()
         containerDashboardParsesMetricsAndRuntimeDetails()
         containerBatchActionsValidateWholeSelection()
+        containerOperationsAndPauseState()
+        logFrameParserMatchesDecoderSemantics()
         print("Feature model tests passed")
     }
 
@@ -147,6 +149,13 @@ struct FeatureModelTests {
               "match count follows the same filter")
         check(K8sLogText.filtered(logs, query: "") == logs,
               "an empty query leaves the bounded log text unchanged")
+        let filtered = K8sLogText.result(logs, query: "info")
+        check(filtered == K8sLogText.Result(
+            text: "INFO started\ninfo ready", matches: 2, lines: 2),
+              "filtered result text, count and line total agree")
+        let unfiltered = K8sLogText.result("one\n\ntwo\n", query: "")
+        check(unfiltered == K8sLogText.Result(text: "one\n\ntwo\n", matches: 0, lines: 2),
+              "unfiltered result counts non-empty displayed lines once")
     }
 
     static func openPortScannerParsesListeningEndpoints() {
@@ -214,6 +223,181 @@ struct FeatureModelTests {
         )
         check(details.health == "healthy" && details.restartCount == 2,
               "runtime inspection details parse nested Docker fields")
+    }
+
+    static func containerOperationsAndPauseState() {
+        check(ContainerOperations.containerNameProblem("web-1_2.3") == nil,
+              "container names accept letters, digits and separators")
+        for bad in ["", "-web", "web name", "web/x", String(repeating: "x", count: 129)] {
+            check(ContainerOperations.containerNameProblem(bad) != nil,
+                  "invalid container name rejected: \(bad)")
+        }
+        check(ContainerOperations.renameProblem(current: "web", newName: "web") != nil,
+              "rename requires a different name")
+        check(ContainerOperations.renameProblem(current: "web", newName: "frontend") == nil,
+              "rename accepts a valid unused name")
+
+        check(ContainerOperations.resourceLimitsProblem(cpus: 1, memoryMiB: 16) == nil,
+              "resource limits accept the minimum values")
+        check(ContainerOperations.resourceLimitsProblem(cpus: 64, memoryMiB: 65536) == nil,
+              "resource limits accept the maximum values")
+        check(ContainerOperations.resourceLimitsProblem(cpus: 0, memoryMiB: 512) != nil,
+              "zero CPUs is rejected")
+        check(ContainerOperations.resourceLimitsProblem(cpus: 65, memoryMiB: 512) != nil,
+              "more than 64 CPUs is rejected")
+        check(ContainerOperations.resourceLimitsProblem(cpus: 2, memoryMiB: 15) != nil,
+              "less than 16 MiB is rejected")
+        check(ContainerOperations.resourceLimitsProblem(cpus: 2, memoryMiB: 65537) != nil,
+              "more than 65536 MiB is rejected")
+
+        check(ContainerOperations.imageReferenceProblem("kiln/web:latest") == nil,
+              "image references accept repository and tag syntax")
+        for bad in ["", "-bad", "bad ref", "bad\nref", String(repeating: "x", count: 257)] {
+            check(ContainerOperations.imageReferenceProblem(bad) != nil,
+                  "invalid image reference rejected: \(bad)")
+        }
+
+        check(ContainerOperations.registryServerProblem("ghcr.io") == nil,
+              "registry servers accept a hostname")
+        check(ContainerOperations.registryServerProblem("registry.example.com:5000") == nil,
+              "registry servers accept a port")
+        for bad in ["", "-bad", "https://ghcr.io", "ghcr.io/org", "bad host", "user@host"] {
+            check(ContainerOperations.registryServerProblem(bad) != nil,
+                  "invalid registry server rejected: \(bad)")
+        }
+        check(ContainerOperations.registryUsernameProblem("octocat") == nil,
+              "registry usernames accept ordinary names")
+        for bad in ["", "-bad", "bad user", "bad\nuser"] {
+            check(ContainerOperations.registryUsernameProblem(bad) != nil,
+                  "invalid registry username rejected: \(bad)")
+        }
+        check(ContainerOperations.registryPasswordProblem("token") == nil,
+              "registry passwords accept tokens")
+        for bad in ["", "line\nbreak", "nul\0byte", String(repeating: "x", count: 4097)] {
+            check(ContainerOperations.registryPasswordProblem(bad) != nil,
+                  "invalid registry password rejected")
+        }
+
+        check(ContainerOperations.defaultCommitReference(containerName: "My Web/API")
+                == "kiln/my-web-api:latest",
+              "commit reference is lowercased and sanitized")
+        check(ContainerOperations.defaultCommitReference(containerName: "---")
+                == "kiln/container:latest",
+              "commit reference falls back when the name has no valid characters")
+
+        let paused = Item(key: "abc", name: "web", source: "alpine", state: "paused")
+        let pausedRow = Row(paused)
+        check(!pausedRow.running && pausedRow.paused, "paused containers are not marked running")
+        check(PendingAction.forAction("pause")?.running == false,
+              "pause overlay marks the row stopped")
+        check(PendingAction.forAction("unpause")?.running == true,
+              "unpause overlay marks the row running")
+        check(PendingAction.forAction("rename") == nil, "rename has no lifecycle overlay")
+
+        check(ContainerOperations.imageRowReference(
+                name: "alpine:3.20", source: "", key: "abc", runtime: .apple) == "alpine:3.20",
+              "Apple image rows use their full name as the reference")
+        check(ContainerOperations.imageRowReference(
+                name: "nginx", source: "latest", key: "def", runtime: .docker) == "nginx:latest",
+              "Docker image rows join repository and tag")
+        check(ContainerOperations.imageRowReference(
+                name: "<none>", source: "<none>", key: "sha256:abc", runtime: .docker)
+                == "sha256:abc",
+              "Dangling Docker images fall back to their id")
+        check(ContainerOperations.imageRowReference(
+                name: "", source: "latest", key: "sha256:def", runtime: .apple) == "sha256:def",
+              "Unnamed Apple images fall back to their key")
+        check(ContainerOperations.imageTagProblem(source: "kiln/web:latest", target: "kiln/web:v2") == nil,
+              "tag accepts a different valid reference")
+        check(ContainerOperations.imageTagProblem(source: "kiln/web:latest", target: "kiln/web:latest") != nil,
+              "tag rejects an identical reference")
+        check(ContainerOperations.imageTagProblem(source: "kiln/web:latest", target: "-bad") != nil,
+              "tag rejects an invalid target")
+
+        check(ContainerOperations.stopTimeoutProblem(0) == nil,
+              "stop timeout accepts zero seconds")
+        check(ContainerOperations.stopTimeoutProblem(300) == nil,
+              "stop timeout accepts five minutes")
+        check(ContainerOperations.stopTimeoutProblem(-1) != nil,
+              "stop timeout rejects negative values")
+        check(ContainerOperations.stopTimeoutProblem(301) != nil,
+              "stop timeout rejects more than 300 seconds")
+
+        check(ContainerOperations.normalizedKillSignal("sigterm") == "TERM",
+              "kill signals normalize case and the SIG prefix")
+        check(ContainerOperations.normalizedKillSignal("SIGUSR2") == "USR2",
+              "kill signals accept a SIG prefix")
+        for bad in ["", "SIG", "9", "KILL;id", "SIGBOGUS"] {
+            check(ContainerOperations.normalizedKillSignal(bad) == nil,
+                  "invalid kill signal rejected: \(bad)")
+        }
+
+        check(Resource.containers.engineResourceKind == "container", "container kind")
+        check(Resource.images.engineResourceKind == "image", "image kind")
+        check(Resource.networks.engineResourceKind == "network", "network kind")
+        check(Resource.volumes.engineResourceKind == "volume", "volume kind")
+        for resource in [Resource.pods, .services, .machines] {
+            check(resource.engineResourceKind == nil,
+                  "non-container resources are not inspectable or prunable: \(resource)")
+        }
+        check(ResourcePruneKind.allCases.map(\.rawValue) == ["container", "image", "network", "volume"],
+              "every per-kind prune maps to an engine resource type")
+        for kind in ResourcePruneKind.allCases {
+            check(!kind.message.isEmpty && !kind.buttonTitle.isEmpty,
+                  "prune confirmation copy is present for \(kind.rawValue)")
+        }
+    }
+
+    static func logFrameParserMatchesDecoderSemantics() {
+        func decode(_ text: String) -> LogFrame? {
+            LogFrameParser.decode(Data(text.utf8))
+        }
+        check(decode(#"{"line":"hello"}"#) == LogFrame(line: "hello"),
+              "line frame")
+        check(decode(#"{"line":"a\nb\u00e9\/c"}"#) == LogFrame(line: "a\nbé/c"),
+              "escapes and unicode decode like JSONDecoder")
+        check(decode(#"{"line":"a","line":"b"}"#) == LogFrame(line: "a"),
+              "first duplicate key wins")
+        check(decode(#"{"exit":null,"exit":1}"#) == LogFrame(),
+              "a later duplicate does not replace an explicit null")
+        check(decode(#"{"line":"a","line":1}"#) == LogFrame(line: "a"),
+              "later duplicate values are ignored")
+        check(decode(#"{"line":1,"line":"a"}"#) == nil,
+              "the first duplicate must have the right type")
+        check(decode(#"{"error":"boom","code":"invalid","exit":-1}"#)
+              == LogFrame(error: "boom", code: "invalid", exit: -1),
+              "all fields decode together")
+        check(decode(#"{"exit":2147483648}"#) == nil
+              && decode(#"{"exit":-2147483649}"#) == nil,
+              "out-of-range exit codes reject the frame")
+        check(decode(#"{"exit":1e2}"#) == LogFrame(exit: 100)
+              && decode(#"{"exit":1.5}"#) == nil,
+              "integral exponent values decode and fractions reject")
+        check(decode(#"{"out":"aGk="}"#) == LogFrame(),
+              "known fields of other frame types are ignored")
+        check(decode(#"{"unknown":[1,{"x":true}],"line":"ok"}"#)
+              == LogFrame(line: "ok"), "unknown values are discarded")
+        check(decode(#"{"unknown":01,"line":"ok"}"#) == LogFrame(line: "ok"),
+              "ignored fields use tolerant skipping like JSONDecoder")
+        check(decode("{\"\u{FEFF}line\":\"value\"}") == LogFrame()
+              && decode(#"{"\uFEFFline":"value"}"#) == LogFrame(),
+              "a BOM-prefixed key is not the line field")
+        check(decode(#"{"line":"ok",}"#) == LogFrame(line: "ok"),
+              "trailing comma accepted")
+        check(decode(#"{"line":"ok"} trailing"#) == nil,
+              "trailing garbage rejects")
+        check(LogFrameParser.decode(Data()) == nil, "empty frame rejects")
+
+        // Direct slice decoding from a read buffer must match whole-Data decode.
+        let frame = Data(#"{"line":"slice","error":null,"exit":7}"#.utf8)
+        let buffer = Data([0x0A, 0x20]) + frame + Data([0x0A, 0x7D])
+        let parsed = buffer.withUnsafeBytes { raw -> LogFrame? in
+            let base = raw.bindMemory(to: UInt8.self).baseAddress!
+            let bytes = UnsafeBufferPointer(start: base, count: raw.count)
+            return LogFrameParser.decode(bytes, from: 2, to: 2 + frame.count)
+        }
+        check(parsed == LogFrame(line: "slice", exit: 7),
+              "slice decoding matches whole frame")
     }
 
     static func containerBatchActionsValidateWholeSelection() {

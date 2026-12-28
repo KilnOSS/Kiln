@@ -235,6 +235,7 @@ struct ComposeSheet: View {
     let onDismissError: () -> Void
 
     @State private var recentID = ""
+    @State private var selectionError: String?
     @State private var showImporter = false
     @State private var confirmation: Confirmation?
 
@@ -248,8 +249,8 @@ struct ComposeSheet: View {
                         .font(.title2).foregroundStyle(.tint)
                         .accessibilityHidden(true)
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("Docker Compose").font(.title2.bold())
-                        Text("A saved project runs against the same file and name every time.")
+                        Text(runtime == .docker ? "Docker Compose" : "Apple Container Compose").font(.title2.bold())
+                        Text("Drop a project folder or YAML file here, then review it before running.")
                             .font(.callout).foregroundStyle(.secondary)
                     }
                 }
@@ -293,9 +294,13 @@ struct ComposeSheet: View {
                         .accessibilityLabel("Compose file")
                         .accessibilityValue(composeFile.isEmpty ? "None selected" : composeFile)
                     Spacer()
-                    Button("Choose File…") { showImporter = true }
+                    Button("Choose File or Folder…") { showImporter = true }
                         .disabled(busy)
-                        .accessibilityHint("Opens a file picker for a YAML Compose file")
+                        .accessibilityHint("Choose a project folder or YAML Compose file")
+                }
+                if let selectionError {
+                    Label(selectionError, systemImage: "exclamationmark.triangle")
+                        .foregroundStyle(.secondary)
                 }
                 TextField("Project name", text: $project)
                     .focused(focused, equals: .project)
@@ -409,17 +414,19 @@ struct ComposeSheet: View {
         }
         .onChange(of: recentID) {
             guard let entry = projects.first(where: { $0.id == recentID }) else { return }
+            selectionError = nil
             composeFile = entry.file
             project = entry.name
         }
         .onChange(of: composeFile) { syncRecent() }
         .onChange(of: project) { syncRecent() }
-        .fileImporter(isPresented: $showImporter, allowedContentTypes: [.yaml]) { result in
-            guard case let .success(url) = result else { return }
-            composeFile = url.path
-            if project.isEmpty {
-                project = ComposeProject.suggestedName(forFile: url.path)
-            }
+        .dropDestination(for: URL.self) { urls, _ in
+            guard !busy, urls.count == 1, let url = urls.first, url.isFileURL else { return false }
+            selectProject(url)
+            return true
+        }
+        .fileImporter(isPresented: $showImporter, allowedContentTypes: [.yaml, .folder]) { result in
+            if case let .success(url) = result { selectProject(url) }
         }
         .confirmationDialog(
             confirmation?.title ?? "Confirm",
@@ -435,6 +442,21 @@ struct ComposeSheet: View {
         } message: { action in
             Text(action.message)
         }
+    }
+
+    private func selectProject(_ url: URL) {
+        guard let file = ComposeProject.resolve(url) else {
+            selectionError = "Choose a readable YAML file or a folder containing compose.yaml, compose.yml, docker-compose.yaml or docker-compose.yml."
+            composeFile = ""
+            project = ""
+            return
+        }
+        selectionError = nil
+        onDismissError()
+        if file.path != composeFile || project.isEmpty {
+            project = ComposeProject.suggestedName(forFile: file.path)
+        }
+        composeFile = file.path
     }
 
     private func syncRecent() {

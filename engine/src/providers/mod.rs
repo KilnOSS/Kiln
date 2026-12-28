@@ -292,6 +292,75 @@ pub(crate) fn remove_command<'a>(
     Ok((label, args))
 }
 
+/// Build the inspect command for a specific resource type. Naming the type
+/// keeps an image, volume or network id from being mistaken for a container
+/// on providers whose top-level `inspect` only accepts containers.
+pub(crate) fn inspect_command(
+    docker: bool,
+    kind: &str,
+    id: &str,
+) -> Result<(&'static str, Vec<String>)> {
+    let (label, prefix): (&'static str, &[&str]) = match (docker, kind) {
+        (true, "container") => ("container inspect", &["container", "inspect"]),
+        (false, "container") => ("container inspect", &["inspect"]),
+        (_, "image") => ("image inspect", &["image", "inspect"]),
+        (_, "network") => ("network inspect", &["network", "inspect"]),
+        (_, "volume") => ("volume inspect", &["volume", "inspect"]),
+        _ => bail!("Unsupported resource type"),
+    };
+    let mut args = prefix
+        .iter()
+        .map(|arg| (*arg).to_owned())
+        .collect::<Vec<_>>();
+    args.push(id.to_owned());
+    Ok((label, args))
+}
+
+pub(crate) const KILL_SIGNALS: [&str; 9] = [
+    "HUP", "INT", "QUIT", "KILL", "TERM", "USR1", "USR2", "STOP", "CONT",
+];
+
+/// Normalize a signal name to the bare form both runtimes accept. The `SIG`
+/// prefix is optional, matching `docker kill`, while the allowlist keeps
+/// arbitrary text from reaching argv.
+pub(crate) fn kill_signal(value: &str) -> Result<&'static str> {
+    let upper = value.to_ascii_uppercase();
+    let name = upper.strip_prefix("SIG").unwrap_or(&upper);
+    match KILL_SIGNALS.iter().find(|signal| **signal == name) {
+        Some(signal) => Ok(signal),
+        None => bail!("Signal must be one of {}", KILL_SIGNALS.join(", ")),
+    }
+}
+
+pub(crate) fn kill_command(id: &str, signal: Option<&str>) -> Result<Vec<String>> {
+    let mut args = vec!["kill".to_owned()];
+    if let Some(value) = signal {
+        args.push("--signal".to_owned());
+        args.push(kill_signal(value)?.to_owned());
+    }
+    args.push(id.to_owned());
+    Ok(args)
+}
+
+/// Prune unused resources of one kind. Docker needs `-f` because the engine
+/// never has an interactive TTY; Apple's prune subcommands are non-interactive.
+/// Images and volumes use the broad form on both providers so "unused" means
+/// the same thing rather than Docker silently limiting itself to dangling
+/// images or anonymous volumes.
+pub(crate) fn prune_command(docker: bool, kind: &str) -> Result<(&'static str, Vec<&'static str>)> {
+    match (docker, kind) {
+        (false, "container") => Ok(("container prune", vec!["prune"])),
+        (false, "image") => Ok(("image prune", vec!["image", "prune", "--all"])),
+        (false, "network") => Ok(("network prune", vec!["network", "prune"])),
+        (false, "volume") => Ok(("volume prune", vec!["volume", "prune"])),
+        (true, "container") => Ok(("container prune", vec!["container", "prune", "-f"])),
+        (true, "image") => Ok(("image prune", vec!["image", "prune", "-af"])),
+        (true, "network") => Ok(("network prune", vec!["network", "prune", "-f"])),
+        (true, "volume") => Ok(("volume prune", vec!["volume", "prune", "-af"])),
+        _ => bail!("Unsupported resource type"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -378,6 +447,89 @@ mod tests {
                 interactive_command(false, id, command).is_err(),
                 "{id:?} {command:?} should be rejected"
             );
+        }
+    }
+
+    #[test]
+    fn inspect_commands_cover_every_resource_type() {
+        let inspect = |docker, kind| inspect_command(docker, kind, "item").unwrap();
+        assert_eq!(
+            inspect(false, "container"),
+            (
+                "container inspect",
+                vec!["inspect".to_owned(), "item".to_owned()]
+            )
+        );
+        assert_eq!(
+            inspect(true, "container"),
+            (
+                "container inspect",
+                vec![
+                    "container".to_owned(),
+                    "inspect".to_owned(),
+                    "item".to_owned()
+                ]
+            )
+        );
+        for kind in ["image", "network", "volume"] {
+            let (label, args) = inspect(false, kind);
+            assert_eq!(label, format!("{kind} inspect"));
+            assert_eq!(
+                args,
+                vec![kind.to_owned(), "inspect".to_owned(), "item".to_owned()]
+            );
+            let (label, args) = inspect(true, kind);
+            assert_eq!(label, format!("{kind} inspect"));
+            assert_eq!(
+                args,
+                vec![kind.to_owned(), "inspect".to_owned(), "item".to_owned()]
+            );
+        }
+        for kind in ["", "container ", "--force", "pod"] {
+            assert!(inspect_command(false, kind, "item").is_err());
+            assert!(inspect_command(true, kind, "item").is_err());
+        }
+    }
+
+    #[test]
+    fn kill_signals_are_allowlisted_and_normalized() {
+        assert_eq!(kill_signal("TERM").unwrap(), "TERM");
+        assert_eq!(kill_signal("sigkill").unwrap(), "KILL");
+        assert_eq!(kill_signal("SigUsr1").unwrap(), "USR1");
+        for value in ["", "SIG", "--kill", "9", "SIGBOGUS", "TERM\n"] {
+            assert!(kill_signal(value).is_err(), "accepted {value:?}");
+        }
+        assert_eq!(kill_command("web", None).unwrap(), vec!["kill", "web"]);
+        assert_eq!(
+            kill_command("web", Some("sigterm")).unwrap(),
+            vec!["kill", "--signal", "TERM", "web"]
+        );
+        assert!(kill_command("web", Some("KILL;id")).is_err());
+    }
+
+    #[test]
+    fn prune_commands_match_each_provider() {
+        let expected_apple = [
+            ("container", vec!["prune"]),
+            ("image", vec!["image", "prune", "--all"]),
+            ("network", vec!["network", "prune"]),
+            ("volume", vec!["volume", "prune"]),
+        ];
+        let expected_docker = [
+            ("container", vec!["container", "prune", "-f"]),
+            ("image", vec!["image", "prune", "-af"]),
+            ("network", vec!["network", "prune", "-f"]),
+            ("volume", vec!["volume", "prune", "-af"]),
+        ];
+        for (kind, args) in expected_apple {
+            assert_eq!(prune_command(false, kind).unwrap().1, args);
+        }
+        for (kind, args) in expected_docker {
+            assert_eq!(prune_command(true, kind).unwrap().1, args);
+        }
+        for kind in ["", "container ", "--all", "all"] {
+            assert!(prune_command(false, kind).is_err());
+            assert!(prune_command(true, kind).is_err());
         }
     }
 

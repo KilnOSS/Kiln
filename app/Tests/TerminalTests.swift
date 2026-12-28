@@ -16,6 +16,7 @@ struct TerminalTests {
         resizeValidation()
         parserCases()
         incrementalParsing()
+        dataParsing()
         print("Terminal tests passed")
     }
 
@@ -59,6 +60,22 @@ struct TerminalTests {
         check(PTYProtocol.decode(Data("not json".utf8)) == .ignored, "malformed line ignored")
         check(PTYProtocol.decode(Data(#"{"out":"!!!"}"#.utf8))
               == .failure("The engine sent invalid base64 output"), "bad base64 fails")
+        check(PTYProtocol.decode(Data(#"{"out":"aGk=","out":"!!!"}"#.utf8))
+              == .output(Data(raw.prefix(2))), "first duplicate output key wins")
+        check(PTYProtocol.decode(Data(#"{"out":"aGk=","out":123}"#.utf8))
+              == .output(Data(raw.prefix(2))), "duplicate values are ignored")
+        check(PTYProtocol.decode(Data("{\"\u{FEFF}out\":\"aGk=\"}".utf8)) == .ignored,
+              "BOM-prefixed keys are distinct from protocol keys")
+
+        // Decoding a slice of a larger read buffer matches decoding the line.
+        let frame = outputFrame(raw)
+        let buffer = Data([0x0A]) + frame + Data([0x0A])
+        let slice = buffer.withUnsafeBytes { rawBuffer -> PTYEvent in
+            let base = rawBuffer.bindMemory(to: UInt8.self).baseAddress!
+            let bytes = UnsafeBufferPointer(start: base, count: rawBuffer.count)
+            return PTYProtocol.decode(bytes, from: 1, to: 1 + frame.count)
+        }
+        check(slice == .output(raw), "slice decode matches whole line")
     }
 
     static func base64RoundTrip() {
@@ -135,8 +152,10 @@ struct TerminalTests {
         let capped = self.parser(columns: 4, rows: 2)
         capped.buffer.scrollbackLineLimit = 2
         capped.buffer.scrollbackByteLimit = .max
-        feed(capped, "1\n2\n3\n4\n5")
+        feed(capped, "1\r\n2\r\n3\r\n4\r\n5")
         check(capped.buffer.scrollback.count == 2, "scrollback line cap holds")
+        check(capped.buffer.scrollback.map(\.text) == ["2", "3"],
+              "scrollback evicts oldest lines in order")
 
         // The shell blocks on the cursor-position reply before reading a line.
         let dsr = self.parser(columns: 8, rows: 3)
@@ -148,6 +167,18 @@ struct TerminalTests {
 
     /// Every fixture above also parses one byte at a time, proving incremental
     /// state handling (including UTF-8 split across chunks).
+    static func dataParsing() {
+        let output = parser(columns: 110, rows: 1)
+        let printable = Array(UInt8(0x20)...0x7E)
+        let frame = Data([0, 0] + printable + [0x7F, 0xE4])
+        output.feed(frame.dropFirst(2))
+        output.feed(Data())
+        output.feed(Data([0xB8, 0xAD, 0xE2]))
+        output.feed(Data("Xé🙂".utf8))
+        check(screen(output) == [String(decoding: printable, as: UTF8.self) + "中Xé🙂"],
+              "sliced Data preserves ASCII, skips DEL and resets interrupted UTF-8")
+    }
+
     static func incrementalParsing() {
         let input = "ab\u{1B}[31mcd\u{1B}[0m\r\ne\u{1B}[2;3Hf"
         let whole = parser(columns: 10, rows: 4)

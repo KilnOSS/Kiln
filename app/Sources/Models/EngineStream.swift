@@ -11,11 +11,105 @@ enum LogEvent: Sendable, Equatable {
 
 /// Tolerant frame shape: every field is optional, unknown fields and unknown
 /// kinds are ignored, so a newer engine can add frames without breaking this.
-private struct LogFrame: Decodable, Sendable {
+struct LogFrame: Equatable, Sendable {
     var line: String?
     var error: String?
     var code: String?
     var exit: Int32?
+}
+
+/// Allocation-light decoder for streaming log frames. The wire shape is one
+/// flat JSON object per line with three optional strings and an optional
+/// integer; scanning it directly avoids creating a `JSONDecoder` and its
+/// intermediate containers for every log line. Like `JSONDecoder`, known
+/// fields with a wrong type reject the frame, first duplicate key wins, null
+/// clears an optional, and unknown fields are skipped the way `JSONDecoder`
+/// skips fields it does not decode.
+enum LogFrameParser {
+    static func decode(_ data: Data) -> LogFrame? {
+        guard !data.isEmpty else { return nil }
+        return data.withUnsafeBytes { raw -> LogFrame? in
+            guard let base = raw.bindMemory(to: UInt8.self).baseAddress else { return nil }
+            return decode(UnsafeBufferPointer(start: base, count: raw.count), from: 0, to: raw.count)
+        }
+    }
+
+    static func decode(_ buffer: UnsafeBufferPointer<UInt8>, from start: Int, to end: Int)
+        -> LogFrame? {
+        var frame = LogFrame()
+        var sawLine = false
+        var sawError = false
+        var sawCode = false
+        var sawExit = false
+        var valid = true
+        let parsed = WireJSON.parseObjectSelective(
+            buffer, from: start, to: end,
+            shouldDecode: { key in
+                switch key {
+                case "line":
+                    guard !sawLine else { return false }
+                    sawLine = true
+                    return true
+                case "error":
+                    guard !sawError else { return false }
+                    sawError = true
+                    return true
+                case "code":
+                    guard !sawCode else { return false }
+                    sawCode = true
+                    return true
+                case "exit":
+                    guard !sawExit else { return false }
+                    sawExit = true
+                    return true
+                default:
+                    return false
+                }
+            },
+            { key, value in
+                switch key {
+                case "line":
+                    switch value {
+                    case .string(let text): frame.line = text
+                    case .null: frame.line = nil
+                    default: valid = false; return false
+                    }
+                case "error":
+                    switch value {
+                    case .string(let text): frame.error = text
+                    case .null: frame.error = nil
+                    default: valid = false; return false
+                    }
+                case "code":
+                    switch value {
+                    case .string(let text): frame.code = text
+                    case .null: frame.code = nil
+                    default: valid = false; return false
+                    }
+                case "exit":
+                    switch value {
+                    case .int(let number):
+                        guard let code = Int32(exactly: number) else {
+                            valid = false; return false
+                        }
+                        frame.exit = code
+                    case .double(let number):
+                        guard let code = Int32(exactly: number) else {
+                            valid = false; return false
+                        }
+                        frame.exit = code
+                    case .bigInt:
+                        valid = false; return false
+                    case .null: frame.exit = nil
+                    default: valid = false; return false
+                    }
+                default:
+                    break
+                }
+                return true
+            })
+        return parsed && valid ? frame : nil
+    }
 }
 
 /// Terminates the engine child when the consuming task is cancelled. Mirrors
@@ -167,11 +261,15 @@ private final class FrameReader: @unchecked Sendable {
             return
         }
         buffer.append(data)
-        var lines: [Data] = []
+        // Copy all complete lines into one contiguous block (one allocation)
+        // instead of allocating a fresh Data per line; the parser then reads
+        // slices straight out of that block.
+        var complete = Data(capacity: buffer.count)
         var start = buffer.startIndex
         while let index = buffer[start...].firstIndex(of: 0x0A) {
             if !skipping {
-                lines.append(Data(buffer[start..<index]))
+                complete.append(contentsOf: buffer[start..<index])
+                complete.append(0x0A)
             } else {
                 skipping = false
             }
@@ -186,7 +284,19 @@ private final class FrameReader: @unchecked Sendable {
             malformed += 1
         }
         lock.unlock()
-        for line in lines { decode(line) }
+        if !complete.isEmpty {
+            complete.withUnsafeBytes { raw in
+                guard let base = raw.bindMemory(to: UInt8.self).baseAddress else { return }
+                let bytes = UnsafeBufferPointer(start: base, count: raw.count)
+                var lineStart = 0
+                for index in 0..<bytes.count where bytes[index] == 0x0A {
+                    if index > lineStart {
+                        decode(bytes, from: lineStart, to: index)
+                    }
+                    lineStart = index + 1
+                }
+            }
+        }
     }
 
     func processEnded(_ status: Int32) {
@@ -219,10 +329,22 @@ private final class FrameReader: @unchecked Sendable {
 
     private func decode(_ data: Data) {
         guard !data.isEmpty else { return }
-        guard let frame = try? JSONDecoder().decode(LogFrame.self, from: data) else {
+        guard let frame = LogFrameParser.decode(data) else {
             lock.lock(); malformed += 1; lock.unlock()
             return
         }
+        emit(frame)
+    }
+
+    private func decode(_ buffer: UnsafeBufferPointer<UInt8>, from start: Int, to end: Int) {
+        guard let frame = LogFrameParser.decode(buffer, from: start, to: end) else {
+            lock.lock(); malformed += 1; lock.unlock()
+            return
+        }
+        emit(frame)
+    }
+
+    private func emit(_ frame: LogFrame) {
         if let line = frame.line { yield(.line(line)) }
         if let error = frame.error { yield(.failure(message: error, code: frame.code)) }
         if let exit = frame.exit {

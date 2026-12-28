@@ -29,7 +29,16 @@ struct TerminalRow: Equatable, Sendable {
 
     /// Row text with trailing blanks removed (the common display/copy form).
     var text: String {
-        var result = cells.map(\.text).joined()
+        // Skip the trailing blank cells entirely instead of joining every
+        // cell into an intermediate array and trimming it afterwards.
+        var last = cells.count - 1
+        while last >= 0 && cells[last].text == " " { last -= 1 }
+        guard last >= 0 else { return "" }
+        var result = String()
+        result.reserveCapacity(last + 1)
+        for index in 0...last {
+            result.append(cells[index].text)
+        }
         while result.last == " " { result.removeLast() }
         return result
     }
@@ -52,7 +61,14 @@ struct TerminalSnapshot: Equatable, Sendable {
 
     /// Plain text of the screen, used for accessibility and copy.
     var text: String {
-        rows.map(\.text).joined(separator: "\n")
+        if rows.isEmpty { return "" }
+        var result = String()
+        result.reserveCapacity(rows.count * (columns + 1))
+        for (index, row) in rows.enumerated() {
+            if index > 0 { result.append("\n") }
+            result.append(row.text)
+        }
+        return result
     }
 }
 
@@ -72,8 +88,20 @@ final class TerminalBuffer {
     private(set) var scrollTop = 0
     private(set) var scrollBottom: Int
     private(set) var wrapPending = false
-    private(set) var scrollback: [TerminalRow] = []
+    private var scrollbackStorage: [TerminalRow] = []
+    private var scrollbackByteCounts: [Int] = []
+    private var scrollbackHead = 0
     private(set) var scrollbackBytes = 0
+
+    /// Retained scrollback rows, oldest first. Backed by a head-indexed
+    /// buffer so eviction is O(1) instead of shifting the whole array.
+    var scrollback: [TerminalRow] {
+        scrollbackHead == 0
+            ? scrollbackStorage
+            : Array(scrollbackStorage[scrollbackHead...])
+    }
+
+    private var scrollbackCount: Int { scrollbackStorage.count - scrollbackHead }
 
     var attributes = TermAttributes()
     var autowrap = true
@@ -112,6 +140,46 @@ final class TerminalBuffer {
     }
 
     // MARK: Printing
+
+    /// Reusable single-character strings for the printable ASCII range. Shared
+    /// with the parser so bulk runs do not construct a String per byte.
+    static let asciiText: [String] = (0x20...0x7E).map { String(UnicodeScalar($0)) }
+
+    /// Write a run of printable ASCII bytes in one call without going through
+    /// `put` for every character. The cursor, pending-wrap and scroll behavior
+    /// are identical to calling `put` once per byte, including the autowrap-off
+    /// case where the last column is overwritten.
+    func putASCII(_ bytes: UnsafeBufferPointer<UInt8>, from start: Int, to end: Int) {
+        guard start < end else { return }
+        let table = Self.asciiText
+        let attrs = attributes
+        var index = start
+        while index < end {
+            if wrapPending && autowrap {
+                wrapPending = false
+                cursorColumn = 0
+                lineFeed()
+            }
+            let room = columns - cursorColumn
+            let chunk = min(end - index, room)
+            let row = cursorRow
+            let column = cursorColumn
+            grid[row].withUnsafeMutableBufferPointer { cells in
+                for offset in 0..<chunk {
+                    let text = table[Int(bytes[index + offset]) - 0x20]
+                    cells[column + offset] = TermCell(text: text, attributes: attrs)
+                }
+            }
+            lastPrinted = table[Int(bytes[index + chunk - 1]) - 0x20]
+            index += chunk
+            if column + chunk >= columns {
+                cursorColumn = columns - 1
+                if autowrap { wrapPending = true }
+            } else {
+                cursorColumn = column + chunk
+            }
+        }
+    }
 
     func put(_ text: String) {
         guard !text.isEmpty else { return }
@@ -242,8 +310,7 @@ final class TerminalBuffer {
         case 2:
             for row in 0..<rows { grid[row] = blankRow() }
         case 3:
-            scrollback.removeAll()
-            scrollbackBytes = 0
+            clearScrollback()
         default:
             break
         }
@@ -323,13 +390,29 @@ final class TerminalBuffer {
 
     private func pushScrollback(_ row: [TermCell]) {
         let entry = TerminalRow(cells: row)
-        scrollbackBytes += entry.cells.reduce(0) { $0 + $1.text.utf8.count + 24 }
-        scrollback.append(entry)
-        while scrollback.count > scrollbackLineLimit
-            || (scrollbackBytes > scrollbackByteLimit && scrollback.count > 1) {
-            let removed = scrollback.removeFirst()
-            scrollbackBytes -= removed.cells.reduce(0) { $0 + $1.text.utf8.count + 24 }
+        let bytes = entry.cells.reduce(0) { $0 + $1.text.utf8.count + 24 }
+        scrollbackStorage.append(entry)
+        scrollbackByteCounts.append(bytes)
+        scrollbackBytes += bytes
+        while scrollbackCount > scrollbackLineLimit
+            || (scrollbackBytes > scrollbackByteLimit && scrollbackCount > 1) {
+            scrollbackBytes -= scrollbackByteCounts[scrollbackHead]
+            scrollbackHead += 1
         }
+        // Reclaim the dead prefix once it dominates, keeping eviction O(1)
+        // amortized without letting the backing array grow unboundedly.
+        if scrollbackHead > 1024 && scrollbackHead * 2 > scrollbackStorage.count {
+            scrollbackStorage.removeFirst(scrollbackHead)
+            scrollbackByteCounts.removeFirst(scrollbackHead)
+            scrollbackHead = 0
+        }
+    }
+
+    private func clearScrollback() {
+        scrollbackStorage.removeAll()
+        scrollbackByteCounts.removeAll()
+        scrollbackHead = 0
+        scrollbackBytes = 0
     }
 
     // MARK: Alternate screen
@@ -401,8 +484,7 @@ final class TerminalBuffer {
         cursorColumn = 0
         wrapPending = false
         grid = (0..<rows).map { _ in blankRow() }
-        scrollback.removeAll()
-        scrollbackBytes = 0
+        clearScrollback()
         primary = nil
         onAlternate = false
     }
@@ -416,7 +498,7 @@ final class TerminalBuffer {
             cursorColumn: cursorColumn,
             cursorVisible: cursorVisible,
             columns: columns,
-            scrollbackLines: scrollback.count,
+            scrollbackLines: scrollbackCount,
             title: title,
             applicationCursorKeys: modes.contains(1),
             bracketedPaste: modes.contains(2004)

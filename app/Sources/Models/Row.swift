@@ -13,6 +13,8 @@ struct PendingAction: Equatable {
     static let starting = PendingAction(label: "Starting…", running: true)
     static let stopping = PendingAction(label: "Stopping…", running: false)
     static let restarting = PendingAction(label: "Restarting…", running: true)
+    static let pausing = PendingAction(label: "Pausing…", running: false)
+    static let unpausing = PendingAction(label: "Unpausing…", running: true)
     static let removing = PendingAction(label: "Removing…", running: nil)
 
     static let pulling = PendingAction(label: "Pulling…", running: nil)
@@ -23,6 +25,8 @@ struct PendingAction: Equatable {
         case "start": .starting
         case "stop": .stopping
         case "restart": .restarting
+        case "pause": .pausing
+        case "unpause": .unpausing
         case "delete": .removing
         default: nil
         }
@@ -49,6 +53,9 @@ struct Row: Identifiable {
     let searchFields: [String]
     let portLinks: [PortLink]
     let running: Bool
+    /// Docker freezes a container in the `paused` state; it is neither running
+    /// nor stopped, so pause/unpause availability is tracked separately.
+    let paused: Bool
     /// Non-nil while an optimistic action is in flight; shown instead of the
     /// last known state until the refreshed inventory reconciles.
     let pendingLabel: String?
@@ -86,6 +93,7 @@ struct Row: Identifiable {
         self.portLinks = (item.localPorts ?? []).compactMap { port in
             URL(string: "http://127.0.0.1:\(port)").map { PortLink(port: port, url: $0) }
         }
+        self.paused = item.state.caseInsensitiveCompare("paused") == .orderedSame
         self.running = pending?.running
             ?? (item.state.caseInsensitiveCompare("running") == .orderedSame)
         self.pendingLabel = pending?.label
@@ -93,7 +101,76 @@ struct Row: Identifiable {
 
     /// Same predicate as the old in-body filter: any of the five fields matches.
     func matches(_ query: String) -> Bool {
-        searchFields.contains { $0.localizedCaseInsensitiveContains(query) }
+        RowMatcher(query).matches(self)
+    }
+}
+
+/// Prepared search term for table filtering. `localizedCaseInsensitiveContains`
+/// is ICU-backed and dominates filtering a few thousand rows on every
+/// keystroke. When the term and a field are plain ASCII (and the locale has no
+/// special ASCII casing rules), a folded byte scan gives the same result. Any
+/// non-ASCII input falls back to Foundation so locale-sensitive collation stays
+/// exact. Build one matcher per query, not per row.
+struct RowMatcher {
+    let query: String
+    private let ascii: [UInt8]?
+
+    init(_ query: String) {
+        self.query = query
+        if query.utf8.allSatisfy({ $0 < 0x80 }) && RowMatcher.asciiFoldingIsPlain {
+            self.ascii = query.utf8.map { byte in
+                (byte >= 0x41 && byte <= 0x5A) ? byte &+ 32 : byte
+            }
+        } else {
+            self.ascii = nil
+        }
+    }
+
+    /// Turkish and Azeri treat ASCII I/i as different letters when casing, so
+    /// only those locales take the byte fast path.
+    private static let asciiFoldingIsPlain: Bool = {
+        let code = Locale.current.language.languageCode?.identifier ?? ""
+        return code != "tr" && code != "az"
+    }()
+
+    func matches(_ row: Row) -> Bool {
+        for field in row.searchFields where matches(field) { return true }
+        return false
+    }
+
+    func matches(_ field: String) -> Bool {
+        guard let needle = ascii else {
+            return field.localizedCaseInsensitiveContains(query)
+        }
+        if needle.isEmpty { return false }
+        var needsFoundation = false
+        let found: Bool? = field.utf8.withContiguousStorageIfAvailable { haystack -> Bool in
+            let count = haystack.count
+            // A non-ASCII scalar can case-fold or compare specially in
+            // Foundation; hand that field back to the exact implementation.
+            for byte in haystack where byte >= 0x80 {
+                needsFoundation = true
+                return false
+            }
+            if count < needle.count { return false }
+            var start = 0
+            let limit = count - needle.count
+            while start <= limit {
+                var offset = 0
+                while offset < needle.count {
+                    var byte = haystack[start + offset]
+                    if byte >= 0x41 && byte <= 0x5A { byte = byte &+ 32 }
+                    if byte != needle[offset] { break }
+                    offset += 1
+                }
+                if offset == needle.count { return true }
+                start += 1
+            }
+            return false
+        }
+        if needsFoundation { return field.localizedCaseInsensitiveContains(query) }
+        if let found { return found }
+        return field.localizedCaseInsensitiveContains(query)
     }
 }
 
@@ -104,6 +181,7 @@ extension Row: Equatable {
     static func == (lhs: Row, rhs: Row) -> Bool {
         lhs.id == rhs.id
             && lhs.running == rhs.running
+            && lhs.paused == rhs.paused
             && lhs.pendingLabel == rhs.pendingLabel
             && lhs.portLinks == rhs.portLinks
             && lhs.searchFields == rhs.searchFields

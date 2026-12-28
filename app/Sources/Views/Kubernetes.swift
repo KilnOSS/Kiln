@@ -77,10 +77,27 @@ struct K8sStatusBar: View {
 
 // MARK: - Namespace filter
 
+enum K8sResourceFilter {
+    static func rows(_ rows: [Row], query: String, status: String) -> [Row] {
+        let matchers = query.split(whereSeparator: { $0.isWhitespace }).map { RowMatcher(String($0)) }
+        guard !matchers.isEmpty || !status.isEmpty else { return rows }
+        return rows.filter { row in
+            (status.isEmpty || row.item.state == status)
+                && matchers.allSatisfy { $0.matches(row) }
+        }
+    }
+
+    static func statuses(in rows: [Row]) -> [String] {
+        Set(rows.map { $0.item.state }).subtracting([""]).sorted()
+    }
+}
+
 /// Namespace argument for the Pods and Services listings. An empty value means
 /// "All namespaces", which is the default and is persisted by the caller.
 struct K8sNamespaceBar: View {
     @Binding var namespace: String
+    var statuses: [String] = []
+    var status: Binding<String>?
 
     var body: some View {
         HStack(spacing: 8) {
@@ -103,6 +120,21 @@ struct K8sNamespaceBar: View {
                 .buttonStyle(.borderless)
                 .help("Show all namespaces")
                 .accessibilityLabel("Show all namespaces")
+            }
+            if let status {
+                Picker("Status", selection: status) {
+                    Text("All statuses").tag("")
+                    ForEach(statuses, id: \.self) { value in
+                        Text(value).tag(value)
+                    }
+                    // Keep an active filter selectable when the last match disappears.
+                    if !status.wrappedValue.isEmpty && !statuses.contains(status.wrappedValue) {
+                        Text(status.wrappedValue).tag(status.wrappedValue)
+                    }
+                }
+                .labelsHidden()
+                .frame(maxWidth: 180)
+                .accessibilityLabel("Kubernetes status")
             }
             Spacer()
             Text(namespace.isEmpty ? "All namespaces" : "Namespace \(namespace)")
@@ -409,11 +441,9 @@ struct PodLogSheet: View {
     @State private var error: String?
     @FocusState private var searchFocused: Bool
 
-    private var filtered: String { K8sLogText.filtered(text, query: query) }
-    private var matches: Int { K8sLogText.matchCount(text, query: query) }
-
     var body: some View {
-        VStack(spacing: 0) {
+        let shown = K8sLogText.result(text, query: query)
+        return VStack(spacing: 0) {
             HStack(spacing: 10) {
                 Image(systemName: "text.alignleft")
                     .font(.title3)
@@ -456,7 +486,7 @@ struct PodLogSheet: View {
                     .buttonStyle(.borderless)
                     .help("Clear the search")
                     .accessibilityLabel("Clear log search")
-                    Text("\(matches) matching line\(matches == 1 ? "" : "s")")
+                    Text("\(shown.matches) matching line\(shown.matches == 1 ? "" : "s")")
                         .font(.caption.monospaced())
                         .foregroundStyle(.secondary)
                 }
@@ -472,14 +502,14 @@ struct PodLogSheet: View {
             Divider()
 
             ScrollView {
-                Text(displayText)
+                Text(displayText(shown))
                     .font(.system(.body, design: .monospaced))
                     .textSelection(.enabled)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(8)
             }
             .accessibilityLabel("Log output for pod \(target.pod)")
-            .accessibilityValue("\(filtered.split(separator: "\n").count) lines shown")
+            .accessibilityValue("\(shown.lines) lines shown")
 
             Divider()
 
@@ -500,8 +530,8 @@ struct PodLogSheet: View {
                         .foregroundStyle(.secondary)
                 }
                 Spacer()
-                Button("Copy") { copy() }
-                    .disabled(filtered.isEmpty)
+                Button("Copy") { copy(shown.text) }
+                    .disabled(shown.text.isEmpty)
                     .keyboardShortcut("c", modifiers: [.command, .shift])
                     .accessibilityHint("Copies the displayed bounded log text")
                 Button("Done") { dismiss() }
@@ -514,11 +544,11 @@ struct PodLogSheet: View {
         .task(id: lines) { await load() }
     }
 
-    private var displayText: String {
+    private func displayText(_ shown: K8sLogText.Result) -> String {
         if !error.isNilOrEmpty { return "" }
         if text.isEmpty { return busy ? "Loading…" : "No log output" }
-        if filtered.isEmpty { return "No lines match “\(query)”." }
-        return filtered
+        if shown.text.isEmpty { return "No lines match “\(query)”." }
+        return shown.text
     }
 
     private func load() async {
@@ -536,9 +566,9 @@ struct PodLogSheet: View {
         }
     }
 
-    private func copy() {
+    private func copy(_ value: String) {
         NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(filtered, forType: .string)
+        NSPasteboard.general.setString(value, forType: .string)
         AccessibilityNotification.Announcement("Logs copied").post()
     }
 }

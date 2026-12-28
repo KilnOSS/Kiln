@@ -1,6 +1,8 @@
 use anyhow::{bail, ensure, Context, Result};
 use serde::de::{DeserializeSeed, SeqAccess, Visitor};
-use serde_json::{json, Value};
+use serde::ser::SerializeStruct;
+use serde::{Serialize, Serializer};
+use serde_json::Value;
 use std::{fmt, fmt::Write as _};
 
 /// A pathological runtime can return thousands of rows inside the 512 KiB
@@ -24,11 +26,63 @@ pub(crate) fn push_capped<T>(items: &mut Vec<T>, item: T, cap: usize) -> bool {
 /// the raw text in peak memory, and the raw text is already capped at 512 KiB.
 /// A seed walks the sequence instead, so only the current element and the
 /// projected rows are alive. Returns the rows and whether the row cap was hit.
-pub(crate) fn project_rows(raw: &str, action: &str, docker: bool) -> Result<(Vec<Value>, bool)> {
+/// One projected inventory row. A typed struct avoids allocating a sorted
+/// `serde_json::Map` plus one owned String key per field for every row in a
+/// listing, and lets the serializer stream fields straight to stdout.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ListingRow {
+    pub(crate) detail: String,
+    pub(crate) key: String,
+    pub(crate) limits: String,
+    pub(crate) local_ports: Vec<u16>,
+    pub(crate) name: String,
+    pub(crate) source: String,
+    pub(crate) state: String,
+}
+
+impl Serialize for ListingRow {
+    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        let mut state = serializer.serialize_struct("ListingRow", 7)?;
+        state.serialize_field("detail", &self.detail)?;
+        state.serialize_field("key", &self.key)?;
+        state.serialize_field("limits", &self.limits)?;
+        state.serialize_field("localPorts", &self.local_ports)?;
+        state.serialize_field("name", &self.name)?;
+        state.serialize_field("source", &self.source)?;
+        state.serialize_field("state", &self.state)?;
+        state.end()
+    }
+}
+
+/// The one-shot reply shape for a listing. Field order matches the previous
+/// map representation (`items`, then optional `output`).
+#[derive(Debug)]
+pub(crate) struct ListingReply {
+    pub(crate) items: Vec<ListingRow>,
+    pub(crate) output: Option<String>,
+}
+
+impl Serialize for ListingReply {
+    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        let mut state = serializer
+            .serialize_struct("ListingReply", if self.output.is_some() { 2 } else { 1 })?;
+        state.serialize_field("items", &self.items)?;
+        if let Some(output) = &self.output {
+            state.serialize_field("output", output)?;
+        }
+        state.end()
+    }
+}
+
+pub(crate) fn project_rows(
+    raw: &str,
+    action: &str,
+    docker: bool,
+) -> Result<(Vec<ListingRow>, bool)> {
     struct Sink<'a> {
         action: &'a str,
         docker: bool,
-        items: Vec<Value>,
+        items: Vec<ListingRow>,
         truncated: bool,
     }
 
@@ -51,13 +105,19 @@ pub(crate) fn project_rows(raw: &str, action: &str, docker: bool) -> Result<(Vec
         }
 
         fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> std::result::Result<(), A::Error> {
-            while let Some(value) = seq.next_element::<Value>()? {
+            loop {
                 // Keep draining after the cap: serde_json requires the
-                // sequence to be consumed to its closing bracket, and only
-                // the mapping (not the parse) is what we can skip.
+                // sequence to be consumed to its closing bracket, but skipped
+                // elements need not allocate a Value tree or map a row.
                 if self.truncated {
+                    if seq.next_element::<serde::de::IgnoredAny>()?.is_none() {
+                        break;
+                    }
                     continue;
                 }
+                let Some(value) = seq.next_element::<Value>()? else {
+                    break;
+                };
                 let row =
                     row(&value, self.action, self.docker).map_err(serde::de::Error::custom)?;
                 if !push_capped(&mut self.items, row, MAX_ITEMS) {
@@ -89,45 +149,91 @@ pub(crate) fn truncation_note(shown: usize, truncated: bool) -> Option<String> {
     truncated.then(|| format!("Showing the first {shown} items; output truncated by Kiln"))
 }
 
-fn field<'a>(v: &'a Value, path: &str) -> &'a str {
-    v.pointer(path).and_then(Value::as_str).unwrap_or("")
+fn lookup<'a>(v: &'a Value, path: &[&str]) -> Option<&'a Value> {
+    let mut current = v;
+    for key in path {
+        current = current.get(*key)?;
+    }
+    Some(current)
 }
 
-pub(crate) fn row(v: &Value, k: &str, d: bool) -> Result<Value> {
-    let f = |p| field(v, p);
+fn field<'a>(v: &'a Value, path: &[&str]) -> &'a str {
+    lookup(v, path).and_then(Value::as_str).unwrap_or("")
+}
+
+/// Read a string from the first element of an array at `array_path`, then
+/// follow `rest`. Avoids parsing JSON pointer text for every field.
+fn array_field<'a>(v: &'a Value, array_path: &[&str], rest: &[&str]) -> &'a str {
+    let Some(mut current) = lookup(v, array_path).and_then(|array| array.get(0)) else {
+        return "";
+    };
+    for key in rest {
+        let Some(next) = current.get(*key) else {
+            return "";
+        };
+        current = next;
+    }
+    current.as_str().unwrap_or("")
+}
+
+pub(crate) fn row(v: &Value, k: &str, d: bool) -> Result<ListingRow> {
     let (id, name, source, status, detail) = match (d, k) {
         (false, "containers") => (
-            f("/id"),
-            f("/id"),
-            f("/configuration/image/reference"),
-            f("/status/state"),
-            f("/status/networks/0/ipv4Address"),
+            field(v, &["id"]),
+            field(v, &["id"]),
+            field(v, &["configuration", "image", "reference"]),
+            field(v, &["status", "state"]),
+            array_field(v, &["status", "networks"], &["ipv4Address"]),
         ),
         (false, "images") => (
-            f("/id"),
-            f("/configuration/name"),
-            f("/variants/0/config/architecture"),
+            field(v, &["id"]),
+            field(v, &["configuration", "name"]),
+            array_field(v, &["variants"], &["config", "architecture"]),
             "",
-            f("/configuration/creationDate"),
+            field(v, &["configuration", "creationDate"]),
         ),
         (false, "networks") => (
-            f("/id"),
-            f("/id"),
-            f("/configuration/mode"),
+            field(v, &["id"]),
+            field(v, &["id"]),
+            field(v, &["configuration", "mode"]),
             "",
-            f("/status/ipv4Subnet"),
+            field(v, &["status", "ipv4Subnet"]),
         ),
         (false, "volumes") => (
-            f("/id"),
-            f("/configuration/name"),
-            f("/configuration/format"),
+            field(v, &["id"]),
+            field(v, &["configuration", "name"]),
+            field(v, &["configuration", "format"]),
             "",
-            f("/configuration/creationDate"),
+            field(v, &["configuration", "creationDate"]),
         ),
-        (true, "containers") => (f("/ID"), f("/Names"), f("/Image"), f("/State"), f("/Ports")),
-        (true, "images") => (f("/ID"), f("/Repository"), f("/Tag"), "", f("/Size")),
-        (true, "networks") => (f("/ID"), f("/Name"), f("/Driver"), "", f("/Scope")),
-        (true, "volumes") => (f("/Name"), f("/Name"), f("/Driver"), "", f("/Scope")),
+        (true, "containers") => (
+            field(v, &["ID"]),
+            field(v, &["Names"]),
+            field(v, &["Image"]),
+            field(v, &["State"]),
+            field(v, &["Ports"]),
+        ),
+        (true, "images") => (
+            field(v, &["ID"]),
+            field(v, &["Repository"]),
+            field(v, &["Tag"]),
+            "",
+            field(v, &["Size"]),
+        ),
+        (true, "networks") => (
+            field(v, &["ID"]),
+            field(v, &["Name"]),
+            field(v, &["Driver"]),
+            "",
+            field(v, &["Scope"]),
+        ),
+        (true, "volumes") => (
+            field(v, &["Name"]),
+            field(v, &["Name"]),
+            field(v, &["Driver"]),
+            "",
+            field(v, &["Scope"]),
+        ),
         _ => bail!("Unsupported resource"),
     };
     ensure!(!id.is_empty(), "Unexpected runtime format");
@@ -136,9 +242,8 @@ pub(crate) fn row(v: &Value, k: &str, d: bool) -> Result<Value> {
     // containers, so owning it first would only throw that copy away.
     let mut published = None;
     if !d && k == "containers" {
-        if let Some(ports) = v
-            .pointer("/configuration/publishedPorts")
-            .and_then(Value::as_array)
+        if let Some(ports) =
+            lookup(v, &["configuration", "publishedPorts"]).and_then(Value::as_array)
         {
             let mut rendered = String::new();
             for p in ports {
@@ -167,10 +272,15 @@ pub(crate) fn row(v: &Value, k: &str, d: bool) -> Result<Value> {
     } else if d && k == "containers" {
         local_ports = docker_local_ports(detail);
     }
-    let detail = published.unwrap_or_else(|| detail.to_owned());
-    Ok(
-        json!({"key":id,"name":name,"source":source,"state":status,"detail":detail,"limits":limits(v),"localPorts":local_ports}),
-    )
+    Ok(ListingRow {
+        detail: published.unwrap_or_else(|| detail.to_owned()),
+        key: id.to_owned(),
+        limits: limits(v),
+        local_ports,
+        name: name.to_owned(),
+        source: source.to_owned(),
+        state: status.to_owned(),
+    })
 }
 
 /// Host ports Docker published, parsed from entries like
@@ -209,7 +319,7 @@ pub(crate) fn human_bytes(n: u64) -> String {
 }
 
 pub(crate) fn limits(v: &Value) -> String {
-    let Some(r) = v.pointer("/configuration/resources") else {
+    let Some(r) = lookup(v, &["configuration", "resources"]) else {
         return String::new();
     };
     let cpus = r["cpus"].as_u64().unwrap_or(0);
@@ -248,6 +358,7 @@ pub(crate) fn publish(spec: &str) -> Result<String> {
 mod tests {
     use super::*;
     use crate::providers::push_quoted;
+    use serde_json::json;
 
     fn quote(s: &str) -> String {
         let mut out = String::with_capacity(s.len() + 2);
@@ -258,8 +369,8 @@ mod tests {
     #[test]
     fn apple() {
         let r=row(&json!({"id":"api","configuration":{"image":{"reference":"redis"}},"status":{"state":"running"}}),"containers",false).unwrap();
-        assert_eq!(r["source"], "redis");
-        assert_eq!(r["state"], "running");
+        assert_eq!(r.source, "redis");
+        assert_eq!(r.state, "running");
     }
 
     #[test]
@@ -270,7 +381,7 @@ mod tests {
             true,
         )
         .unwrap();
-        assert_eq!(r["name"], "db");
+        assert_eq!(r.name, "db");
     }
 
     #[test]
@@ -291,14 +402,14 @@ mod tests {
             true,
         )
         .unwrap();
-        assert_eq!(r["localPorts"], json!([8080]));
+        assert_eq!(r.local_ports, vec![8080]);
     }
 
     #[test]
     fn port_details() {
         let data = json!({"id":"web","configuration":{"publishedPorts":[{"hostAddress":"127.0.0.1","hostPort":8080,"containerPort":80}]}});
         assert_eq!(
-            row(&data, "containers", false).unwrap()["detail"],
+            row(&data, "containers", false).unwrap().detail,
             "127.0.0.1:8080 → 80"
         );
     }
@@ -320,28 +431,28 @@ mod tests {
             false,
         )
         .unwrap();
-        assert_eq!(image["name"], "alpine:3.22");
+        assert_eq!(image.name, "alpine:3.22");
         let network = row(
             &json!({"id":"dev","configuration":{"mode":"nat"},"status":{"ipv4Subnet":"192.168.64.0/24"}}),
             "networks",
             false,
         )
         .unwrap();
-        assert_eq!(network["detail"], "192.168.64.0/24");
+        assert_eq!(network.detail, "192.168.64.0/24");
         let volume = row(
             &json!({"id":"data","configuration":{"name":"data","format":"ext4"}}),
             "volumes",
             false,
         )
         .unwrap();
-        assert_eq!(volume["source"], "ext4");
+        assert_eq!(volume.source, "ext4");
         let docker_volume = row(
             &json!({"Name":"cache","Driver":"local","Scope":"local"}),
             "volumes",
             true,
         )
         .unwrap();
-        assert_eq!(docker_volume["name"], "cache");
+        assert_eq!(docker_volume.name, "cache");
     }
 
     #[test]
@@ -353,10 +464,10 @@ mod tests {
         ]}});
         let r = row(&data, "containers", false).unwrap();
         assert_eq!(
-            r["detail"],
+            r.detail,
             "127.0.0.1:8080 → 80, 127.0.0.1:8443 → 443, 0.0.0.0:9000 → 9000"
         );
-        assert_eq!(r["localPorts"], json!([8080, 8443]));
+        assert_eq!(r.local_ports, vec![8080, 8443]);
     }
 
     #[test]
@@ -374,8 +485,8 @@ mod tests {
         );
         assert_eq!(limits(&json!({"configuration":{}})), "");
         let r = row(&json!({"id":"web","configuration":{"resources":{"cpus":4,"memoryInBytes":1073741824},"publishedPorts":[{"hostAddress":"127.0.0.1","hostPort":8080,"containerPort":80}]}}),"containers",false).unwrap();
-        assert_eq!(r["detail"], "127.0.0.1:8080 → 80");
-        assert_eq!(r["limits"], "4 CPU · 1 GiB");
+        assert_eq!(r.detail, "127.0.0.1:8080 → 80");
+        assert_eq!(r.limits, "4 CPU · 1 GiB");
     }
 
     #[test]
@@ -401,7 +512,7 @@ mod tests {
         let (items, truncated) = project_rows(raw, "containers", false).unwrap();
         assert_eq!(items.len(), 2);
         assert!(!truncated);
-        assert_eq!(items[0]["name"], "a");
+        assert_eq!(items[0].name, "a");
 
         // Trailing garbage and malformed elements still fail, as before.
         assert!(project_rows(r#"[{"id":"a"}] x"#, "containers", false).is_err());

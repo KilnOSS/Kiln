@@ -12,6 +12,8 @@ struct WorkspaceActions {
     var deleteSelection: () -> Void
     var statsForSelection: () -> Void
     var compose: () -> Void
+    var registryLogin: () -> Void
+    var registryLogout: () -> Void
     var openPalette: () -> Void
     var selectedItem: Item?
     var selectedContainer: Item?
@@ -113,6 +115,11 @@ struct WorkspaceCommands: Commands {
                 .disabled(actions?.selectedContainer == nil)
             Button("Docker Compose…") { actions?.compose() }
                 .disabled(actions?.runtime != .docker)
+            Divider()
+            Button("Registry Login…") { actions?.registryLogin() }
+                .disabled(actions == nil)
+            Button("Registry Logout…") { actions?.registryLogout() }
+                .disabled(actions == nil)
         }
     }
 }

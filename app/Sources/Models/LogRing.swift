@@ -63,56 +63,122 @@ enum LogText {
     static let maxLine = 64 * 1024
 
     static func sanitize(_ raw: String, limit: Int = maxLine) -> String {
-        var out = String.UnicodeScalarView()
+        // UTF-8 byte count bounds scalar count. Plain lines need no rebuilding.
+        let utf8 = raw.utf8
+        let count = utf8.count
+        if count <= limit {
+            let clean = utf8.withContiguousStorageIfAvailable { bytes -> Bool in
+                for byte in bytes where byte < 0x20 || byte == 0x7F {
+                    return false
+                }
+                return true
+            }
+            if clean == true { return raw }
+        }
+        // Scan UTF-8 bytes directly rather than building a UnicodeScalarView:
+        // escape sequences and controls are ASCII, so non-ASCII scalars can be
+        // copied through as a unit without decoding them.
+        return utf8.withContiguousStorageIfAvailable { bytes in
+            sanitize(bytes, limit: limit)
+        } ?? sanitize(Array(utf8), limit: limit)
+    }
+
+    private static func sanitize(_ bytes: UnsafeBufferPointer<UInt8>, limit: Int) -> String {
+        let count = bytes.count
+        var out: [UInt8] = []
+        if limit > 0 {
+            out.reserveCapacity(min(count, limit + 32))
+        } else {
+            out.reserveCapacity(min(count, 32))
+        }
         var written = 0
         // 0 ground, 1 escape, 2 CSI, 3 OSC, 4 DCS, 5 OSC/DCS string terminator.
         var state: UInt8 = 0
         var truncated = false
-        for scalar in raw.unicodeScalars {
-            let value = scalar.value
-            switch state {
-            case 0:
-                switch value {
-                case 0x1B: state = 1
-                case 0x0A:
-                    if written < limit { out.append(scalar); written += 1 }
-                case 0x0D:
-                    out.removeAll(keepingCapacity: true)
-                    written = 0
-                case 0x08:
-                    if written > 0 { out.removeLast(); written -= 1 }
-                case 0x09:
-                    if written < limit { out.append(" "); written += 1 }
-                case 0x00..<0x20, 0x7F:
-                    break
+        var index = 0
+        while index < count {
+            let byte = bytes[index]
+            if state == 0 {
+                if byte < 0x80 {
+                    index += 1
+                    switch byte {
+                    case 0x1B: state = 1
+                    case 0x0A:
+                        if written < limit { out.append(0x0A); written += 1 }
+                    case 0x0D:
+                        out.removeAll(keepingCapacity: true)
+                        written = 0
+                    case 0x08:
+                        if written > 0 {
+                            var start = out.count - 1
+                            while start > 0 && out[start] & 0xC0 == 0x80 {
+                                start -= 1
+                            }
+                            out.removeSubrange(start..<out.count)
+                            written -= 1
+                        }
+                    case 0x09:
+                        if written < limit { out.append(0x20); written += 1 }
+                    case 0x00..<0x20, 0x7F:
+                        break
+                    default:
+                        if written < limit {
+                            out.append(byte)
+                            written += 1
+                        } else {
+                            truncated = true
+                        }
+                    }
+                } else {
+                    // Copy one complete multi-byte UTF-8 scalar.
+                    var end = index + 1
+                    while end < count && bytes[end] & 0xC0 == 0x80 { end += 1 }
+                    if written < limit {
+                        out.append(contentsOf: bytes[index..<end])
+                        written += 1
+                    } else {
+                        truncated = true
+                    }
+                    index = end
+                }
+            } else {
+                // Escape/CSI/OSC/DCS: consume a full scalar even though only
+                // ASCII values can change state, matching unicodeScalars.
+                let value = Int(byte)
+                index += 1
+                if byte >= 0x80 {
+                    while index < count && bytes[index] & 0xC0 == 0x80 { index += 1 }
+                }
+                switch state {
+                case 1:
+                    switch value {
+                    case 0x5B: state = 2   // CSI
+                    case 0x5D: state = 3   // OSC
+                    case 0x50: state = 4   // DCS
+                    default: state = 0
+                    }
+                case 2:
+                    // CSI ends at a final byte in 0x40...0x7E.
+                    if value >= 0x40 && value <= 0x7E { state = 0 }
+                case 3:
+                    if value == 0x07 { state = 0 }
+                    else if value == 0x1B { state = 5 }
+                case 4:
+                    if value == 0x1B { state = 5 }
+                case 5:
+                    state = value == 0x5C ? 0 : 3
                 default:
-                    if written < limit { out.append(scalar); written += 1 }
-                    else { truncated = true }
+                    state = 0
                 }
-            case 1:
-                switch value {
-                case 0x5B: state = 2   // CSI
-                case 0x5D: state = 3   // OSC
-                case 0x50: state = 4   // DCS
-                default: state = 0
-                }
-            case 2:
-                // CSI ends at a final byte in 0x40...0x7E.
-                if (0x40...0x7E).contains(value) { state = 0 }
-            case 3:
-                if value == 0x07 { state = 0 }
-                else if value == 0x1B { state = 5 }
-            case 4:
-                if value == 0x1B { state = 5 }
-            case 5:
-                state = value == 0x5C ? 0 : 3
-            default:
-                state = 0
             }
         }
         if truncated {
-            out.append(contentsOf: "… [line truncated]".unicodeScalars)
+            out.append(contentsOf: "… [line truncated]".utf8)
         }
-        return String(out)
+        return String(decoding: out, as: UTF8.self)
+    }
+
+    private static func sanitize(_ bytes: [UInt8], limit: Int) -> String {
+        bytes.withUnsafeBufferPointer { sanitize($0, limit: limit) }
     }
 }

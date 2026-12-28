@@ -41,11 +41,38 @@ final class VTParser {
     }
 
     func feed(_ data: Data) {
-        for byte in data { consume(byte) }
+        data.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
+            guard let base = raw.bindMemory(to: UInt8.self).baseAddress else { return }
+            parse(UnsafeBufferPointer(start: base, count: raw.count))
+        }
     }
 
     func feed(_ bytes: [UInt8]) {
-        for byte in bytes { consume(byte) }
+        bytes.withUnsafeBufferPointer { parse($0) }
+    }
+
+    /// Drive the state machine, batching printable ASCII runs in the ground
+    /// state so normal terminal output crosses into the buffer in chunks
+    /// instead of one closure call per character.
+    private func parse(_ bytes: UnsafeBufferPointer<UInt8>) {
+        var index = 0
+        let count = bytes.count
+        while index < count {
+            let byte = bytes[index]
+            if state == .ground && utf8Needed == 0 && byte >= 0x20 && byte <= 0x7E {
+                let start = index
+                index += 1
+                while index < count {
+                    let next = bytes[index]
+                    if next < 0x20 || next > 0x7E { break }
+                    index += 1
+                }
+                buffer.putASCII(bytes, from: start, to: index)
+            } else {
+                consume(byte)
+                index += 1
+            }
+        }
     }
 
     /// Terminal replies generated since the last call, in order.
@@ -86,9 +113,11 @@ final class VTParser {
         case 0x7F:
             break
         case 0x20...0x7E:
-            utf8.removeAll()
-            utf8Needed = 0
-            buffer.put(String(UnicodeScalar(byte)))
+            if utf8Needed != 0 {
+                utf8.removeAll(keepingCapacity: true)
+                utf8Needed = 0
+            }
+            buffer.put(TerminalBuffer.asciiText[Int(byte) - 0x20])
         default:
             utf8Byte(byte)
         }
@@ -117,7 +146,7 @@ final class VTParser {
                 buffer.put("\u{FFFD}")
                 return
             }
-            utf8 = [byte]
+            utf8.append(byte)
         } else {
             utf8.append(byte)
             if utf8.count == utf8Needed {
@@ -126,7 +155,7 @@ final class VTParser {
                 } else {
                     buffer.put("\u{FFFD}")
                 }
-                utf8.removeAll()
+                utf8.removeAll(keepingCapacity: true)
                 utf8Needed = 0
             }
         }

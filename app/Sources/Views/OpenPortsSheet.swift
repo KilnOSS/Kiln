@@ -2,10 +2,33 @@ import AppKit
 import SwiftUI
 
 struct OpenPortsSheet: View {
-    @Environment(\.dismiss) private var dismiss
+    private enum Exposure: String, CaseIterable {
+        case any = "Any"
+        case loopback = "Loopback"
+        case wildcard = "All Interfaces"
+        case specific = "Specific Interface"
+
+        static func classify(_ address: String) -> Self {
+            let host = address.lowercased().prefix { $0 != "%" }
+            if host == "*" || host == "0.0.0.0" || host == "::" { return .wildcard }
+            if host == "::1" || host == "localhost" || host.hasPrefix("127.")
+                || host.hasPrefix("::ffff:127.") { return .loopback }
+            return .specific
+        }
+    }
+
+    @State private var protocolFilter = "All"
+    @State private var exposure = Exposure.any
     @State private var ports: [OpenPort] = []
     @State private var error: String?
     @State private var loading = false
+
+    private var filteredPorts: [OpenPort] {
+        ports.filter {
+            (protocolFilter == "All" || $0.protocolName == protocolFilter)
+                && (exposure == .any || Exposure.classify($0.address) == exposure)
+        }
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -42,8 +65,29 @@ struct OpenPortsSheet: View {
                     description: Text("No listening TCP or bound UDP ports were found.")
                 )
             } else {
+                let visible = filteredPorts
+                HStack {
+                    Picker("Protocol", selection: $protocolFilter) {
+                        ForEach(["All", "TCP", "UDP"], id: \.self) { Text($0) }
+                    }
+                    .pickerStyle(.segmented)
+                    .fixedSize()
+                    Picker("Exposure", selection: $exposure) {
+                        ForEach(Exposure.allCases, id: \.self) { Text($0.rawValue) }
+                    }
+                    .fixedSize()
+                    .help("Based on the bound address. Firewall rules may limit access.")
+                    Spacer()
+                    Button("Copy List") {
+                        copy(visible.map {
+                            "\($0.protocolName)\t\($0.endpoint)\t\($0.processName)\t\($0.processID)"
+                        }.joined(separator: "\n"))
+                    }
+                    .disabled(visible.isEmpty)
+                    .help("Copy visible protocols, endpoints, processes, and PIDs")
+                }
                 VStack(spacing: 0) {
-                    Table(ports) {
+                    Table(visible) {
                         TableColumn("Port") { port in
                             Text(String(port.port)).monospacedDigit()
                         }
@@ -57,23 +101,48 @@ struct OpenPortsSheet: View {
                                 .help("\(port.processName) · PID \(port.processID)")
                         }
                         TableColumn("Action") { port in
-                            Button {
-                                NSPasteboard.general.clearContents()
-                                NSPasteboard.general.setString(port.endpoint, forType: .string)
-                            } label: {
-                                Label("Copy", systemImage: "doc.on.doc")
-                                    .labelStyle(.iconOnly)
+                            HStack(spacing: 6) {
+                                Button {
+                                    copy(port.endpoint)
+                                } label: {
+                                    Label("Copy", systemImage: "doc.on.doc")
+                                        .labelStyle(.iconOnly)
+                                }
+                                .buttonStyle(.borderless)
+                                .help("Copy \(port.endpoint)")
+                                .accessibilityLabel("Copy \(port.protocolName) endpoint \(port.endpoint)")
+                                Menu {
+                                    Button("Copy Endpoint") { copy(port.endpoint) }
+                                    Button("Copy Port") { copy(String(port.port)) }
+                                    Button("Copy Address") { copy(port.address) }
+                                    Button("Copy Process Name") { copy(port.processName) }
+                                    Button("Copy PID") { copy(String(port.processID)) }
+                                } label: {
+                                    Label("More Copy Options", systemImage: "ellipsis.circle")
+                                        .labelStyle(.iconOnly)
+                                }
+                                .menuStyle(.borderlessButton)
+                                .fixedSize()
                             }
-                            .buttonStyle(.borderless)
-                            .help("Copy \(port.endpoint)")
-                            .accessibilityLabel("Copy \(port.protocolName) endpoint \(port.endpoint)")
                         }
-                        .width(min: 48, ideal: 56)
+                        .width(min: 70, ideal: 80)
                     }
                     .tableStyle(.inset(alternatesRowBackgrounds: true))
+                    .overlay {
+                        if visible.isEmpty {
+                            ContentUnavailableView {
+                                Label("No Matching Ports", systemImage: "line.3.horizontal.decrease.circle")
+                            } actions: {
+                                Button("Clear Filters") {
+                                    protocolFilter = "All"
+                                    exposure = .any
+                                }
+                            }
+                        }
+                    }
                     HStack {
-                        Text("\(ports.count) endpoint\(ports.count == 1 ? "" : "s")")
-                            .accessibilityLabel("\(ports.count) open port endpoints")
+                        Text("\(visible.count) of \(ports.count) endpoint\(ports.count == 1 ? "" : "s")")
+                            .accessibilityLabel("Showing \(visible.count) of \(ports.count) open port endpoints")
                         Spacer()
                         if loading { ProgressView().controlSize(.small) }
                     }
@@ -92,6 +161,12 @@ struct OpenPortsSheet: View {
         .task {
             refresh()
         }
+    }
+
+    private func copy(_ value: String) {
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+        pasteboard.setString(value, forType: .string)
     }
 
     private func refresh() {

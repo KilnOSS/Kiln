@@ -15,6 +15,10 @@ const OUTPUT_CAP: usize = 512 * 1024;
 /// Upper bound for one runtime command. Image pulls and VM-less boot can be
 /// slow, but nothing should hang the UI forever.
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(600);
+/// Read size for draining a runtime pipe. 64 KiB matches the usual pipe
+/// capacity, so a large listing takes a handful of reads instead of dozens of
+/// 16 KiB trips through `poll`.
+const IO_BUFFER: usize = 64 * 1024;
 
 /// Spawn a short-lived worker with a small stack. These threads only move pipe
 /// bytes through a fixed 16 KiB buffer, so the default 2 MiB reservation is
@@ -28,8 +32,14 @@ fn worker<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> thread::
 
 /// Bounded accumulator for one stream. `tail` selects whether the first or
 /// the last bytes survive the cap.
+///
+/// Head output is the common case and lives in a plain `Vec` so each read is
+/// one slice copy. Tail output uses a fixed ring buffer, copying chunks with
+/// slice operations instead of pushing a byte at a time.
 struct Sink {
-    kept: Vec<u8>,
+    buf: Vec<u8>,
+    start: usize,
+    len: usize,
     cap: usize,
     tail: bool,
     truncated: bool,
@@ -38,53 +48,85 @@ struct Sink {
 impl Sink {
     fn new(cap: usize, tail: bool) -> Self {
         // Most replies are a few KiB; grow only when a chatty command needs it.
+        let buf = if tail {
+            vec![0; cap]
+        } else {
+            // Starting larger than a few KiB avoids repeated reallocations
+            // while copying a listing; short replies still leave the tail of
+            // the allocation untouched.
+            Vec::with_capacity(cap.min(IO_BUFFER))
+        };
         Self {
-            kept: Vec::with_capacity(cap.min(4 * 1024)),
+            buf,
+            start: 0,
+            len: 0,
             cap,
             tail,
             truncated: false,
         }
     }
 
+    fn len(&self) -> usize {
+        if self.tail {
+            self.len
+        } else {
+            self.buf.len()
+        }
+    }
+
     fn push(&mut self, chunk: &[u8]) {
+        let room = self.cap - self.len();
+        self.truncated |= chunk.len() > room;
         if !self.tail {
-            let room = self.cap.saturating_sub(self.kept.len());
-            self.kept.extend_from_slice(&chunk[..chunk.len().min(room)]);
-            self.truncated |= chunk.len() > room;
+            self.buf.extend_from_slice(&chunk[..chunk.len().min(room)]);
             return;
         }
         if chunk.len() >= self.cap {
-            self.kept.clear();
-            self.kept
-                .extend_from_slice(&chunk[chunk.len() - self.cap..]);
-            self.truncated = true;
+            if self.cap > 0 {
+                self.buf[..self.cap].copy_from_slice(&chunk[chunk.len() - self.cap..]);
+            }
+            self.start = 0;
+            self.len = self.cap;
             return;
         }
-        let overflow = (self.kept.len() + chunk.len()).saturating_sub(self.cap);
+        // The chunk is shorter than the ring, so cap is at least 2 here.
+        let overflow = chunk.len().saturating_sub(room);
         if overflow > 0 {
-            // Move the surviving tail in place instead of Vec::drain shifting
-            // the whole buffer once per 16 KiB pipe read.
-            let len = self.kept.len();
-            self.kept.copy_within(overflow..len, 0);
-            self.kept.truncate(len - overflow);
-            self.truncated = true;
+            self.start = (self.start + overflow) % self.cap;
+            self.len -= overflow;
         }
-        self.kept.extend_from_slice(chunk);
+        let position = (self.start + self.len) % self.cap;
+        let first = (self.cap - position).min(chunk.len());
+        self.buf[position..position + first].copy_from_slice(&chunk[..first]);
+        if first < chunk.len() {
+            let rest = chunk.len() - first;
+            self.buf[..rest].copy_from_slice(&chunk[first..]);
+        }
+        self.len += chunk.len();
     }
 
-    fn finish(mut self) -> Vec<u8> {
-        if !self.truncated {
-            return self.kept;
+    fn finish(self) -> Vec<u8> {
+        const MARKER: &[u8] = b"[output truncated by Kiln]\n";
+        if !self.tail {
+            let mut kept = self.buf;
+            if self.truncated {
+                kept.extend_from_slice(b"\n[output truncated by Kiln]\n");
+            }
+            return kept;
         }
-        if self.tail {
-            let mut marked = b"[output truncated by Kiln]\n".to_vec();
-            marked.extend_from_slice(&self.kept);
-            self.kept = marked;
-        } else {
-            self.kept
-                .extend_from_slice(b"\n[output truncated by Kiln]\n");
+        let prefix = usize::from(self.truncated) * MARKER.len();
+        let mut out = Vec::with_capacity(prefix + self.len);
+        if self.truncated {
+            out.extend_from_slice(MARKER);
         }
-        self.kept
+        if self.len > 0 {
+            let first = (self.cap - self.start).min(self.len);
+            out.extend_from_slice(&self.buf[self.start..self.start + first]);
+            if first < self.len {
+                out.extend_from_slice(&self.buf[..self.len - first]);
+            }
+        }
+        out
     }
 }
 
@@ -93,7 +135,7 @@ impl Sink {
 #[cfg(test)]
 pub(crate) fn drain<R: Read>(mut r: R, cap: usize) -> Vec<u8> {
     let mut sink = Sink::new(cap, false);
-    let mut buf = [0u8; 16 * 1024];
+    let mut buf = [0u8; IO_BUFFER];
     loop {
         match r.read(&mut buf) {
             Ok(0) => break,
@@ -112,7 +154,7 @@ pub(crate) fn drain<R: Read>(mut r: R, cap: usize) -> Vec<u8> {
 /// pipe is still drained completely so the child never blocks.
 pub(crate) fn drain_tail<R: Read>(mut r: R, cap: usize) -> Vec<u8> {
     let mut sink = Sink::new(cap, true);
-    let mut buf = [0u8; 16 * 1024];
+    let mut buf = [0u8; IO_BUFFER];
     loop {
         match r.read(&mut buf) {
             Ok(0) => break,
@@ -195,7 +237,7 @@ fn collect(
     let err_fd = err.as_ref().map_or(-1, |stream| stream.as_raw_fd());
     let mut out_sink = Sink::new(stdout_cap, false);
     let mut err_sink = Sink::new(stderr_cap, stderr_tail);
-    let mut buf = [0u8; 16 * 1024];
+    let mut buf = [0u8; IO_BUFFER];
     let deadline = Instant::now() + timeout;
     let (mut out_open, mut err_open) = (out.is_some(), err.is_some());
     let mut timed_out = false;
@@ -406,6 +448,26 @@ mod tests {
         let kept = drain(Cursor::new(big), 16);
         assert!(kept.starts_with(b"xxxxxxxxxxxxxxxx"));
         assert!(String::from_utf8_lossy(&kept).contains("truncated"));
+    }
+
+    #[test]
+    fn tail_matches_suffix_across_chunk_boundaries() {
+        let input: Vec<u8> = (0..=255).collect();
+        for cap in [0, 1, 7, 16, 256] {
+            for size in [1, 3, 7, 16, 17, 256] {
+                let mut sink = Sink::new(cap, true);
+                for chunk in input.chunks(size) {
+                    sink.push(chunk);
+                    assert!(sink.len() <= cap);
+                }
+                let mut expected = Vec::new();
+                if input.len() > cap {
+                    expected.extend_from_slice(b"[output truncated by Kiln]\n");
+                }
+                expected.extend_from_slice(&input[input.len() - cap..]);
+                assert_eq!(sink.finish(), expected, "cap={cap}, size={size}");
+            }
+        }
     }
 
     #[test]

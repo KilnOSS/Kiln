@@ -24,6 +24,20 @@ final class Payload {}
 
 @main struct InventoryTests {
     @MainActor static func main() async {
+        do {
+            let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+            defer { try? FileManager.default.removeItem(at: folder) }
+            precondition(ComposeProject.resolve(folder) == nil)
+            let legacy = folder.appendingPathComponent("docker-compose.yml")
+            let preferred = folder.appendingPathComponent("compose.yaml")
+            try Data().write(to: legacy)
+            precondition(ComposeProject.resolve(folder)?.path == legacy.path)
+            try Data().write(to: preferred)
+            precondition(ComposeProject.resolve(folder)?.path == preferred.path)
+            precondition(ComposeProject.resolve(legacy)?.path == legacy.path)
+            precondition(ComposeProject.resolve(URL(string: "https://example.org/compose.yaml")!) == nil)
+        } catch { fatalError("Compose discovery fixture failed: \(error)") }
         let cache = Inventory()
         let calls = Counter()
         @Sendable func load(_ provider: Runtime, _ resource: Resource) async -> Reply {
@@ -60,6 +74,35 @@ final class Payload {}
         precondition(timeoutReply.items == nil)
         precondition(timeoutReply.error != nil, "timeout should surface an error")
         precondition(start.duration(to: .now) < .seconds(2), "timeout should not wait for the fetch")
+
+        // Cancellation must win even when a cached reply is ready.
+        let warm = Inventory()
+        _ = await warm.load(.apple, .images) { Reply(items: []) }
+        let beforeCancellation = warm.metrics
+        let cancelledHit = await Task { @MainActor in
+            withUnsafeCurrentTask { $0?.cancel() }
+            return await warm.load(.apple, .images) { preconditionFailure("unexpected fetch") }
+        }.value
+        precondition(cancelledHit.error == Reply.cancelledMessage)
+        precondition(warm.metrics == beforeCancellation)
+
+        // Start synchronously through waiter registration, then invalidate
+        // before the queued main-actor fetch can run.
+        let queued = Inventory()
+        let queuedCalls = Counter()
+        let stale = Task.immediate { @MainActor in
+            await queued.load(.apple, .images) {
+                queuedCalls.increment()
+                return Reply(items: [])
+            }
+        }
+        precondition(queued.metrics.requests == 1)
+        queued.invalidate(.apple)
+        let staleReply = await stale.value
+        precondition(staleReply.error == Reply.cancelledMessage)
+        _ = await queued.load(.apple, .images) { Reply(items: []) }
+        precondition(queuedCalls.count == 0, "invalidated fetch should never start")
+        precondition(queued.metrics.cacheSize == 1)
 
         // A cancelled caller must not leave a stuck entry for later lookups.
         let cancellable = Inventory()

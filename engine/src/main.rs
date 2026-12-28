@@ -2,15 +2,16 @@ mod context;
 mod engine;
 mod providers;
 
-use crate::engine::model::{ports, publish, target};
-use crate::engine::output::{checked, checked_to_file};
+use crate::engine::model::{ports, publish, target, ListingReply};
+use crate::engine::output::{checked, checked_to_file, checked_with_input};
 use crate::providers::apple::{
     build_command, copy_paths, disk_rows, disk_summary, launch, log_command, rejects_json_format,
     stats_line, stop_time,
 };
 use crate::providers::{
     apple_compose, build, checkpoint, command, command_mounted, compose, ensure_context, forward,
-    k8s, machine, push_quoted, remove_command, share, socket, vm,
+    inspect_command, k8s, kill_command, machine, prune_command, push_quoted, remove_command, share,
+    socket, vm,
 };
 use anyhow::{bail, ensure, Context, Result};
 use serde_json::{json, Value};
@@ -183,6 +184,156 @@ fn checkpoint_name(name: &str) -> Result<&str> {
     Ok(name)
 }
 
+const MAX_CONTAINER_NAME: usize = 128;
+const MAX_PASSWORD_BYTES: usize = 4096;
+
+/// A new container name. Docker accepts letters, digits, '.', '_' and '-',
+/// starting with a letter or digit. Rejecting flag-shaped names keeps a
+/// value from ever being read as an option.
+fn container_name(name: &str) -> Result<&str> {
+    ensure!(
+        !name.is_empty()
+            && name.len() <= MAX_CONTAINER_NAME
+            && name
+                .as_bytes()
+                .first()
+                .is_some_and(u8::is_ascii_alphanumeric)
+            && name
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"_.-".contains(&byte)),
+        "Container name must start with a letter or digit and contain only letters, digits, '.', '_' and '-' (up to {MAX_CONTAINER_NAME} characters)"
+    );
+    Ok(name)
+}
+
+/// Validate the live resource-limit update. Whole CPUs keep the UI and engine
+/// in agreement, and both ranges are deliberately conservative so a typo
+/// cannot ask Docker for the whole host or a zero-byte container.
+fn resource_limits(cpus: &str, memory_mib: &str) -> Result<(u32, u32)> {
+    let cpus: u32 = cpus.parse().context("Enter a CPU limit in whole CPUs")?;
+    ensure!(
+        (1..=64).contains(&cpus),
+        "CPU limit must be between 1 and 64"
+    );
+    let memory: u32 = memory_mib
+        .parse()
+        .context("Enter a memory limit in whole MiB")?;
+    ensure!(
+        (16..=65536).contains(&memory),
+        "Memory limit must be between 16 and 65536 MiB"
+    );
+    Ok((cpus, memory))
+}
+
+fn image_reference(value: &str) -> Result<&str> {
+    let value = target(value)?;
+    ensure!(
+        value.len() <= 256,
+        "Image reference must be at most 256 characters"
+    );
+    ensure!(
+        !value.contains(['\0', '\n', '\r']),
+        "Image reference contains an invalid character"
+    );
+    Ok(value)
+}
+
+fn registry_server(server: &str) -> Result<&str> {
+    ensure!(!server.is_empty(), "Enter a registry server");
+    ensure!(
+        server.len() <= 253,
+        "Registry server must be at most 253 characters"
+    );
+    ensure!(
+        !server.starts_with('-'),
+        "Registry server must not start with '-'"
+    );
+    ensure!(
+        !server.contains(char::is_whitespace) && !server.contains(char::is_control),
+        "Registry server must not contain whitespace or control characters"
+    );
+    ensure!(
+        !server.contains(['/', '\\', '@']),
+        "Enter a registry host such as docker.io or registry.example.com:5000"
+    );
+    Ok(server)
+}
+
+fn registry_username(username: &str) -> Result<&str> {
+    ensure!(!username.is_empty(), "Enter a registry username");
+    ensure!(
+        username.len() <= 256,
+        "Registry username must be at most 256 characters"
+    );
+    ensure!(
+        !username.starts_with('-'),
+        "Registry username must not start with '-'"
+    );
+    ensure!(
+        !username.contains(char::is_whitespace) && !username.contains(char::is_control),
+        "Registry username must not contain whitespace or control characters"
+    );
+    Ok(username)
+}
+
+/// Parse a password from stdin. Stdin keeps the secret out of argv and the
+/// process list. One trailing newline from a pipe is ignored; an embedded
+/// newline is rejected so the value can never be truncated by a CLI reader.
+fn parse_password(mut bytes: Vec<u8>) -> Result<String> {
+    if bytes.last() == Some(&b'\n') {
+        bytes.pop();
+        if bytes.last() == Some(&b'\r') {
+            bytes.pop();
+        }
+    }
+    ensure!(!bytes.is_empty(), "Enter a password or access token");
+    ensure!(
+        bytes.len() <= MAX_PASSWORD_BYTES,
+        "The password is too long"
+    );
+    let password = String::from_utf8(bytes).context("The password must be valid UTF-8")?;
+    ensure!(
+        !password.contains(['\0', '\n', '\r']),
+        "The password must not contain line breaks"
+    );
+    Ok(password)
+}
+
+fn read_password() -> Result<String> {
+    use std::io::Read;
+    let mut bytes = Vec::with_capacity(64);
+    std::io::stdin()
+        .take((MAX_PASSWORD_BYTES + 2) as u64)
+        .read_to_end(&mut bytes)
+        .context("Could not read the password from standard input")?;
+    parse_password(bytes)
+}
+
+fn registry_login_args<'a>(
+    docker: bool,
+    server: &'a str,
+    username: &'a str,
+) -> (&'static str, Vec<&'a str>) {
+    if docker {
+        (
+            "login",
+            vec!["login", server, "--username", username, "--password-stdin"],
+        )
+    } else {
+        (
+            "registry login",
+            vec![
+                "registry",
+                "login",
+                "--password-stdin",
+                "--username",
+                username,
+                server,
+            ],
+        )
+    }
+}
+
 fn add_docker_host_gateway(docker: bool, command: &mut Vec<&str>) {
     if docker {
         command.extend(["--add-host", "host.docker.internal:host-gateway"]);
@@ -193,6 +344,9 @@ fn add_docker_host_gateway(docker: bool, command: &mut Vec<&str>) {
 /// already written its frames to stdout, so `main` must print nothing more.
 enum Outcome {
     Reply(Value),
+    /// A listing reply is serialized from typed rows instead of building a
+    /// `serde_json::Value` tree per row.
+    Listing(ListingReply),
     Streamed,
     /// An interactive session already wrote its frames; carry the child's
     /// exit status so `main` exits like the shell did and prints no JSON.
@@ -268,11 +422,8 @@ fn run(args: &[String]) -> Result<Outcome> {
                 (items, truncated) = crate::engine::model::project_rows(&raw, action, d)?;
             }
             let shown = items.len();
-            let mut reply = json!({"items": items});
-            if let Some(note) = crate::engine::model::truncation_note(shown, truncated) {
-                reply["output"] = json!(note);
-            }
-            return Ok(Outcome::Reply(reply));
+            let output = crate::engine::model::truncation_note(shown, truncated);
+            return Ok(Outcome::Listing(ListingReply { items, output }));
         }
         "boot" if d => vm::start()?,
         "boot" => {
@@ -322,15 +473,21 @@ fn run(args: &[String]) -> Result<Outcome> {
         // reference (non-empty, no leading dash) before it reaches argv.
         "tag" => {
             ensure!(rest.len() == 2, "Expected a source and a target reference");
-            let (source, target) = (arg(0)?, arg(1)?);
+            let source = image_reference(rest[0].as_str())?;
+            let target_ref = image_reference(rest[1].as_str())?;
+            ensure!(
+                source != target_ref,
+                "Enter a different target image reference"
+            );
             if d {
-                call("tag", &["tag", source, target])?
+                call("tag", &["tag", source, target_ref])?
             } else {
-                call("image tag", &["image", "tag", source, target])?
+                call("image tag", &["image", "tag", source, target_ref])?
             }
         }
         "push" => {
-            let reference = arg(0)?;
+            ensure!(rest.len() == 1, "Expected an image reference");
+            let reference = image_reference(rest[0].as_str())?;
             if d {
                 call("push", &["push", reference])?
             } else {
@@ -593,9 +750,21 @@ fn run(args: &[String]) -> Result<Outcome> {
             text
         }
         "inspect" => call("inspect", &["inspect", arg(0)?])?,
+        "inspect-resource" => {
+            ensure!(rest.len() == 2, "Expected a resource type and an id");
+            let (label, args) = inspect_command(d, rest[0].as_str(), arg(1)?)?;
+            let args = args.iter().map(String::as_str).collect::<Vec<_>>();
+            call(label, &args)?
+        }
         "kill" => {
+            ensure!(
+                (1..=2).contains(&rest.len()),
+                "Expected a container name and an optional signal"
+            );
             let id = arg(0)?;
-            let text = call("kill", &["kill", id])?;
+            let args = kill_command(id, rest.get(1).map(String::as_str))?;
+            let args = args.iter().map(String::as_str).collect::<Vec<_>>();
+            let text = call("kill", &args)?;
             if d {
                 forward::forget(id)?;
             }
@@ -650,6 +819,13 @@ fn run(args: &[String]) -> Result<Outcome> {
             call("system prune", &["system", "prune", "-af", "--volumes"])?
         }
         "prune" => bail!("Docker resource pruning is only available with the Kiln Docker VM"),
+        // Explicit per-kind cleanup available on both providers. The UI gates
+        // each kind behind its own destructive confirmation.
+        "prune-resource" => {
+            ensure!(rest.len() == 1, "Expected a resource type");
+            let (label, args) = prune_command(d, rest[0].as_str())?;
+            call(label, &args)?
+        }
         "prune-build-cache" if d => {
             ensure!(rest.is_empty(), "Docker build-cache prune takes no arguments");
             call("builder prune", &["builder", "prune", "-af"])?
@@ -680,6 +856,112 @@ fn run(args: &[String]) -> Result<Outcome> {
                 call("stop", &["stop", id])?;
                 call("start", &["start", id])?
             }
+        }
+        // Freeze all processes without stopping the container. The port
+        // forwards stay in place: connections queue until unpause.
+        "pause" | "unpause" => {
+            let label = if action == "pause" {
+                "Pausing"
+            } else {
+                "Unpausing"
+            };
+            ensure!(
+                d,
+                "{label} containers is only available with the Kiln Docker VM"
+            );
+            ensure!(rest.len() == 1, "Expected a container name");
+            let id = arg(0)?;
+            call(action, &[action, id])?
+        }
+        "rename" => {
+            ensure!(
+                d,
+                "Renaming containers is only available with the Kiln Docker VM"
+            );
+            ensure!(rest.len() == 2, "Expected a container name and a new name");
+            let id = arg(0)?;
+            let new_name = container_name(rest[1].as_str())?;
+            let output = call("rename", &["rename", id, new_name])?;
+            // Keep the forward ledger addressable by the new name.
+            forward::rename(id, new_name)?;
+            output
+        }
+        "update-limits" => {
+            ensure!(
+                d,
+                "Updating container resource limits is only available with the Kiln Docker VM"
+            );
+            ensure!(
+                rest.len() == 3,
+                "Expected a container name, CPU count and memory in MiB"
+            );
+            let id = arg(0)?;
+            let (cpus, memory) = resource_limits(rest[1].as_str(), rest[2].as_str())?;
+            let cpus = cpus.to_string();
+            let memory = format!("{memory}m");
+            call(
+                "update",
+                &["update", "--cpus", cpus.as_str(), "--memory", memory.as_str(), id],
+            )?
+        }
+        "commit" => {
+            ensure!(
+                d,
+                "Committing a container to an image is only available with the Kiln Docker VM"
+            );
+            ensure!(
+                rest.len() == 2,
+                "Expected a container name and an image reference"
+            );
+            let id = arg(0)?;
+            let reference = image_reference(rest[1].as_str())?;
+            let output = call("commit", &["commit", id, reference])?;
+            format!("Created image {reference} from {id}: {}", output.trim())
+        }
+        // Registry credentials are read from stdin, never argv or output.
+        // Docker keeps them in the guest; Apple Container keeps them in its
+        // own credential store.
+        "registry-login" => {
+            ensure!(
+                rest.len() == 2,
+                "Expected a registry server and a username"
+            );
+            let server = registry_server(rest[0].as_str())?;
+            let username = registry_username(rest[1].as_str())?;
+            let password = read_password()?;
+            let mut input = password.into_bytes();
+            input.push(b'\n');
+            let (label, args) = registry_login_args(d, server, username);
+            let mut cmd = command(d, &args)?;
+            checked_with_input(&mut cmd, &input)
+                .with_context(|| format!("{runtime} {label}"))?
+        }
+        "registry-logout" => {
+            ensure!(rest.len() == 1, "Expected a registry server");
+            let server = registry_server(rest[0].as_str())?;
+            if d {
+                call("logout", &["logout", server])?
+            } else {
+                call("registry logout", &["registry", "logout", server])?
+            }
+        }
+        "network-connect" | "network-disconnect" => {
+            ensure!(
+                d,
+                "Connecting or disconnecting containers on a network is only available with the Kiln Docker VM"
+            );
+            ensure!(
+                rest.len() == 2,
+                "Expected a network name and a container name"
+            );
+            let network = arg(0)?;
+            let container = arg(1)?;
+            let (label, subcommand) = if action == "network-connect" {
+                ("network connect", "connect")
+            } else {
+                ("network disconnect", "disconnect")
+            };
+            call(label, &["network", subcommand, network, container])?
         }
         "checkpoint-list" => {
             ensure!(
@@ -819,19 +1101,23 @@ fn run(args: &[String]) -> Result<Outcome> {
 /// Write one JSON reply without first formatting it into a second buffer.
 /// `Display` and `to_writer` produce identical bytes, but the writer path
 /// avoids a full-size String copy of every reply.
-fn print_json(value: &Value) {
-    use std::io::Write;
+fn print_json<T: serde::Serialize>(value: &T) {
+    use std::io::{BufWriter, Write};
     let stdout = std::io::stdout();
-    let mut out = stdout.lock();
+    // One buffered writer per process keeps large listings from issuing a
+    // write syscall for every field fragment.
+    let mut out = BufWriter::with_capacity(64 * 1024, stdout.lock());
     if serde_json::to_writer(&mut out, value).is_ok() {
         let _ = out.write_all(b"\n");
     }
+    let _ = out.flush();
 }
 
 fn main() {
     let args = env::args().skip(1).collect::<Vec<_>>();
     match run(&args) {
         Ok(Outcome::Reply(v)) => print_json(&v),
+        Ok(Outcome::Listing(v)) => print_json(&v),
         Ok(Outcome::Streamed) => {}
         Ok(Outcome::Session(code)) => std::process::exit(code),
         Err(e) => {
@@ -850,8 +1136,10 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::{
-        add_docker_host_gateway, checkpoint_name, dashboard_runtime_details, dashboard_stats,
-        delete_target, network_create_args, run, runtime_running,
+        add_docker_host_gateway, checkpoint_name, container_name, dashboard_runtime_details,
+        dashboard_stats, delete_target, image_reference, network_create_args, parse_password,
+        registry_login_args, registry_server, registry_username, resource_limits, run,
+        runtime_running, MAX_PASSWORD_BYTES,
     };
 
     #[test]
@@ -1021,6 +1309,35 @@ mod tests {
         assert!(run(&args(&["docker", "tag", "ok", ""])).is_err());
         assert!(run(&args(&["apple", "tag", "only-one"])).is_err());
         assert!(run(&args(&["docker", "push", "-x"])).is_err());
+        assert!(run(&args(&["apple", "tag", "same", "same"])).is_err());
+        assert!(run(&args(&["docker", "push", "bad ref"])).is_err());
+        assert!(run(&args(&["apple", "push", "one", "extra"])).is_err());
+    }
+
+    #[test]
+    fn inspect_kill_and_prune_validate_before_any_runtime_call() {
+        let args = |list: &[&str]| list.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let error = |list: &[&str]| {
+            run(&args(list))
+                .err()
+                .map(|error| format!("{error:#}"))
+                .unwrap_or_default()
+        };
+        for provider in ["apple", "docker"] {
+            assert!(error(&[provider, "inspect-resource", "pod", "x"])
+                .contains("Unsupported resource type"));
+            assert!(error(&[provider, "inspect-resource", "image"])
+                .contains("Expected a resource type and an id"));
+            assert!(
+                error(&[provider, "prune-resource", "pod"]).contains("Unsupported resource type")
+            );
+            assert!(error(&[provider, "prune-resource"]).contains("Expected a resource type"));
+            assert!(error(&[provider, "kill"]).contains("Expected a container name"));
+            assert!(error(&[provider, "kill", "web", "SIGBOGUS"]).contains("Signal must be one of"));
+            assert!(error(&[provider, "kill", "web", "TERM", "extra"])
+                .contains("Expected a container name"));
+            assert!(error(&[provider, "kill", "-web"]).contains("Expected"));
+        }
     }
 
     #[test]
@@ -1058,5 +1375,152 @@ mod tests {
         assert!(run(&args(&["docker", "checkpoint-list"])).is_err());
         assert!(run(&args(&["docker", "checkpoint-create", "web", "-latest"])).is_err());
         assert!(run(&args(&["docker", "checkpoint-restore", "web", "bad name"])).is_err());
+    }
+
+    #[test]
+    fn container_names_follow_docker_rules() {
+        assert_eq!(container_name("web-1_2.3").unwrap(), "web-1_2.3");
+        for name in ["", "-web", "web name", "web/x", "web:1", &"x".repeat(129)] {
+            assert!(container_name(name).is_err(), "accepted {name:?}");
+        }
+    }
+
+    #[test]
+    fn resource_limits_are_bounded() {
+        assert_eq!(resource_limits("2", "512").unwrap(), (2, 512));
+        assert_eq!(resource_limits("64", "65536").unwrap(), (64, 65536));
+        for (cpus, memory) in [
+            ("0", "512"),
+            ("65", "512"),
+            ("-1", "512"),
+            ("one", "512"),
+            ("2", "0"),
+            ("2", "15"),
+            ("2", "65537"),
+            ("2", "x"),
+        ] {
+            assert!(
+                resource_limits(cpus, memory).is_err(),
+                "accepted {cpus} {memory}"
+            );
+        }
+    }
+
+    #[test]
+    fn image_references_reject_flags_and_spaces() {
+        assert_eq!(
+            image_reference("kiln/app:latest").unwrap(),
+            "kiln/app:latest"
+        );
+        for reference in [
+            "",
+            "-bad",
+            "bad reference",
+            "bad\nreference",
+            &"x".repeat(257),
+        ] {
+            assert!(
+                image_reference(reference).is_err(),
+                "accepted {reference:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn registry_inputs_and_passwords_are_validated() {
+        assert_eq!(registry_server("ghcr.io").unwrap(), "ghcr.io");
+        assert_eq!(registry_server("localhost:5000").unwrap(), "localhost:5000");
+        for server in [
+            "",
+            "-bad",
+            "https://ghcr.io",
+            "ghcr.io/org",
+            "bad host",
+            "user@host",
+        ] {
+            assert!(registry_server(server).is_err(), "accepted {server:?}");
+        }
+        assert_eq!(registry_username("octocat").unwrap(), "octocat");
+        for username in ["", "-bad", "bad user", "bad\nuser"] {
+            assert!(
+                registry_username(username).is_err(),
+                "accepted {username:?}"
+            );
+        }
+        assert_eq!(parse_password(b"secret\n".to_vec()).unwrap(), "secret");
+        assert_eq!(parse_password(b"secret\r\n".to_vec()).unwrap(), "secret");
+        assert_eq!(
+            parse_password(b"with space".to_vec()).unwrap(),
+            "with space"
+        );
+        for password in [
+            b"".to_vec(),
+            b"\n".to_vec(),
+            b"a\nb".to_vec(),
+            b"a\0b".to_vec(),
+            vec![b'x'; MAX_PASSWORD_BYTES + 1],
+        ] {
+            assert!(
+                parse_password(password).is_err(),
+                "accepted invalid password"
+            );
+        }
+        assert_eq!(
+            registry_login_args(true, "ghcr.io", "me").1,
+            vec!["login", "ghcr.io", "--username", "me", "--password-stdin"]
+        );
+        assert_eq!(
+            registry_login_args(false, "ghcr.io", "me").1,
+            vec![
+                "registry",
+                "login",
+                "--password-stdin",
+                "--username",
+                "me",
+                "ghcr.io"
+            ]
+        );
+    }
+
+    #[test]
+    fn container_operations_are_docker_only_and_validate_arguments() {
+        let args = |list: &[&str]| list.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let error = |list: &[&str]| {
+            run(&args(list))
+                .err()
+                .map(|error| format!("{error:#}"))
+                .unwrap_or_default()
+        };
+        for action in [
+            "pause",
+            "unpause",
+            "rename",
+            "update-limits",
+            "commit",
+            "network-connect",
+            "network-disconnect",
+        ] {
+            let message = error(&["apple", action, "web"]);
+            assert!(
+                message.contains("only available with the Kiln Docker VM"),
+                "{action}: {message}"
+            );
+        }
+        // Invalid Docker arguments fail before any SSH or runtime call.
+        assert!(error(&["docker", "pause"]).contains("Expected"));
+        assert!(error(&["docker", "pause", "web", "extra"]).contains("Expected"));
+        assert!(error(&["docker", "rename", "web"]).contains("Expected"));
+        assert!(error(&["docker", "rename", "web", "bad name"]).contains("Container name"));
+        assert!(error(&["docker", "rename", "web", "-bad"]).contains("Container name"));
+        assert!(error(&["docker", "update-limits", "web", "0", "512"]).contains("CPU limit"));
+        assert!(error(&["docker", "update-limits", "web", "2", "8"]).contains("Memory limit"));
+        assert!(error(&["docker", "commit", "web", "-bad"]).contains("Expected"));
+        assert!(error(&["docker", "network-connect", "dev"]).contains("Expected"));
+        assert!(error(&["docker", "network-connect", "-dev", "web"]).contains("Expected"));
+        assert!(error(&["apple", "registry-login", "https://x", "me"])
+            .contains("Enter a registry host"));
+        assert!(error(&["docker", "registry-login", "ghcr.io", "bad user"]).contains("username"));
+        assert!(error(&["apple", "registry-logout", "https://x"]).contains("Enter a registry host"));
+        assert!(error(&["docker", "registry-logout"]).contains("Expected"));
     }
 }

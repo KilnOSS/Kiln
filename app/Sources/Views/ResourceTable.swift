@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 struct ResourceTable<RowMenu: View, ContextMenu: View>: View {
     let rows: [Row]
@@ -16,9 +17,12 @@ struct ResourceTable<RowMenu: View, ContextMenu: View>: View {
         let isContainers = resource == .containers
         let isImages = resource == .images
         let isPods = resource == .pods
+        let isNetworks = resource == .networks
         let sourceTitle = resource.source
         let detailTitle = isContainers ? "Address / Ports" : "Details"
-        let actionsHint = "Start, stop, inspect or view logs for this \(resource.rawValue.dropLast())"
+        let actionsHint = isNetworks
+            ? "Connect, disconnect, inspect or remove this network"
+            : "Start, stop, inspect or view logs for this \(resource.rawValue.dropLast())"
         Table(rows, selection: $selection, sortOrder: sortOrder) {
             TableColumn("Name", value: \.name) { row in
                 NameCell(row: row, differentiateWithoutColor: differentiateWithoutColor)
@@ -45,6 +49,14 @@ struct ResourceTable<RowMenu: View, ContextMenu: View>: View {
                 } else if isPods {
                     Button("Logs") { onPrimary(row) }
                     .accessibilityLabel("Logs for pod \(row.name)")
+                } else if isNetworks {
+                    Menu {
+                        rowMenu(row)
+                    } label: { Image(systemName: "ellipsis.circle") }
+                    .menuStyle(.borderlessButton)
+                    .menuIndicator(.hidden)
+                    .accessibilityLabel("Actions for network \(row.name)")
+                    .accessibilityHint(actionsHint)
                 } else if resource == .services {
                     Menu {
                         rowMenu(row)
@@ -61,13 +73,42 @@ struct ResourceTable<RowMenu: View, ContextMenu: View>: View {
         .tableStyle(.inset(alternatesRowBackgrounds: true))
         .onDeleteCommand { onDelete() }
         .contextMenu(forSelectionType: Item.ID.self) { ids in
-            if let row = rows.first(where: { ids.contains($0.id) }) {
+            if ids.count == 1, let row = rows.first(where: { ids.contains($0.id) }) {
                 contextMenu(row)
+            }
+            if !ids.isEmpty {
+                if ids.count > 1 || !isContainers {
+                    Button(ids.count == 1 ? "Copy ID" : "Copy IDs") {
+                        copyRows(ids) { $0.item.key }
+                    }
+                }
+                if ids.count > 1 || (!isPods && resource != .services) {
+                    Button(ids.count == 1 ? "Copy Name" : "Copy Names") {
+                        copyRows(ids) { $0.name }
+                    }
+                }
+                Button("Copy Details") {
+                    copyRows(ids) { row in
+                        [row.name, row.item.key, row.state, row.source, row.detail]
+                            .map { $0.components(separatedBy: .newlines.union(.init(charactersIn: "\t"))).joined(separator: " ") }
+                            .joined(separator: "\t")
+                    }
+                }
             }
         } primaryAction: { ids in
             guard let row = rows.first(where: { ids.contains($0.id) }) else { return }
             onPrimary(row)
         }
+    }
+
+    private func copyRows(_ ids: Set<Item.ID>, format: (Row) -> String) {
+        // Keep the table's sort order and exclude hidden or stale selections.
+        let text = rows.compactMap { ids.contains($0.id) ? format($0) : nil }
+            .joined(separator: "\n")
+        guard !text.isEmpty else { return }
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+        pasteboard.setString(text, forType: .string)
     }
 }
 

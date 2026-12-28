@@ -7,13 +7,15 @@ import SwiftUI
 enum CommandID: Hashable {
     // Runtime
     case refresh, storage, startRuntime, stopRuntime, resourceUsage
-    case checkForUpdates, openCompose
+    case checkForUpdates, openCompose, registryLogin, registryLogout
     case useAppleRuntime, useDockerRuntime
     // Navigation
     case page(Resource), toggleSidebar, openPalette
     // Selection
-    case openPrimary, startItem, stopItem, restartItem, openShell
-    case liveStats, showLogs, inspectItem, copyID, removeItem
+    case openPrimary, startItem, stopWithTimeout, stopItem, restartItem, killItem, openShell
+    case pauseItem, unpauseItem, renameItem, editLimits, commitItem
+    case connectNetwork, disconnectNetwork
+    case liveStats, showLogs, inspectItem, tagImage, pushImage, copyID, removeItem
     case batchStart, batchStop, batchRestart, batchDelete
     case openPort(UInt16)
     // Creation
@@ -28,17 +30,25 @@ struct CommandSubject {
     let item: Item
     let resource: Resource
     let running: Bool
+    let paused: Bool
     let ports: [PortLink]
 
-    init(_ item: Item, resource: Resource, running: Bool, ports: [PortLink]) {
+    init(_ item: Item, resource: Resource, running: Bool, paused: Bool, ports: [PortLink]) {
         self.item = item
         self.resource = resource
         self.running = running
+        self.paused = paused
         self.ports = ports
     }
 
     init(row: Row, resource: Resource) {
-        self.init(row.item, resource: resource, running: row.running, ports: row.portLinks)
+        self.init(
+            row.item,
+            resource: resource,
+            running: row.running,
+            paused: row.paused,
+            ports: row.portLinks
+        )
     }
 }
 
@@ -79,8 +89,13 @@ enum UnavailableReason: Hashable {
     case noSelection
     case notAContainer
     case notAnImage
+    case notANetwork
+    case notInspectable
     case containerNotRunning
     case containerAlreadyRunning
+    case containerPaused
+    case containerNotPaused
+    case containerAlreadyPaused
     case requiresDocker
     case checkingForUpdates
     case noWorkspace
@@ -93,9 +108,14 @@ enum UnavailableReason: Hashable {
         case .noSnapshot: "The list has not loaded yet."
         case .noSelection: "Select a row first."
         case .notAContainer: "Only containers have this action."
-        case .notAnImage: "Only images can be run this way."
+        case .notAnImage: "Only images have this action."
+        case .notANetwork: "Only networks have this action."
+        case .notInspectable: "This resource cannot be inspected."
         case .containerNotRunning: "Start the container first."
         case .containerAlreadyRunning: "The container is already running."
+        case .containerPaused: "Unpause the container first."
+        case .containerNotPaused: "Pause the container first."
+        case .containerAlreadyPaused: "The container is already paused."
         case .requiresDocker: "Switch to the Kiln Docker VM."
         case .checkingForUpdates: "An update check is already running."
         case .noWorkspace: "The workspace window is not focused."
@@ -291,6 +311,16 @@ enum CommandIntent {
     case openConsole(Item)
     case openLogs(Item)
     case liveStats(Item)
+    case openRenameSheet(Item)
+    case openLimitsSheet(Item)
+    case openCommitSheet(Item)
+    case openStopTimeoutSheet(Item)
+    case openKillSheet(Item)
+    case openTagSheet(Item)
+    case openPushSheet(Item)
+    case openNetworkAttach(Item, Bool)
+    case openRegistryLogin
+    case openRegistryLogout
     case copy(String)
     case open(URL)
     case checkForUpdates
@@ -334,6 +364,7 @@ enum CommandCatalog {
         guard let subject = context.subject else { return .unavailable(.noSelection) }
         guard subject.resource == .containers else { return .unavailable(.notAContainer) }
         if running && !subject.running { return .unavailable(.containerNotRunning) }
+        if !running && subject.paused { return .unavailable(.containerPaused) }
         if !running && subject.running { return .unavailable(.containerAlreadyRunning) }
         return .available
     }
@@ -341,6 +372,33 @@ enum CommandCatalog {
     private static func subject(_ context: CommandContext) -> CommandAvailability {
         if context.busy { return .unavailable(.busy) }
         return context.subject == nil ? .unavailable(.noSelection) : .available
+    }
+
+    private static func imageSubject(_ context: CommandContext) -> CommandAvailability {
+        if context.busy { return .unavailable(.busy) }
+        guard let subject = context.subject else { return .unavailable(.noSelection) }
+        guard subject.resource == .images else { return .unavailable(.notAnImage) }
+        return .available
+    }
+
+    private static func dockerContainerReason(_ context: CommandContext) -> UnavailableReason? {
+        if context.busy { return .busy }
+        if context.runtime != .docker { return .requiresDocker }
+        guard let subject = context.subject else { return .noSelection }
+        if subject.resource != .containers { return .notAContainer }
+        return nil
+    }
+
+    private static func dockerContainer(_ context: CommandContext) -> CommandAvailability {
+        dockerContainerReason(context).map(CommandAvailability.unavailable) ?? .available
+    }
+
+    private static func dockerNetwork(_ context: CommandContext) -> CommandAvailability {
+        if context.busy { return .unavailable(.busy) }
+        if context.runtime != .docker { return .unavailable(.requiresDocker) }
+        guard let subject = context.subject else { return .unavailable(.noSelection) }
+        if subject.resource != .networks { return .unavailable(.notANetwork) }
+        return .available
     }
 
     // MARK: Runtime
@@ -449,6 +507,32 @@ enum CommandCatalog {
                 return .available
             },
             action: { _, _ in .openCompose }
+        ),
+        CommandDescriptor(
+            id: .registryLogin,
+            title: "Registry Login…",
+            subtitle: "Store registry credentials in the selected runtime",
+            keywords: ["registry", "login", "docker", "auth", "pull", "push"],
+            category: .runtime,
+            shortcut: nil,
+            symbol: "key",
+            impact: .none,
+            surfaces: [.menu, .palette, .library],
+            availability: idle,
+            action: { _, _ in .openRegistryLogin }
+        ),
+        CommandDescriptor(
+            id: .registryLogout,
+            title: "Registry Logout…",
+            subtitle: "Remove stored credentials for a registry",
+            keywords: ["registry", "logout", "sign out", "auth"],
+            category: .runtime,
+            shortcut: nil,
+            symbol: "key.slash",
+            impact: .none,
+            surfaces: [.menu, .palette, .library],
+            availability: idle,
+            action: { _, _ in .openRegistryLogout }
         ),
         CommandDescriptor(
             id: .useAppleRuntime,
@@ -598,6 +682,38 @@ enum CommandCatalog {
             }
         ),
         CommandDescriptor(
+            id: .stopWithTimeout,
+            title: "Stop with Timeout…",
+            subtitle: "Stop the container after a chosen grace period",
+            keywords: ["stop", "timeout", "grace", "shutdown"],
+            category: .selection,
+            shortcut: nil,
+            symbol: "timer",
+            impact: .interrupts,
+            surfaces: [.palette, .contextMenu],
+            availability: { container($0, running: true) },
+            action: { invocation, _ in
+                guard let subject = invocation.subject else { return .none }
+                return .openStopTimeoutSheet(subject.item)
+            }
+        ),
+        CommandDescriptor(
+            id: .killItem,
+            title: "Kill…",
+            subtitle: "Send a signal to the container's main process",
+            keywords: ["kill", "signal", "terminate", "force"],
+            category: .selection,
+            shortcut: nil,
+            symbol: "xmark.octagon",
+            impact: .destructive,
+            surfaces: [.palette, .contextMenu],
+            availability: { container($0, running: true) },
+            action: { invocation, _ in
+                guard let subject = invocation.subject else { return .none }
+                return .openKillSheet(subject.item)
+            }
+        ),
+        CommandDescriptor(
             id: .restartItem,
             title: "Restart",
             subtitle: "Restart the selected container",
@@ -611,6 +727,129 @@ enum CommandCatalog {
             action: { invocation, _ in
                 guard let subject = invocation.subject else { return .none }
                 return .engine(caption: subject.item.name, arguments: ["restart", subject.item.key])
+            }
+        ),
+        CommandDescriptor(
+            id: .pauseItem,
+            title: "Pause",
+            subtitle: "Freeze all processes in the selected container",
+            keywords: ["pause", "freeze", "suspend"],
+            category: .selection,
+            shortcut: nil,
+            symbol: "pause.circle",
+            impact: .interrupts,
+            surfaces: [.palette, .contextMenu],
+            availability: { context in
+                if let reason = dockerContainerReason(context) { return .unavailable(reason) }
+                guard let subject = context.subject else { return .unavailable(.noSelection) }
+                if subject.paused { return .unavailable(.containerAlreadyPaused) }
+                if !subject.running { return .unavailable(.containerNotRunning) }
+                return .available
+            },
+            action: { invocation, _ in
+                guard let subject = invocation.subject else { return .none }
+                return .engine(caption: subject.item.name, arguments: ["pause", subject.item.key])
+            }
+        ),
+        CommandDescriptor(
+            id: .unpauseItem,
+            title: "Unpause",
+            subtitle: "Resume a paused container",
+            keywords: ["unpause", "resume", "thaw"],
+            category: .selection,
+            shortcut: nil,
+            symbol: "play.circle",
+            impact: .none,
+            surfaces: [.palette, .contextMenu],
+            availability: { context in
+                if let reason = dockerContainerReason(context) { return .unavailable(reason) }
+                guard let subject = context.subject else { return .unavailable(.noSelection) }
+                if !subject.paused { return .unavailable(.containerNotPaused) }
+                return .available
+            },
+            action: { invocation, _ in
+                guard let subject = invocation.subject else { return .none }
+                return .engine(caption: subject.item.name, arguments: ["unpause", subject.item.key])
+            }
+        ),
+        CommandDescriptor(
+            id: .renameItem,
+            title: "Rename…",
+            subtitle: "Give the selected container a new name",
+            keywords: ["rename", "name", "container"],
+            category: .selection,
+            shortcut: nil,
+            symbol: "pencil",
+            impact: .none,
+            surfaces: [.palette, .contextMenu],
+            availability: dockerContainer,
+            action: { invocation, _ in
+                guard let subject = invocation.subject else { return .none }
+                return .openRenameSheet(subject.item)
+            }
+        ),
+        CommandDescriptor(
+            id: .editLimits,
+            title: "Resource Limits…",
+            subtitle: "Change CPU and memory limits without recreating the container",
+            keywords: ["limits", "resources", "cpu", "memory", "update"],
+            category: .selection,
+            shortcut: nil,
+            symbol: "slider.horizontal.3",
+            impact: .none,
+            surfaces: [.palette, .contextMenu],
+            availability: dockerContainer,
+            action: { invocation, _ in
+                guard let subject = invocation.subject else { return .none }
+                return .openLimitsSheet(subject.item)
+            }
+        ),
+        CommandDescriptor(
+            id: .commitItem,
+            title: "Commit to Image…",
+            subtitle: "Create a new image from the container's current filesystem",
+            keywords: ["commit", "image", "snapshot", "save"],
+            category: .selection,
+            shortcut: nil,
+            symbol: "camera",
+            impact: .none,
+            surfaces: [.palette, .contextMenu],
+            availability: dockerContainer,
+            action: { invocation, _ in
+                guard let subject = invocation.subject else { return .none }
+                return .openCommitSheet(subject.item)
+            }
+        ),
+        CommandDescriptor(
+            id: .connectNetwork,
+            title: "Connect Container…",
+            subtitle: "Attach a container to the selected network",
+            keywords: ["network", "connect", "attach"],
+            category: .selection,
+            shortcut: nil,
+            symbol: "link.badge.plus",
+            impact: .none,
+            surfaces: [.palette, .contextMenu],
+            availability: dockerNetwork,
+            action: { invocation, _ in
+                guard let subject = invocation.subject else { return .none }
+                return .openNetworkAttach(subject.item, true)
+            }
+        ),
+        CommandDescriptor(
+            id: .disconnectNetwork,
+            title: "Disconnect Container…",
+            subtitle: "Detach a container from the selected network",
+            keywords: ["network", "disconnect", "detach", "remove"],
+            category: .selection,
+            shortcut: nil,
+            symbol: "link.badge.minus",
+            impact: .interrupts,
+            surfaces: [.palette, .contextMenu],
+            availability: dockerNetwork,
+            action: { invocation, _ in
+                guard let subject = invocation.subject else { return .none }
+                return .openNetworkAttach(subject.item, false)
             }
         ),
         CommandDescriptor(
@@ -671,10 +910,53 @@ enum CommandCatalog {
             symbol: "doc.text.magnifyingglass",
             impact: .none,
             surfaces: [.palette, .contextMenu],
-            availability: subject,
+            availability: { context in
+                let base = subject(context)
+                guard base == .available else { return base }
+                guard context.subject?.resource.engineResourceKind != nil else {
+                    return .unavailable(.notInspectable)
+                }
+                return .available
+            },
+            action: { invocation, _ in
+                guard let subject = invocation.subject,
+                      let kind = subject.resource.engineResourceKind else { return .none }
+                return .engine(
+                    caption: "Inspect",
+                    arguments: ["inspect-resource", kind, subject.item.key]
+                )
+            }
+        ),
+        CommandDescriptor(
+            id: .tagImage,
+            title: "Tag Image…",
+            subtitle: "Create another reference for the selected image",
+            keywords: ["tag", "image", "reference", "alias", "registry"],
+            category: .selection,
+            shortcut: nil,
+            symbol: "tag",
+            impact: .none,
+            surfaces: [.palette, .contextMenu],
+            availability: imageSubject,
             action: { invocation, _ in
                 guard let subject = invocation.subject else { return .none }
-                return .engine(caption: "Inspect", arguments: ["inspect", subject.item.key])
+                return .openTagSheet(subject.item)
+            }
+        ),
+        CommandDescriptor(
+            id: .pushImage,
+            title: "Push Image…",
+            subtitle: "Push the selected image to its registry",
+            keywords: ["push", "image", "registry", "upload"],
+            category: .selection,
+            shortcut: nil,
+            symbol: "arrow.up.circle",
+            impact: .none,
+            surfaces: [.palette, .contextMenu],
+            availability: imageSubject,
+            action: { invocation, _ in
+                guard let subject = invocation.subject else { return .none }
+                return .openPushSheet(subject.item)
             }
         ),
         CommandDescriptor(

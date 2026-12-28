@@ -75,13 +75,13 @@ pub(crate) fn decode_input(line: &[u8]) -> Result<Input> {
 
 pub(crate) fn out_frame(data: &[u8]) -> String {
     // The payload is base64, which is JSON-safe ASCII, so the frame can be
-    // written directly instead of building a Value map per chunk.
-    let encoded = base64::encode(data);
-    let mut frame = String::with_capacity(encoded.len() + 10);
-    frame.push_str("{\"out\":\"");
-    frame.push_str(&encoded);
-    frame.push_str("\"}");
-    frame
+    // written directly instead of building a Value map per chunk. Encode
+    // straight into the frame's buffer to avoid a second full-size copy.
+    let mut frame = Vec::with_capacity(data.len().div_ceil(3) * 4 + 10);
+    frame.extend_from_slice(b"{\"out\":\"");
+    base64::encode_into(&mut frame, data);
+    frame.extend_from_slice(b"\"}");
+    String::from_utf8(frame).expect("base64 alphabet is ASCII")
 }
 
 pub(crate) fn exit_frame(code: i32) -> String {

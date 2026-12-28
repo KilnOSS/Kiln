@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 
 /// Interactive shell sheet: owns one `PTYSession`, renders its snapshot and
@@ -60,6 +61,17 @@ struct TerminalSheet: View {
                 .foregroundStyle(.secondary)
                 .lineLimit(2)
             Spacer()
+            Button("Copy Screen", systemImage: "doc.on.doc") {
+                var text = session.snapshot.text
+                while text.last == "\n" { text.removeLast() }
+                guard !text.isEmpty else { return }
+                let clipboard = NSPasteboard.general
+                clipboard.clearContents()
+                clipboard.setString(text, forType: .string)
+            }
+            .disabled(session.snapshot.rows.isEmpty)
+            .keyboardShortcut("c", modifiers: [.command, .shift])
+            .help("Copy visible terminal text without scrollback")
             Button("Close") {
                 session.close()
                 dismiss()

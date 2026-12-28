@@ -28,6 +28,8 @@ struct Workspace: View {
     @SceneStorage("kiln.sortAscending") private var sortAscending = true
     @SceneStorage("kiln.sidebar") private var sidebarVisible = true
     @State private var query = ""
+    @State private var k8sStatusFilter = ""
+    @State private var k8sStatuses: [String] = []
     @State private var refresh = UUID()
     @State private var snapshot: Reply?
     /// Derived table rows. Rebuilt only when snapshot, query or sort changes, so
@@ -79,6 +81,16 @@ struct Workspace: View {
     @State private var machineImportTarget: MachinePackageURL?
     @State private var machinePassthroughTarget: MachinePassthroughTarget?
     @State private var containerImportTarget: ContainerArchiveTarget?
+    @State private var renameTarget: Item?
+    @State private var limitsTarget: Item?
+    @State private var commitTarget: Item?
+    @State private var networkAttachTarget: NetworkAttachTarget?
+    @State private var registryLoginShown = false
+    @State private var registryLogoutShown = false
+    @State private var tagTarget: Item?
+    @State private var pushTarget: Item?
+    @State private var stopTimeoutTarget: Item?
+    @State private var killTarget: Item?
     @State private var machineDelete: Item?
     @State private var checkpointTarget: Item?
     @State private var confirmStop = false
@@ -133,14 +145,33 @@ struct Workspace: View {
     /// Recompute the base rows, then filter. Every mutation of the snapshot or
     /// the pending overlays calls this.
     private func rebuildRows() {
-        baseRows = (snapshot?.items ?? []).map { Row($0, pending: pending[$0.key]) }
+        let rows = (snapshot?.items ?? []).map { Row($0, pending: pending[$0.key]) }
+        // `KeyPathComparator` forwards to the same localized standard
+        // comparison, but through key-path and protocol overhead that costs
+        // several times more per comparison on a full container listing.
+        let keyPath: KeyPath<Row, String>
+        switch sortColumn {
+        case "source": keyPath = \.source
+        case "detail": keyPath = \.detail
+        default: keyPath = \.name
+        }
+        let ascending = sortAscending
+        baseRows = rows.sorted { lhs, rhs in
+            let order = lhs[keyPath: keyPath].localizedStandardCompare(rhs[keyPath: keyPath])
+            return ascending ? order == .orderedAscending : order == .orderedDescending
+        }
+        if resource.isKubernetes { k8sStatuses = K8sResourceFilter.statuses(in: baseRows) }
         applyFilter()
     }
 
-    /// The cheap path: filter and sort the cached base rows. A keystroke only
-    /// changes the query, so it must not reconstruct every Row.
+    /// Filtering preserves the cached sort order across keystrokes.
     private func applyFilter() {
-        var filtered = query.isEmpty ? baseRows : baseRows.filter { $0.matches(query) }
+        if resource.isKubernetes {
+            rows = K8sResourceFilter.rows(baseRows, query: query, status: k8sStatusFilter)
+            return
+        }
+        let matcher = query.isEmpty ? nil : RowMatcher(query)
+        var filtered = matcher.map { matcher in baseRows.filter { matcher.matches($0) } } ?? baseRows
         // Filter by Compose project only when this engine actually labels
         // container rows with one; otherwise the sheet's last `ps` output is
         // the honest source and rows are left untouched.
@@ -148,7 +179,7 @@ struct Workspace: View {
            baseRows.contains(where: { $0.item.project != nil }) {
             filtered = filtered.filter { $0.item.project == composeFilter }
         }
-        rows = filtered.sorted(using: sortOrder)
+        rows = filtered
     }
 
     /// Drops overlays whose engine call succeeded once the refreshed snapshot
@@ -415,6 +446,60 @@ struct Workspace: View {
                 importContainerFilesystem(target.url, as: reference)
             }
         }
+        .sheet(item: $renameTarget) { item in
+            RenameContainerSheet(item: item) { newName in
+                renameContainer(item, to: newName)
+            }
+        }
+        .sheet(item: $limitsTarget) { item in
+            ResourceLimitsSheet(item: item) { cpus, memoryMiB in
+                updateContainerLimits(item, cpus: cpus, memoryMiB: memoryMiB)
+            }
+        }
+        .sheet(item: $commitTarget) { item in
+            CommitContainerSheet(item: item) { reference in
+                commitContainer(item, reference: reference)
+            }
+        }
+        .sheet(item: $stopTimeoutTarget) { item in
+            StopTimeoutSheet(item: item, runtime: runtime) { seconds in
+                stopTimeoutTarget = nil
+                act("Stop with Timeout", ["stop", item.key, String(seconds)])
+            }
+        }
+        .sheet(item: $killTarget) { item in
+            KillContainerSheet(item: item, runtime: runtime) { signal in
+                killTarget = nil
+                act("Kill", ["kill", item.key, signal])
+            }
+        }
+        .sheet(item: $tagTarget) { item in
+            TagImageSheet(source: imageRowReference(item), runtime: runtime) { target in
+                tagTarget = nil
+                act("Tag Image", ["tag", imageRowReference(item), target])
+            }
+        }
+        .sheet(item: $pushTarget) { item in
+            PushImageSheet(reference: imageRowReference(item), runtime: runtime) { reference in
+                pushTarget = nil
+                act("Push Image", ["push", reference])
+            }
+        }
+        .sheet(item: $networkAttachTarget) { target in
+            NetworkAttachSheet(target: target) { container in
+                attachNetwork(target, container: container)
+            }
+        }
+        .sheet(isPresented: $registryLoginShown) {
+            RegistryLoginSheet(runtime: runtime) { server, username, password in
+                registryLogin(server: server, username: username, password: password)
+            }
+        }
+        .sheet(isPresented: $registryLogoutShown) {
+            RegistryLogoutSheet(runtime: runtime) { server in
+                registryLogout(server: server)
+            }
+        }
         .sheet(item: $machineDelete) { item in
             MachineDeleteSheet(item: item) { stopFirst in
                 deleteMachine(item, stopFirst: stopFirst)
@@ -469,8 +554,8 @@ struct Workspace: View {
         }
         .focusedSceneValue(\.workspaceActions, workspaceActions)
         .onChange(of: query) { applyFilter() }
-        .onChange(of: sortColumn) { applyFilter() }
-        .onChange(of: sortAscending) { applyFilter() }
+        .onChange(of: k8sStatusFilter) { applyFilter() }
+        .onChange(of: sortOrder) { rebuildRows() }
         .onChange(of: resource) { resetForResource() }
         .onChange(of: runtime) { old, new in resetForRuntime(old, new) }
         .onChange(of: k8sNamespace) {
@@ -559,6 +644,14 @@ struct Workspace: View {
                    let item = commandSelectedRow?.item { statsTarget = item }
             },
             compose: { pickCompose() },
+            registryLogin: {
+                guard !busy, !commandContext.blockingSheetPresented else { return }
+                registryLoginShown = true
+            },
+            registryLogout: {
+                guard !busy, !commandContext.blockingSheetPresented else { return }
+                registryLogoutShown = true
+            },
             openPalette: { showPalette = true },
             selectedItem: commandSelectedRow?.item,
             selectedContainer: resource == .containers ? commandSelectedRow?.item : nil,
@@ -597,6 +690,11 @@ struct Workspace: View {
                 || machineLogs != nil || machineCloneTarget != nil || machineDelete != nil
                 || machineImportTarget != nil || machinePassthroughTarget != nil
                 || containerImportTarget != nil
+                || renameTarget != nil || limitsTarget != nil || commitTarget != nil
+                || stopTimeoutTarget != nil || killTarget != nil
+                || tagTarget != nil || pushTarget != nil
+                || networkAttachTarget != nil
+                || registryLoginShown || registryLogoutShown
                 || statsTarget != nil || logsTarget != nil || shellTarget != nil
                 || guestShellShown
                 || logTarget != nil || kubeconfig != nil || forwardRequest != nil,
@@ -653,6 +751,26 @@ struct Workspace: View {
             if resource == .machines { machineLogs = item } else { logsTarget = item }
         case .liveStats(let item):
             statsTarget = item
+        case .openRenameSheet(let item):
+            renameTarget = item
+        case .openLimitsSheet(let item):
+            limitsTarget = item
+        case .openCommitSheet(let item):
+            commitTarget = item
+        case .openStopTimeoutSheet(let item):
+            stopTimeoutTarget = item
+        case .openKillSheet(let item):
+            killTarget = item
+        case .openTagSheet(let item):
+            tagTarget = item
+        case .openPushSheet(let item):
+            pushTarget = item
+        case .openNetworkAttach(let item, let connect):
+            networkAttachTarget = NetworkAttachTarget(item: item, connect: connect)
+        case .openRegistryLogin:
+            registryLoginShown = true
+        case .openRegistryLogout:
+            registryLogoutShown = true
         case .copy(let value):
             NSPasteboard.general.clearContents()
             NSPasteboard.general.setString(value, forType: .string)
@@ -696,7 +814,7 @@ struct Workspace: View {
                     onStart: { act("Kubernetes", ["k8s-start"]) },
                     onKubeconfig: { fetchKubeconfig() }
                 )
-                K8sNamespaceBar(namespace: $k8sNamespace)
+                K8sNamespaceBar(namespace: $k8sNamespace, statuses: k8sStatuses, status: $k8sStatusFilter)
                 if resource == .services {
                     K8sForwardBar(
                         forwards: forwards,
@@ -738,10 +856,10 @@ struct Workspace: View {
                 } else {
                     EmptyStateView(
                         resource: resource,
-                        query: query,
+                        query: query.isEmpty ? k8sStatusFilter : query,
                         busy: busy,
                         onNew: { newItem() },
-                        onClear: { query = "" }
+                        onClear: { query = ""; k8sStatusFilter = "" }
                     )
                 }
             } else if resource == .machines {
@@ -808,6 +926,12 @@ struct Workspace: View {
     @ViewBuilder private func rowActions(_ row: Row) -> some View {
         if resource == .services {
             serviceActions(row)
+        } else if resource == .networks {
+            networkActions(row)
+        } else if resource == .images {
+            imageActions(row)
+        } else if resource == .volumes {
+            volumeActions(row)
         } else {
             containerActions(row)
         }
@@ -816,14 +940,23 @@ struct Workspace: View {
     @ViewBuilder private func containerActions(_ row: Row) -> some View {
         let item = row.item
         let running = row.running
-        Button(running ? "Stop" : "Start") { act(item.name, [running ? "stop" : "start", item.key]) }
+        if row.paused {
+            Button("Unpause") { act(item.name, ["unpause", item.key]) }
+        } else {
+            Button(running ? "Stop" : "Start") { act(item.name, [running ? "stop" : "start", item.key]) }
+        }
         if running {
             ForEach(row.portLinks) { link in
                 Link("Open localhost:\(link.port)", destination: link.url)
             }
             Button("Restart") { act(item.name, ["restart", item.key]) }
+            Button("Stop with Timeout…") { stopTimeoutTarget = item }
+            Button("Kill…") { killTarget = item }
             Button("Run shell command…") { console(item) }
             Button("Live resource usage…") { statsTarget = item }
+            if runtime == .docker {
+                Button("Pause") { act(item.name, ["pause", item.key]) }
+            }
         }
         Button("Export Filesystem…") { exportContainerFilesystem(row) }
         if resource == .containers,
@@ -839,8 +972,11 @@ struct Workspace: View {
         }
         Divider()
         Button("Logs") { logsTarget = item }
-        Button("Inspect") { act("Inspect", ["inspect", item.key]) }
+        Button("Inspect") { act("Inspect", ["inspect-resource", "container", item.key]) }
         if runtime == .docker {
+            Button("Rename…") { renameTarget = item }
+            Button("Resource Limits…") { limitsTarget = item }
+            Button("Commit to Image…") { commitTarget = item }
             Button("Manage Checkpoints…") { checkpointTarget = item }
         }
         Button("Copy ID") {
@@ -867,21 +1003,71 @@ struct Workspace: View {
             serviceActions(row)
         } else if !resource.isKubernetes {
             if resource == .images {
-                Button("Run") { prepareRun(runtime == .apple ? row.name : row.item.key) }
-                Button("Save Image…") { saveImage(row) }
-                Divider()
+                imageActions(row)
+            } else if resource == .networks {
+                networkActions(row)
+            } else if resource == .volumes {
+                volumeActions(row)
+            } else {
+                Button("Remove…", role: .destructive) {
+                    removal = RemovalRequest(item: row.item, resource: resource)
+                    confirmDelete = true
+                }
             }
-            // Volume archives are a Docker-VM feature: Apple volumes are
-            // ext4 images on the Mac, not directories the engine can tar.
-            if resource == .volumes, runtime == .docker {
-                Button("Export Volume…") { exportVolume(row) }
-                Button("Import into Volume…") { importVolume(row) }
-                Divider()
+        }
+    }
+
+    @ViewBuilder private func imageActions(_ row: Row) -> some View {
+        let item = row.item
+        Button("Run") { prepareRun(runtime == .apple ? row.name : row.item.key) }
+        Button("Tag Image…") { tagTarget = item }
+        Button("Push Image…") { pushTarget = item }
+        Button("Save Image…") { saveImage(row) }
+        Divider()
+        Button("Inspect") { act("Inspect", ["inspect-resource", "image", item.key]) }
+        Button("Copy ID") { copy(item.key) }
+        Divider()
+        Button("Remove…", role: .destructive) {
+            removal = RemovalRequest(item: item, resource: .images)
+            confirmDelete = true
+        }
+    }
+
+    @ViewBuilder private func volumeActions(_ row: Row) -> some View {
+        let item = row.item
+        // Volume archives are a Docker-VM feature: Apple volumes are ext4
+        // images on the Mac, not directories the engine can tar.
+        if runtime == .docker {
+            Button("Export Volume…") { exportVolume(row) }
+            Button("Import into Volume…") { importVolume(row) }
+            Divider()
+        }
+        Button("Inspect") { act("Inspect", ["inspect-resource", "volume", item.key]) }
+        Button("Copy ID") { copy(item.key) }
+        Divider()
+        Button("Remove…", role: .destructive) {
+            removal = RemovalRequest(item: item, resource: .volumes)
+            confirmDelete = true
+        }
+    }
+
+    @ViewBuilder private func networkActions(_ row: Row) -> some View {
+        let item = row.item
+        if runtime == .docker {
+            Button("Connect Container…") {
+                networkAttachTarget = NetworkAttachTarget(item: item, connect: true)
             }
-            Button("Remove…", role: .destructive) {
-                removal = RemovalRequest(item: row.item, resource: resource)
-                confirmDelete = true
+            Button("Disconnect Container…") {
+                networkAttachTarget = NetworkAttachTarget(item: item, connect: false)
             }
+            Divider()
+        }
+        Button("Copy ID") { copy(item.key) }
+        Button("Inspect") { act("Inspect", ["inspect-resource", "network", item.key]) }
+        Divider()
+        Button("Remove…", role: .destructive) {
+            removal = RemovalRequest(item: item, resource: .networks)
+            confirmDelete = true
         }
     }
 
@@ -1005,6 +1191,8 @@ struct Workspace: View {
 
     private func resetForResource() {
         query = ""
+        k8sStatusFilter = ""
+        k8sStatuses = []
         snapshot = nil
         baseRows = []
         rows = []
@@ -1496,16 +1684,67 @@ struct Workspace: View {
         act("Remove " + request.item.name, ["delete", request.kind, request.item.key])
     }
 
+    private func renameContainer(_ item: Item, to newName: String) {
+        renameTarget = nil
+        act("Rename Container", ["rename", item.key, newName])
+    }
+
+    private func updateContainerLimits(_ item: Item, cpus: Int, memoryMiB: Int) {
+        limitsTarget = nil
+        act("Resource Limits", ["update-limits", item.key, String(cpus), String(memoryMiB)])
+    }
+
+    private func commitContainer(_ item: Item, reference: String) {
+        commitTarget = nil
+        act("Commit Container", ["commit", item.key, reference])
+    }
+
+    private func attachNetwork(_ target: NetworkAttachTarget, container: String) {
+        networkAttachTarget = nil
+        let verb = target.connect ? "network-connect" : "network-disconnect"
+        act(
+            target.connect ? "Connect Container" : "Disconnect Container",
+            [verb, target.item.key, container]
+        )
+    }
+
+    private func registryLogin(server: String, username: String, password: String) {
+        registryLoginShown = false
+        // The password travels to the engine over stdin, never argv.
+        act("Registry Login", ["registry-login", server, username], input: Data(password.utf8))
+    }
+
+    private func registryLogout(server: String) {
+        registryLogoutShown = false
+        act("Registry Logout", ["registry-logout", server])
+    }
+
+    private func imageRowReference(_ item: Item) -> String {
+        ContainerOperations.imageRowReference(
+            name: item.name,
+            source: item.source,
+            key: item.key,
+            runtime: runtime
+        )
+    }
+
+    /// Verbs that target one existing row. Lifecycle verbs also get an
+    /// optimistic overlay; the others only lock that row while the call runs.
+    private static func targetsRow(_ verb: String) -> Bool {
+        PendingAction.forAction(verb) != nil
+            || ["rename", "update-limits", "commit", "kill", "network-connect", "network-disconnect"]
+                .contains(verb)
+    }
+
     /// The row a lifecycle verb targets, if any. Derived from the current rows
     /// so every call site (toolbar, menu, palette, context menu) gets the same
     /// optimistic treatment without repeating itself.
     private func lifecycleSubject(_ args: [String]) -> Item? {
-        guard args.count >= 2,
-              PendingAction.forAction(args[0]) != nil else { return nil }
+        guard args.count >= 2, Self.targetsRow(args[0]) else { return nil }
         return rows.first(where: { $0.item.key == args[1] })?.item
     }
 
-    private func act(_ caption: String, _ args: [String]) {
+    private func act(_ caption: String, _ args: [String], input: Data? = nil) {
         let subject = lifecycleSubject(args)
         let key = subject?.key
         let overlay = key == nil ? nil : PendingAction.forAction(args[0])
@@ -1526,11 +1765,18 @@ struct Workspace: View {
         let shell = args.first == "exec"
         if !shell { selected = nil }
         Task {
-            // Kubernetes lifecycle actions can wait for node readiness, so
-            // they get the long budget; ordinary verbs keep the short one.
-            let timeout = args.first?.hasPrefix("k8s-") == true
-                ? Reply.actionTimeout : Reply.listingTimeout
-            let reply = await Reply.request(provider, args, timeout: timeout)
+            // Kubernetes lifecycle actions can wait for node readiness, and
+            // image transfers, builds and pruning can be slow; ordinary verbs
+            // keep the short budget.
+            let slowVerbs = [
+                "pull", "push", "image-save", "image-load", "build", "commit",
+                "container-export", "container-import", "volume-export", "volume-import",
+                "trim", "prune", "prune-resource", "prune-build-cache", "clean-shares",
+            ]
+            let slow = args.first?.hasPrefix("k8s-") == true
+                || slowVerbs.contains(args.first ?? "")
+            let timeout: Duration = slow ? Reply.actionTimeout : Reply.listingTimeout
+            let reply = await Reply.request(provider, args, timeout: timeout, input: input)
             if let key {
                 if reply.error != nil || pending[key] == nil {
                     // Roll back to the last real snapshot and surface failure.
@@ -1551,7 +1797,7 @@ struct Workspace: View {
                 AccessibilityNotification.Announcement(
                     String((reply.error ?? reply.output ?? "Done").suffix(280))
                 ).post()
-            } else if reply.error != nil || ["logs", "inspect", "stats", "usage", "disk", "compose", "boot"].contains(args[0]) {
+            } else if reply.error != nil || ["logs", "inspect", "inspect-resource", "stats", "usage", "disk", "compose", "boot", "commit", "tag", "push", "prune-resource", "registry-login", "registry-logout"].contains(args[0]) {
                 title = caption
                 message = bounded(reply.error ?? reply.output ?? "")
                 if message.isEmpty { message = args[0] == "boot" ? "Runtime started" : "No output" }
@@ -1560,7 +1806,7 @@ struct Workspace: View {
                     reply.error.map { "\(caption) failed. \($0)" } ?? "\(caption) finished"
                 ).post()
             }
-            let readOnly = ["logs", "stats", "usage", "disk", "inspect"].contains(args[0])
+            let readOnly = ["logs", "stats", "usage", "disk", "inspect", "inspect-resource"].contains(args[0])
                 || (args[0] == "compose" && ["ps", "config"].contains(args.last ?? ""))
             if !readOnly {
                 inventory.invalidate(provider)

@@ -413,6 +413,31 @@ pub(crate) fn deactivate(container: &str) -> Result<()> {
     Ok(())
 }
 
+/// Keep ledger rows addressable after a rename. Rows can be matched by either
+/// the old name or container id, mirroring `owned_by`. Returns whether the
+/// ledger changed so callers can skip rewriting a clean file.
+pub(crate) fn rename_entries(entries: &mut [Forward], old: &str, new: &str) -> bool {
+    let mut changed = false;
+    for entry in entries.iter_mut().filter(|entry| owned_by(entry, old)) {
+        if entry.container != new {
+            entry.container = new.to_owned();
+            changed = true;
+        }
+    }
+    changed
+}
+
+/// Rename a container's rows in the forward ledger. The host listeners stay
+/// untouched; only the name used for later activate/forget calls changes.
+pub(crate) fn rename(container: &str, new_name: &str) -> Result<()> {
+    let home = vm::root()?;
+    let mut entries = load(&home);
+    if rename_entries(&mut entries, container, new_name) {
+        save(&home, &entries)?;
+    }
+    Ok(())
+}
+
 /// Forget a container entirely: remove its listeners and its ledger rows.
 pub(crate) fn forget(container: &str) -> Result<()> {
     let home = vm::root()?;
@@ -738,6 +763,28 @@ mod tests {
         assert_eq!(mode, 0o600);
         assert_eq!(load(&home), [entry("web", 18080, 8080)]);
         let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn rename_updates_ledger_rows_by_name_or_id() {
+        let mut entries = [
+            entry("web", 18080, 8080),
+            entry("db", 18081, 5432),
+            Forward {
+                container: "api".to_owned(),
+                container_id: "abc123def".to_owned(),
+                host_port: 18082,
+                guest_port: 8080,
+            },
+        ];
+        assert!(rename_entries(&mut entries, "web", "frontend"));
+        assert_eq!(entries[0].container, "frontend");
+        assert_eq!(entries[1].container, "db");
+        assert!(!rename_entries(&mut entries, "missing", "other"));
+        assert!(rename_entries(&mut entries, "abc123", "gateway"));
+        assert_eq!(entries[2].container, "gateway");
+        assert_eq!(entries[2].container_id, "abc123def");
+        assert!(!rename_entries(&mut entries, "frontend", "frontend"));
     }
 
     #[test]

@@ -1,5 +1,6 @@
 import AppKit
 import SwiftUI
+import UniformTypeIdentifiers
 
 /// Live log sheet: streams one container's logs through `LogStream`, with
 /// pause/resume, clear, search, copy and a Cancel that terminates the child.
@@ -11,6 +12,7 @@ struct LogSheet: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @StateObject private var stream = LogStream()
     @State private var followsTail = true
+    @State private var exportError: String?
     @FocusState private var searchFocused: Bool
 
     var body: some View {
@@ -24,6 +26,14 @@ struct LogSheet: View {
             footer
         }
         .frame(width: 760, height: 520)
+        .alert("Couldn’t export logs", isPresented: Binding(
+            get: { exportError != nil },
+            set: { if !$0 { exportError = nil } }
+        )) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text(exportError ?? "")
+        }
         .onAppear { stream.start(runtime: runtime, item: item) }
         .onDisappear { stream.cancel() }
         .onChange(of: stream.query) { stream.searchChanged() }
@@ -63,11 +73,58 @@ struct LogSheet: View {
         ByteCountFormatter.string(fromByteCount: Int64(count), countStyle: .memory)
     }
 
+    private var searchTerm: String {
+        stream.query.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private func exportLogs() {
+        let term = searchTerm
+        // Navigation tracks only the first 5,000 matches. Snapshot every matching line.
+        let snapshot = term.isEmpty ? stream.copyText : stream.lines.lazy
+            .map(\.text)
+            .filter { $0.range(of: term, options: .caseInsensitive) != nil }
+            .joined(separator: "\n")
+        let panel = NSSavePanel()
+        panel.title = term.isEmpty ? "Export Logs" : "Export Matching Lines"
+        panel.prompt = "Export"
+        panel.allowedContentTypes = [.plainText]
+        let name = item.name.replacingOccurrences(of: "/", with: "-")
+            .replacingOccurrences(of: ":", with: "-")
+        panel.nameFieldStringValue = name + (term.isEmpty ? "-logs.txt" : "-matches.txt")
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        do {
+            try snapshot.write(to: url, atomically: true, encoding: .utf8)
+        } catch {
+            exportError = error.localizedDescription
+        }
+    }
+
     private var toolbar: some View {
         HStack(spacing: 8) {
+            Button("Find", systemImage: "magnifyingglass") {
+                searchFocused = true
+            }
+            .labelStyle(.iconOnly)
+            .keyboardShortcut("f")
+            .help("Find in logs")
             TextField("Search logs", text: $stream.query)
                 .textFieldStyle(.roundedBorder)
-                .frame(minWidth: 160, maxWidth: 240)
+                .padding(.trailing, stream.query.isEmpty ? 0 : 22)
+                .overlay(alignment: .trailing) {
+                    if !stream.query.isEmpty {
+                        Button("Clear search", systemImage: "xmark.circle.fill") {
+                            stream.query = ""
+                            searchFocused = true
+                        }
+                        .labelStyle(.iconOnly)
+                        .buttonStyle(.plain)
+                        .foregroundStyle(.secondary)
+                        .padding(.trailing, 4)
+                        .help("Clear search")
+                    }
+                }
+                .frame(minWidth: 120, maxWidth: 240)
+                .onSubmit { stream.nextMatch() }
                 .focused($searchFocused)
                 .accessibilityLabel("Search logs")
                 .accessibilityValue(
@@ -83,6 +140,7 @@ struct LogSheet: View {
                 Image(systemName: "chevron.up")
             }
             .disabled(stream.matchCount == 0)
+            .keyboardShortcut("g", modifiers: [.command, .shift])
             .help("Previous match")
             .accessibilityLabel("Previous match")
             Button {
@@ -91,6 +149,7 @@ struct LogSheet: View {
                 Image(systemName: "chevron.down")
             }
             .disabled(stream.matchCount == 0)
+            .keyboardShortcut("g")
             .help("Next match")
             .accessibilityLabel("Next match")
 
@@ -135,7 +194,12 @@ struct LogSheet: View {
                             // A conditional background view rather than a
                             // ternary color: non-matching lines draw nothing.
                             .background {
-                                if stream.matchIDs.contains(line.id) {
+                                if line.id == stream.currentMatchID {
+                                    Color.accentColor.opacity(0.25)
+                                        .overlay(alignment: .leading) {
+                                            Rectangle().fill(.tint).frame(width: 3)
+                                        }
+                                } else if stream.matchIDs.contains(line.id) {
                                     Color.yellow.opacity(0.18)
                                 }
                             }
@@ -199,6 +263,12 @@ struct LogSheet: View {
             }
             .disabled(stream.lines.isEmpty)
             .keyboardShortcut("c", modifiers: [.command, .shift])
+            Button(searchTerm.isEmpty ? "Export…" : "Export Matches…") {
+                exportLogs()
+            }
+            .disabled(searchTerm.isEmpty ? stream.lines.isEmpty : stream.matchCount == 0)
+            .help(searchTerm.isEmpty ? "Save all buffered lines" : "Save all lines matching the search")
+            .keyboardShortcut("e", modifiers: [.command, .shift])
             Button("Cancel") {
                 stream.cancel()
                 dismiss()

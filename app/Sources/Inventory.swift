@@ -40,9 +40,7 @@ final class Inventory {
     /// release a waiter without hopping to the main actor first.
     private final class Flight: Sendable {
         struct State: Sendable {
-            var waiters: [UUID: CheckedContinuation<Reply, Never>] = [:]
-            /// A cancellation can run before `join` installs its continuation.
-            var cancelledBeforeJoin: Set<UUID> = []
+            var waiters: [UInt64: CheckedContinuation<Reply, Never>] = [:]
             var result: Reply?
             var task: Task<Reply, Never>?
             var abandoned = false
@@ -70,11 +68,13 @@ final class Inventory {
 
         enum Join { case pending, immediate(Reply) }
 
-        func join(_ id: UUID, _ continuation: CheckedContinuation<Reply, Never>) -> Join {
+        func join(_ id: UInt64, _ continuation: CheckedContinuation<Reply, Never>) -> Join {
             state.withLock { state in
                 if let result = state.result { return .immediate(result) }
-                if state.abandoned || state.cancelledBeforeJoin.contains(id) {
-                    state.cancelledBeforeJoin.remove(id)
+                // Check under the same lock as leave so cancellation before
+                // registration cannot strand a fetch without a waiter.
+                if state.abandoned || Task.isCancelled {
+                    if state.waiters.isEmpty { state.abandoned = true }
                     return .immediate(Reply(error: Reply.cancelledMessage))
                 }
                 state.waiters[id] = continuation
@@ -84,7 +84,7 @@ final class Inventory {
 
         /// Runs inside `onCancel`: synchronous, lock-only, no actor hop and no
         /// new task. The last waiter leaving abandons the shared work.
-        func leave(_ id: UUID) {
+        func leave(_ id: UInt64) {
             let (resume, cancel) = state.withLock {
                 state -> (CheckedContinuation<Reply, Never>?, Task<Reply, Never>?) in
                 if let continuation = state.waiters.removeValue(forKey: id) {
@@ -96,7 +96,6 @@ final class Inventory {
                     }
                     return (continuation, nil)
                 }
-                if state.result == nil { state.cancelledBeforeJoin.insert(id) }
                 return (nil, nil)
             }
             // Resume and cancel outside the lock; the cancellation handler may
@@ -114,7 +113,6 @@ final class Inventory {
                 let task = state.task
                 state.task = nil
                 state.abandoned = true
-                state.cancelledBeforeJoin.removeAll()
                 return (waiters, task)
             }
             for waiter in waiters {
@@ -126,14 +124,13 @@ final class Inventory {
         private func complete(_ reply: Reply) {
             let waiters = state.withLock {
                 state -> [CheckedContinuation<Reply, Never>] in
-                guard state.result == nil else { return [] }
+                guard !state.abandoned, state.result == nil else { return [] }
                 state.result = reply
                 let waiters = Array(state.waiters.values)
                 state.waiters.removeAll()
                 // Drop the completed task so it (and its closure) can go away
                 // while the reply stays cached.
                 state.task = nil
-                state.cancelledBeforeJoin.removeAll()
                 return waiters
             }
             for waiter in waiters { waiter.resume(returning: reply) }
@@ -143,6 +140,10 @@ final class Inventory {
     private var cached: [Key: Cached] = [:]
     private var flights: [Key: Flight] = [:]
     private var counters = Metrics()
+    /// Monotonic waiter identity. A counter avoids allocating a UUID on every
+    /// coalesced or initial request; ids only need to be unique within the
+    /// inventory's lifetime.
+    private var waiterID: UInt64 = 0
     private let lifetime: Duration
     /// Upper bound on retained keys. Two runtimes across seven resources is
     /// fourteen entries, plus a Kubernetes scope, so a full page tour never
@@ -196,6 +197,7 @@ final class Inventory {
 
     func load(_ runtime: Runtime, _ resource: Resource, scope: String = "",
               fetch: @escaping @MainActor () async -> Reply) async -> Reply {
+        if Task.isCancelled { return Reply(error: Reply.cancelledMessage) }
         let key = Key(runtime: runtime, resource: resource, scope: scope)
         let now = ContinuousClock.now
         sweep(expiredBefore: now)
@@ -207,10 +209,6 @@ final class Inventory {
         // Expired: drop it now instead of keeping its rows alive until this key
         // happens to be requested again.
         cached[key] = nil
-
-        // A cancelled caller must not start new work or join a flight that is
-        // already being abandoned.
-        if Task.isCancelled { return Reply(error: Reply.cancelledMessage) }
 
         if let flight = flights[key], flight.isJoinable {
             // Somebody else is already fetching this key; share its work.
@@ -230,6 +228,9 @@ final class Inventory {
         )
         flight.start {
             defer { Self.signposter.endInterval("Inventory Fetch", interval) }
+            guard !Task.isCancelled, !flight.isAbandoned else {
+                return Reply(error: Reply.cancelledMessage)
+            }
             return await fetch()
         }
         let reply = await wait(flight)
@@ -238,7 +239,8 @@ final class Inventory {
     }
 
     private func wait(_ flight: Flight) async -> Reply {
-        let id = UUID()
+        waiterID &+= 1
+        let id = waiterID
         return await withTaskCancellationHandler {
             await withCheckedContinuation { continuation in
                 switch flight.join(id, continuation) {
@@ -418,6 +420,22 @@ struct ComposeProject: Codable, Identifiable, Hashable, Sendable {
         name = try container.decode(String.self, forKey: .name)
         // Older files may omit the timestamp; order is still the array order.
         addedAt = try container.decodeIfPresent(Date.self, forKey: .addedAt) ?? .distantPast
+    }
+
+    /// Only inspect the selected directory. Never search parents or launch a workload.
+    static func resolve(_ url: URL) -> URL? {
+        guard url.isFileURL else { return nil }
+        let manager = FileManager.default
+        func isYAML(_ file: URL) -> Bool {
+            ["yaml", "yml"].contains(file.pathExtension.lowercased())
+                && (try? file.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true
+                && manager.isReadableFile(atPath: file.path)
+        }
+        if (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true {
+            return ["compose.yaml", "compose.yml", "docker-compose.yaml", "docker-compose.yml"]
+                .map { url.appendingPathComponent($0) }.first(where: isYAML)
+        }
+        return isYAML(url) ? url : nil
     }
 
     /// A Compose-legal project name proposed from the directory that holds the
@@ -1120,38 +1138,51 @@ struct Reply: Decodable, Sendable {
     var isTimeout: Bool { error?.hasPrefix(Self.timeoutPrefix) ?? false }
 
     static func request(_ runtime: Runtime, _ arguments: [String],
-                        timeout: Duration = listingTimeout) async -> Reply {
-        await request(provider: runtime.rawValue, arguments, timeout: timeout)
+                        timeout: Duration = listingTimeout,
+                        input: Data? = nil) async -> Reply {
+        await request(provider: runtime.rawValue, arguments, timeout: timeout, input: input)
     }
 
     /// The same request with an explicit provider token. Machines are their own
     /// backend (`machine`), independent of the container runtime picker.
+    /// `input` is written to the engine's stdin and closed; registry passwords
+    /// use it so secrets never appear in argv.
     static func request(provider: String, _ arguments: [String],
-                        timeout: Duration = listingTimeout) async -> Reply {
+                        timeout: Duration = listingTimeout,
+                        input: Data? = nil) async -> Reply {
         let gate = ProcessGate()
         return await withTimeout(timeout) {
-            await run(provider, arguments, gate: gate)
+            await run(provider, arguments, input: input, gate: gate)
         }
     }
 
     private static func run(_ provider: String, _ arguments: [String],
-                            gate: ProcessGate) async -> Reply {
+                            input: Data?, gate: ProcessGate) async -> Reply {
         let process = Process()
         process.executableURL = Bundle.main.executableURL!.deletingLastPathComponent().appendingPathComponent("kiln-engine")
         process.arguments = [provider] + arguments
         var env = ProcessInfo.processInfo.environment
         env["PATH"] = "/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin"
         process.environment = env
+        let inputPipe: Pipe? = input.map { _ in Pipe() }
+        if let inputPipe {
+            process.standardInput = inputPipe
+        } else {
+            process.standardInput = FileHandle.nullDevice
+        }
         return await withTaskCancellationHandler {
             await Task.detached(priority: .userInitiated) {
                 let pipe = Pipe()
                 process.standardOutput = pipe
-                process.standardInput = FileHandle.nullDevice
                 let reader = PipeReader(pipe.fileHandleForReading)
                 gate.register(stopReading: { reader.stop() })
                 do {
                     try process.run()
                     gate.register(process)
+                    if let input, let inputPipe {
+                        try? inputPipe.fileHandleForWriting.write(contentsOf: input)
+                        try? inputPipe.fileHandleForWriting.close()
+                    }
                     // Read through the observer instead of a blocking
                     // `readDataToEndOfFile`, so a cancelled request can stop
                     // waiting even if a grandchild keeps stdout open.

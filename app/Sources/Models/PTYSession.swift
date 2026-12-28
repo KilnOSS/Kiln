@@ -85,11 +85,15 @@ private final class PTYReader: @unchecked Sendable {
             return
         }
         buffer.append(data)
-        var lines: [Data] = []
+        // Copy complete lines into one block and decode slices from it, so a
+        // read carrying many small output frames does not allocate a Data per
+        // line before touching the JSON.
+        var complete = Data(capacity: buffer.count)
         var start = buffer.startIndex
         while let index = buffer[start...].firstIndex(of: 0x0A) {
             if !skipping {
-                lines.append(Data(buffer[start..<index]))
+                complete.append(contentsOf: buffer[start..<index])
+                complete.append(0x0A)
             } else {
                 skipping = false
             }
@@ -104,19 +108,31 @@ private final class PTYReader: @unchecked Sendable {
         }
         lock.unlock()
 
-        for line in lines {
-            switch PTYProtocol.decode(line) {
-            case .output(let bytes):
-                for reply in emulator.feed(bytes) { onReply?(reply) }
-                onOutput?()
-            case .exit(let code):
-                lock.lock(); sawExit = true; lock.unlock()
-                onEvent?(.exit(code))
-            case .failure(let message):
-                onEvent?(.failure(message))
-            case .ignored:
-                break
+        if !complete.isEmpty {
+            complete.withUnsafeBytes { raw in
+                guard let base = raw.bindMemory(to: UInt8.self).baseAddress else { return }
+                let bytes = UnsafeBufferPointer(start: base, count: raw.count)
+                var lineStart = 0
+                for index in 0..<bytes.count where bytes[index] == 0x0A {
+                    handle(PTYProtocol.decode(bytes, from: lineStart, to: index))
+                    lineStart = index + 1
+                }
             }
+        }
+    }
+
+    private func handle(_ event: PTYEvent) {
+        switch event {
+        case .output(let bytes):
+            for reply in emulator.feed(bytes) { onReply?(reply) }
+            onOutput?()
+        case .exit(let code):
+            lock.lock(); sawExit = true; lock.unlock()
+            onEvent?(.exit(code))
+        case .failure(let message):
+            onEvent?(.failure(message))
+        case .ignored:
+            break
         }
     }
 

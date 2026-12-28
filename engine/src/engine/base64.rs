@@ -8,72 +8,73 @@
 
 const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
-pub(crate) fn encode(data: &[u8]) -> String {
-    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
-    for chunk in data.chunks(3) {
-        let b0 = chunk[0] as u32;
-        let b1 = chunk.get(1).copied().unwrap_or(0) as u32;
-        let b2 = chunk.get(2).copied().unwrap_or(0) as u32;
-        let n = (b0 << 16) | (b1 << 8) | b2;
-        out.push(ALPHABET[(n >> 18) as usize & 63] as char);
-        out.push(ALPHABET[(n >> 12) as usize & 63] as char);
-        out.push(if chunk.len() > 1 {
-            ALPHABET[(n >> 6) as usize & 63] as char
-        } else {
-            '='
-        });
-        out.push(if chunk.len() > 2 {
-            ALPHABET[n as usize & 63] as char
-        } else {
-            '='
-        });
-    }
-    out
+fn encode_block([a, b, c]: [u8; 3]) -> [u8; 4] {
+    let n = u32::from_be_bytes([0, a, b, c]) as usize;
+    [
+        ALPHABET[n >> 18],
+        ALPHABET[(n >> 12) & 63],
+        ALPHABET[(n >> 6) & 63],
+        ALPHABET[n & 63],
+    ]
 }
 
-fn value(byte: u8) -> Option<u8> {
-    match byte {
-        b'A'..=b'Z' => Some(byte - b'A'),
-        b'a'..=b'z' => Some(byte - b'a' + 26),
-        b'0'..=b'9' => Some(byte - b'0' + 52),
-        b'+' => Some(62),
-        b'/' => Some(63),
-        _ => None,
+pub(crate) fn encode_into(out: &mut Vec<u8>, data: &[u8]) {
+    let (blocks, tail) = data.as_chunks::<3>();
+    for &block in blocks {
+        out.extend_from_slice(&encode_block(block));
     }
+    if !tail.is_empty() {
+        let mut block = [0; 3];
+        block[..tail.len()].copy_from_slice(tail);
+        let mut encoded = encode_block(block);
+        encoded[tail.len() + 1..].fill(b'=');
+        out.extend_from_slice(&encoded);
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn encode(data: &[u8]) -> String {
+    let mut out = Vec::with_capacity(data.len().div_ceil(3) * 4);
+    encode_into(&mut out, data);
+    String::from_utf8(out).expect("base64 alphabet is ASCII")
+}
+
+const INVALID: u8 = 0xff;
+const DIGITS: [u8; 256] = {
+    let mut table = [INVALID; 256];
+    let mut i = 0;
+    while i < ALPHABET.len() {
+        table[ALPHABET[i] as usize] = i as u8;
+        i += 1;
+    }
+    table
+};
+
+fn decode_block(block: [u8; 4]) -> Option<[u8; 3]> {
+    let [a, b, c, d] = block.map(|byte| DIGITS[byte as usize]);
+    // Valid digits use only six bits, so one check catches any invalid byte.
+    if a | b | c | d == INVALID {
+        return None;
+    }
+    Some([a << 2 | b >> 4, b << 4 | c >> 2, c << 6 | d])
 }
 
 pub(crate) fn decode(text: &str) -> Option<Vec<u8>> {
-    let bytes = text.as_bytes();
-    if !bytes.len().is_multiple_of(4) {
+    let (blocks, remainder) = text.as_bytes().as_chunks::<4>();
+    if !remainder.is_empty() {
         return None;
     }
-    let mut out = Vec::with_capacity(bytes.len() / 4 * 3);
-    for (index, chunk) in bytes.chunks(4).enumerate() {
-        let last = index + 1 == bytes.len() / 4;
-        let padding = chunk.iter().rev().take_while(|&&b| b == b'=').count();
-        if padding > 2 || (padding > 0 && !last) {
-            return None;
-        }
-        let mut n = 0u32;
-        for (position, &byte) in chunk.iter().enumerate() {
-            let digit = if byte == b'=' {
-                if position < 4 - padding {
-                    return None;
-                }
-                0
-            } else {
-                value(byte)?
-            };
-            n = (n << 6) | digit as u32;
-        }
-        out.push((n >> 16) as u8);
-        if padding < 2 {
-            out.push((n >> 8) as u8);
-        }
-        if padding < 1 {
-            out.push(n as u8);
-        }
+    // Handle padding once so the main loop only processes complete blocks.
+    let (full, tail, used) = match blocks.split_last() {
+        Some((&[a, b, b'=', b'='], rest)) => (rest, decode_block([a, b, b'A', b'A'])?, 1),
+        Some((&[a, b, c, b'='], rest)) => (rest, decode_block([a, b, c, b'A'])?, 2),
+        _ => (blocks, [0; 3], 0),
+    };
+    let mut out = Vec::with_capacity(full.len() * 3 + used);
+    for &block in full {
+        out.extend_from_slice(&decode_block(block)?);
     }
+    out.extend_from_slice(&tail[..used]);
     Some(out)
 }
 
@@ -105,6 +106,28 @@ mod tests {
         for len in 0..=64 {
             let part = &data[..len];
             assert_eq!(decode(&encode(part)).unwrap(), part, "len {len}");
+        }
+    }
+
+    #[test]
+    fn binary_blocks_and_padded_tails() {
+        for (encoded, raw) in [
+            ("+///", &[0xfb, 0xff, 0xff][..]),
+            ("+////w==", &[0xfb, 0xff, 0xff, 0xff]),
+            ("+////+4=", &[0xfb, 0xff, 0xff, 0xff, 0xee]),
+        ] {
+            assert_eq!(encode(raw), encoded);
+            assert_eq!(decode(encoded).as_deref(), Some(raw));
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_digits_in_full_blocks_and_tails() {
+        for bad in [
+            "éAA", "AAAAé==", "AAAA====", "AAA=AAAA", "AAAAA=AA", "AAAA!A==", "AAAAAA!=",
+            "AAA!AAAA",
+        ] {
+            assert_eq!(decode(bad), None, "{bad:?}");
         }
     }
 

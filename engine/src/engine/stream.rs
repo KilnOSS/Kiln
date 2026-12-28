@@ -3,7 +3,7 @@ use crate::engine::output::drain_tail;
 use crate::providers::{command, error_code};
 use anyhow::{bail, ensure, Context, Result};
 use std::{
-    io::{self, BufReader, ErrorKind, Read, Write},
+    io::{self, ErrorKind, Read, Write},
     process::{Child, Command, Stdio},
     sync::atomic::{AtomicBool, AtomicI32, Ordering},
     thread,
@@ -18,10 +18,51 @@ const MAX_LINE: usize = 60 * 1024;
 const STDERR_TAIL: usize = 4 * 1024;
 const TRUNCATED: &str = "… [line truncated]";
 
+fn push_json_string(out: &mut String, text: &str) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    out.push('"');
+    let bytes = text.as_bytes();
+    let mut start = 0;
+    for (index, &byte) in bytes.iter().enumerate() {
+        let escaped = match byte {
+            b'"' => Some("\\\""),
+            b'\\' => Some("\\\\"),
+            0x08 => Some("\\b"),
+            0x0C => Some("\\f"),
+            b'\n' => Some("\\n"),
+            b'\r' => Some("\\r"),
+            b'\t' => Some("\\t"),
+            0x00..=0x1F => None,
+            _ => continue,
+        };
+        out.push_str(&text[start..index]);
+        match escaped {
+            Some(text) => out.push_str(text),
+            None => {
+                out.push_str("\\u00");
+                out.push(HEX[(byte >> 4) as usize] as char);
+                out.push(HEX[(byte & 0x0F) as usize] as char);
+            }
+        }
+        start = index + 1;
+    }
+    out.push_str(&text[start..]);
+    out.push('"');
+}
+
+fn push_line_frame(out: &mut String, line: &str) {
+    out.push_str("{\"line\":");
+    push_json_string(out, line);
+    out.push('}');
+}
+
 /// A terminal `exit` frame ends every stream, so a nonzero runtime status is
 /// data, not an engine failure.
+#[cfg(test)]
 pub(crate) fn line_frame(line: &str) -> String {
-    serde_json::json!({ "line": line }).to_string()
+    let mut frame = String::with_capacity(line.len() + 16);
+    push_line_frame(&mut frame, line);
+    frame
 }
 
 pub(crate) fn error_frame(message: &str, code: &str) -> String {
@@ -88,18 +129,77 @@ impl LineBuffer {
         }
     }
 
+    #[cfg(test)]
     fn push(&mut self, data: &[u8]) -> Vec<String> {
         let mut lines = Vec::new();
-        for &byte in data {
-            if byte == b'\n' {
-                lines.push(self.finish());
-            } else if self.pending.len() < MAX_LINE {
-                self.pending.push(byte);
-            } else {
-                self.truncated = true;
+        self.for_each_line(data, |line| {
+            lines.push(line.to_owned());
+            true
+        });
+        lines
+    }
+
+    /// Emit every complete line in `data`, stopping early if `emit` returns
+    /// false. Complete lines that fit in the current chunk are passed as a
+    /// borrowed slice straight from the read buffer, so the common case does
+    /// not allocate a temporary String or copy the line twice.
+    fn for_each_line(&mut self, data: &[u8], mut emit: impl FnMut(&str) -> bool) -> bool {
+        let mut position = 0;
+        while position < data.len() {
+            let rest = &data[position..];
+            match rest.iter().position(|&byte| byte == b'\n') {
+                Some(offset) => {
+                    let segment = &rest[..offset];
+                    let ok = if self.pending.is_empty()
+                        && !self.truncated
+                        && segment.len() <= MAX_LINE
+                    {
+                        emit_slice(segment, &mut emit)
+                    } else {
+                        self.append(segment);
+                        self.emit_pending(&mut emit)
+                    };
+                    if !ok {
+                        return false;
+                    }
+                    position += offset + 1;
+                }
+                None => {
+                    self.append(rest);
+                    return true;
+                }
             }
         }
-        lines
+        true
+    }
+
+    fn append(&mut self, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        let room = MAX_LINE - self.pending.len();
+        if bytes.len() > room {
+            self.pending.extend_from_slice(&bytes[..room]);
+            self.truncated = true;
+        } else {
+            self.pending.extend_from_slice(bytes);
+        }
+    }
+
+    fn emit_pending(&mut self, emit: &mut impl FnMut(&str) -> bool) -> bool {
+        if self.truncated {
+            self.pending.extend_from_slice(TRUNCATED.as_bytes());
+            self.truncated = false;
+        }
+        let mut line = &self.pending[..];
+        if line.last() == Some(&b'\r') {
+            line = &line[..line.len() - 1];
+        }
+        let ok = emit_text(line, emit);
+        // Retain the allocation for the next line; lines are capped at
+        // MAX_LINE so this buffer stays bounded.
+        self.pending.clear();
+        ok
     }
 
     fn finish(&mut self) -> String {
@@ -111,7 +211,10 @@ impl LineBuffer {
         if bytes.last() == Some(&b'\r') {
             bytes.pop();
         }
-        String::from_utf8_lossy(&bytes).into_owned()
+        match String::from_utf8(bytes) {
+            Ok(line) => line,
+            Err(error) => String::from_utf8_lossy(error.as_bytes()).into_owned(),
+        }
     }
 
     fn flush(&mut self) -> Option<String> {
@@ -119,6 +222,21 @@ impl LineBuffer {
             None
         } else {
             Some(self.finish())
+        }
+    }
+}
+
+fn emit_slice(line: &[u8], emit: &mut impl FnMut(&str) -> bool) -> bool {
+    let line = line.strip_suffix(b"\r").unwrap_or(line);
+    emit_text(line, emit)
+}
+
+fn emit_text(line: &[u8], emit: &mut impl FnMut(&str) -> bool) -> bool {
+    match std::str::from_utf8(line) {
+        Ok(text) => emit(text),
+        Err(_) => {
+            let lossy = String::from_utf8_lossy(line);
+            emit(&lossy)
         }
     }
 }
@@ -193,23 +311,23 @@ pub(crate) fn logs(docker: bool, args: &[String]) -> Result<()> {
         .stderr
         .take()
         .map(|err| thread::spawn(move || drain_tail(err, STDERR_TAIL)));
-    let stdout = child.stdout.take().context("Missing runtime output")?;
-    let mut reader = BufReader::with_capacity(16 * 1024, stdout);
+    let mut stdout = child.stdout.take().context("Missing runtime output")?;
     let mut buffer = LineBuffer::new();
+    let mut frame = String::with_capacity(256);
     let mut out = io::stdout().lock();
     let mut closed = false;
-    let mut chunk = [0u8; 16 * 1024];
+    let mut chunk = [0u8; 32 * 1024];
     loop {
-        match reader.read(&mut chunk) {
+        match stdout.read(&mut chunk) {
             Ok(0) => break,
             Ok(n) => {
-                for line in buffer.push(&chunk[..n]) {
-                    if write_line(&mut out, &line_frame(&line)).is_err() {
-                        closed = true;
-                        break;
-                    }
-                }
-                if closed {
+                let ok = buffer.for_each_line(&chunk[..n], |line| {
+                    frame.clear();
+                    push_line_frame(&mut frame, line);
+                    write_line(&mut out, &frame).is_ok()
+                });
+                if !ok {
+                    closed = true;
                     break;
                 }
             }
@@ -219,7 +337,9 @@ pub(crate) fn logs(docker: bool, args: &[String]) -> Result<()> {
     }
     if !closed {
         if let Some(line) = buffer.flush() {
-            closed = write_line(&mut out, &line_frame(&line)).is_err();
+            frame.clear();
+            push_line_frame(&mut frame, &line);
+            closed = write_line(&mut out, &frame).is_err();
         }
     }
     // The app went away (EPIPE) or asked us to stop: never leave the runtime
@@ -268,8 +388,10 @@ mod tests {
         );
         assert_eq!(frame(&exit_frame(0)), json!({"exit": 0}));
         assert_eq!(frame(&exit_frame(137)), json!({"exit": 137}));
-        // Escaping stays inside one line.
-        assert!(!line_frame("a\tb").contains('\n'));
+        // Escaping stays inside one line and round-trips every special byte.
+        let tricky = "quote\" slash\\ tab\t nul\0 bell\u{7} café ✓";
+        assert_eq!(frame(&line_frame(tricky)), json!({"line": tricky}));
+        assert!(!line_frame(tricky).contains('\n'));
     }
 
     #[test]

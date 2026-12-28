@@ -1,7 +1,10 @@
 enum QuickDatabasePreset: String, CaseIterable, Identifiable {
     case postgres
     case mysql
+    case mariadb
+    case mongodb
     case redis
+    case valkey
 
     var id: Self { self }
 
@@ -9,7 +12,10 @@ enum QuickDatabasePreset: String, CaseIterable, Identifiable {
         switch self {
         case .postgres: "PostgreSQL"
         case .mysql: "MySQL"
+        case .mariadb: "MariaDB"
+        case .mongodb: "MongoDB"
         case .redis: "Redis"
+        case .valkey: "Valkey"
         }
     }
 
@@ -17,50 +23,52 @@ enum QuickDatabasePreset: String, CaseIterable, Identifiable {
         switch self {
         case .postgres: "postgres:17-alpine"
         case .mysql: "mysql:8.4"
+        case .mariadb: "mariadb:11.4"
+        case .mongodb: "mongo:8.0"
         case .redis: "redis:7-alpine"
+        case .valkey: "valkey/valkey:8-alpine"
         }
     }
 
     var port: Int {
         switch self {
         case .postgres: 5432
-        case .mysql: 3306
-        case .redis: 6379
+        case .mysql, .mariadb: 3306
+        case .mongodb: 27017
+        case .redis, .valkey: 6379
         }
     }
 
     var dataDirectory: String {
         switch self {
         case .postgres: "/var/lib/postgresql/data"
-        case .mysql: "/var/lib/mysql"
-        case .redis: "/data"
+        case .mysql, .mariadb: "/var/lib/mysql"
+        case .mongodb: "/data/db"
+        case .redis, .valkey: "/data"
         }
     }
 
     var defaultName: String {
-        switch self {
-        case .postgres: "kiln-postgres"
-        case .mysql: "kiln-mysql"
-        case .redis: "kiln-redis"
-        }
+        "kiln-\(rawValue)"
     }
 
     var username: String? {
         switch self {
-        case .postgres: "kiln"
-        case .mysql: "root"
-        case .redis: nil
+        case .postgres, .mongodb: "kiln"
+        case .mysql, .mariadb: "root"
+        case .redis, .valkey: nil
         }
     }
 
     var databaseName: String? {
         switch self {
-        case .postgres, .mysql: "kiln"
-        case .redis: nil
+        case .postgres, .mysql, .mariadb: "kiln"
+        case .mongodb: "admin"
+        case .redis, .valkey: nil
         }
     }
 
-    var requiresPassword: Bool { self != .redis }
+    var requiresPassword: Bool { username != nil }
 
     func environment(password: String) -> [String] {
         switch self {
@@ -73,7 +81,11 @@ enum QuickDatabasePreset: String, CaseIterable, Identifiable {
             ]
         case .mysql:
             ["MYSQL_ROOT_PASSWORD=\(password)", "MYSQL_DATABASE=kiln"]
-        case .redis:
+        case .mariadb:
+            ["MARIADB_ROOT_PASSWORD=\(password)", "MARIADB_DATABASE=kiln"]
+        case .mongodb:
+            ["MONGO_INITDB_ROOT_USERNAME=kiln", "MONGO_INITDB_ROOT_PASSWORD=\(password)"]
+        case .redis, .valkey:
             []
         }
     }

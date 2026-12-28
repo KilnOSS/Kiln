@@ -1,5 +1,6 @@
 import SwiftUI
 struct WorkspaceToolbar: View {
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     let busy: Bool
     let resource: Resource
     let runtime: Runtime
@@ -44,14 +45,14 @@ struct WorkspaceToolbar: View {
                 .help("Show live resource usage for running containers")
             Button("Quick Database", systemImage: "cylinder.split.1x2") { onQuickDatabase() }
                 .disabled(busy || !hasSnapshot)
-                .help("Start PostgreSQL, MySQL, or Redis with persistent storage")
+                .help("Start PostgreSQL, MySQL, MariaDB, MongoDB, Redis, or Valkey with persistent storage")
             if runtime == .docker {
                 Button("Import FS", systemImage: "shippingbox") { onContainerFilesystemImport() }
                     .disabled(busy)
                     .help("Import a container filesystem tar as a Docker image")
             }
             if selectedContainerCount > 1 {
-                Menu("Batch") {
+                Menu("Batch (\(selectedContainerCount))", systemImage: "checklist") {
                     Button("Start Selected") { onBatchAction("start") }
                     Button("Stop Selected") { onBatchAction("stop") }
                     Button("Restart Selected") { onBatchAction("restart") }
@@ -87,11 +88,20 @@ struct WorkspaceToolbar: View {
                     .disabled(busy)
                     .help("Import a portable Linux machine package")
             }
-            Button("New", systemImage: "plus") { onNew() }
+            newButton
                 .disabled(busy || !hasSnapshot)
                 .help(newHelp)
+                .accessibilityLabel(newHelp.replacingOccurrences(of: " (⌘N)", with: ""))
+        }
+    }
+
+    @ViewBuilder
+    private var newButton: some View {
+        let button = Button("New", systemImage: "plus", action: onNew)
+        if #available(macOS 26, *), !reduceTransparency {
+            button.buttonStyle(.glassProminent)
+        } else {
+            button.buttonStyle(.borderedProminent)
         }
     }
 }
-
-// MARK: - Content states
