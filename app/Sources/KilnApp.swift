@@ -130,10 +130,22 @@ struct WorkspaceCommands: Commands {
     /// One cache for the window and the menu bar: both list the same runtime,
     /// and separate instances could never coalesce or share a flight.
     @State private var inventory = Inventory()
+    @AppStorage("kiln.domainsProxy.enabled") private var domainsProxyEnabled = false
+    @AppStorage("kiln.domainsProxy.port") private var domainsProxyPort = Int(DomainsProxy.defaultPort)
+
+    private var proxyPort: UInt16 {
+        UInt16(min(max(domainsProxyPort, 1), Int(UInt16.max)))
+    }
 
     var body: some Scene {
         WindowGroup("Kiln", id: "kiln") {
-            Workspace(inventory: inventory).frame(minWidth: 840, minHeight: 480)
+            Workspace(inventory: inventory)
+                .frame(minWidth: 840, minHeight: 480)
+                .task {
+                    if domainsProxyEnabled, DomainsProxy.shared.status == .stopped {
+                        DomainsProxy.shared.start(port: proxyPort)
+                    }
+                }
         }.defaultSize(width: 1040, height: 650)
             .defaultPosition(.center)
             .windowResizability(.contentMinSize)
