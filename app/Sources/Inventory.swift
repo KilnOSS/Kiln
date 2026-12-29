@@ -158,8 +158,8 @@ final class Inventory {
     /// cache only costs engine round trips when moving between pages. Every
     /// deliberate refresh, runtime switch or mutation calls `invalidate`
     /// first, so this lifetime never hides a change the user asked for.
-    nonisolated static let defaultLifetime: Duration = .seconds(20)
-    init(lifetime: Duration = Inventory.defaultLifetime, capacity: Int = 15) {
+    nonisolated static let defaultLifetime: Duration = .seconds(45)
+    init(lifetime: Duration = Inventory.defaultLifetime, capacity: Int = 32) {
         self.lifetime = lifetime
         self.capacity = max(1, capacity)
     }
