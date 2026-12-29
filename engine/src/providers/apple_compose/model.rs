@@ -20,8 +20,15 @@ pub struct ComposeFile {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BuildConfig {
+    pub context: String,
+    pub dockerfile: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Service {
     pub image: String,
+    pub build: Option<BuildConfig>,
     pub container_name: Option<String>,
     pub command: Vec<String>,
     pub entrypoint: Option<String>,
@@ -253,6 +260,7 @@ fn parse_service(name: &str, node: &Node) -> Result<Service> {
     let path = |key: &str| format!("services.{name}.{key}");
     let mut service = Service {
         image: String::new(),
+        build: None,
         container_name: None,
         command: Vec::new(),
         entrypoint: None,
@@ -281,6 +289,9 @@ fn parse_service(name: &str, node: &Node) -> Result<Service> {
             "image" => {
                 service.image = scalar(value, &path("image"))?.to_owned();
                 image_seen = true;
+            }
+            "build" => {
+                service.build = Some(parse_build(value, &path("build"))?);
             }
             "container_name" => {
                 service.container_name = Some(scalar(value, &path("container_name"))?.to_owned())
@@ -338,13 +349,54 @@ fn parse_service(name: &str, node: &Node) -> Result<Service> {
             other => bail!("Unsupported service key: services.{name}.{other}"),
         }
     }
-    ensure!(image_seen, "services.{name} has no image");
-    ensure!(!service.image.is_empty(), "services.{name}.image is empty");
     ensure!(
-        !service.image.starts_with('-'),
-        "services.{name}.image must not start with '-'"
+        image_seen || service.build.is_some(),
+        "services.{name} must specify either image or build"
     );
+    if image_seen {
+        ensure!(!service.image.is_empty(), "services.{name}.image is empty");
+        ensure!(
+            !service.image.starts_with('-'),
+            "services.{name}.image must not start with '-'"
+        );
+    }
     Ok(service)
+}
+
+fn parse_build(node: &Node, path: &str) -> Result<BuildConfig> {
+    match node {
+        Node::Scalar(raw) => {
+            let context = raw.trim();
+            ensure!(!context.is_empty(), "{path} must not be empty");
+            Ok(BuildConfig {
+                context: context.to_owned(),
+                dockerfile: None,
+            })
+        }
+        Node::Map(_) => {
+            let mut context: Option<String> = None;
+            let mut dockerfile: Option<String> = None;
+            for (key, value) in mapping(node, path)? {
+                match key.as_str() {
+                    "context" => {
+                        context = Some(scalar(value, &format!("{path}.context"))?.to_owned())
+                    }
+                    "dockerfile" => {
+                        dockerfile =
+                            Some(scalar(value, &format!("{path}.dockerfile"))?.to_owned())
+                    }
+                    other => bail!("Unsupported build key: {path}.{other}"),
+                }
+            }
+            let context = context.unwrap_or_else(|| ".".to_owned());
+            ensure!(!context.is_empty(), "{path}.context must not be empty");
+            Ok(BuildConfig {
+                context,
+                dockerfile,
+            })
+        }
+        _ => bail!("{path} must be a path string or a mapping"),
+    }
 }
 
 fn parse_networks(node: &Node) -> Result<Vec<(String, NetworkSpec)>> {
@@ -1128,7 +1180,6 @@ volumes:
                 "services:\n  web:\n    image: alpine\n    privileged: true\n",
                 "privileged",
             ),
-            ("services:\n  web:\n    build: .\n", "build"),
             (
                 "services:\n  web:\n    image: alpine\n    network_mode: host\n",
                 "network_mode",
@@ -1165,7 +1216,7 @@ volumes:
     #[test]
     fn rejects_missing_or_ambiguous_values() {
         for (text, needle) in [
-            ("services:\n  web:\n    container_name: x\n", "no image"),
+            ("services:\n  web:\n    container_name: x\n", "image or build"),
             ("services: {}\n", "no services"),
             ("services:\n  web:\n    image: alpine\n    environment:\n      KEY:\n", "has no value"),
             ("services:\n  web:\n    image: alpine\n    ports: [80]\n", "HOST:CONTAINER"),
