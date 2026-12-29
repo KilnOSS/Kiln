@@ -79,7 +79,7 @@ struct SemanticVersion: Comparable, Sendable, CustomStringConvertible {
 }
 
 enum UpdateChecker {
-    static let releasesURL = URL(string: "https://api.github.com/repos/ranveersoni98/Kiln/releases/latest")!
+    static let releasesURL = URL(string: "https://api.github.com/repos/KlinOSS/Kiln/releases/latest")!
 
     private struct Release: Decodable {
         let tagName: String

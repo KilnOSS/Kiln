@@ -8,11 +8,11 @@
 [![Status](https://img.shields.io/badge/status-pre--release-orange)](#current-limitations)
 
 [![Runtime](https://img.shields.io/badge/default%20runtime-Apple%20Container-black?logo=apple&logoColor=white)](#providers)
-[![CI](https://github.com/ranveersoni98/Kiln/actions/workflows/ci.yml/badge.svg)](https://github.com/ranveersoni98/Kiln/actions/workflows/ci.yml)
+[![CI](https://github.com/KlinOSS/Kiln/actions/workflows/ci.yml/badge.svg)](https://github.com/KlinOSS/Kiln/actions/workflows/ci.yml)
 
 
 <!-- Fallback if the live workflow badge cannot load:
-[![CI](https://github.com/ranveersoni98/Kiln/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/ranveersoni98/Kiln/actions/workflows/ci.yml)
+[![CI](https://github.com/KlinOSS/Kiln/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/KlinOSS/Kiln/actions/workflows/ci.yml)
 -->
 
 A native macOS container workspace: a SwiftUI desktop shell with a Rust command engine. Apple Container is the default runtime; an isolated Docker VM is available as a second provider.
@@ -109,7 +109,7 @@ docker --context kiln buildx build --load -t my-image:dev .
 
 ## Updates
 
-Kiln checks the GitHub releases page [on demand](https://github.com/ranveersoni98/Kiln/releases) when you ask it to, and never installs an update silently. Downloads are ad hoc signed developer builds; installing one is always an explicit choice.
+Kiln checks the GitHub releases page [on demand](https://github.com/KlinOSS/Kiln/releases) when you ask it to, and never installs an update silently. Downloads are ad hoc signed developer builds; installing one is always an explicit choice.
 
 ## Providers
 

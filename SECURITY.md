@@ -4,7 +4,7 @@ Kiln is a native macOS container workspace: a SwiftUI app over a Rust engine tha
 
 ## Supported versions
 
-Only the latest build from `main` is supported. The current release line is `0.1.x`. Older builds receive no fixes.
+Only the latest build from `main` is supported. The current release line is `0.2.x`. Older builds receive no fixes.
 
 ## Reporting a vulnerability
 
