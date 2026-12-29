@@ -33,9 +33,13 @@ struct WorkspaceToolbar: View {
                 Text("Working…")
                     .font(.callout)
                     .foregroundStyle(.secondary)
+                    .padding(.horizontal, 6)
                     .accessibilityLabel("Working")
             } else {
-                ProgressView().controlSize(.small)
+                ProgressView()
+                    .controlSize(.small)
+                    .frame(width: 24, height: 24)
+                    .padding(.leading, 6)
                     .accessibilityLabel("Working")
             }
         }

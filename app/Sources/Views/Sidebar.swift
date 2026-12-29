@@ -53,11 +53,20 @@ struct Sidebar: View {
                     .labelsHidden()
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .accessibilityLabel("Runtime")
-                HStack {
-                    Circle().fill(statusColor).frame(width: 7, height: 7)
-                        .accessibilityHidden(true)
+                HStack(spacing: 8) {
+                    ZStack {
+                        Circle()
+                            .fill(statusColor.opacity(0.28))
+                            .frame(width: 14, height: 14)
+                        Circle()
+                            .fill(statusColor)
+                            .frame(width: 7, height: 7)
+                    }
+                    .shadow(color: statusColor.opacity(0.45), radius: 3)
+                    .accessibilityHidden(true)
                     Text(status.title)
-                        .font(.callout).foregroundStyle(.secondary)
+                        .font(.callout.weight(.medium))
+                        .foregroundStyle(.primary.opacity(0.85))
                         .accessibilityLabel("Provider status: \(status.title)")
                     Spacer()
                     Button("Open Ports", systemImage: "network") { onOpenPorts() }

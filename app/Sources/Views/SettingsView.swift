@@ -24,6 +24,7 @@ struct SettingsView: View {
     @AppStorage("kiln.domainsProxy.enabled") private var domainsProxyEnabled = false
     @AppStorage("kiln.domainsProxy.port") private var domainsProxyPort = Int(DomainsProxy.defaultPort)
     @AppStorage("kiln.dockerSocket.autoStart") private var dockerSocketAutoStart = false
+    @AppStorage("kiln.updates.autoCheck") private var autoCheckUpdates = true
     @ObservedObject private var domainsProxy = DomainsProxy.shared
     @ObservedObject private var domainsInstaller = LocalDomainsInstaller.shared
     @State private var showDomainCommands = false
@@ -275,7 +276,9 @@ struct SettingsView: View {
                 }
             }
 
-            Section("Updates") {
+            Section {
+                Toggle("Check for updates automatically on launch", isOn: $autoCheckUpdates)
+                    .accessibilityLabel("Check for updates automatically on launch")
                 HStack(alignment: .top, spacing: 12) {
                     updateStatus
                     Spacer(minLength: 0)
@@ -289,11 +292,15 @@ struct SettingsView: View {
                         .accessibilityLabel("Open the Kiln release page")
                         .accessibilityHint("Opens the release page in your browser")
                 }
+            } header: {
+                Label("Updates", systemImage: "arrow.triangle.2.circlepath")
             }
 
-            Section("Apple Container") {
+            Section {
                 Text("Apple's runtime manages its own CPU and memory. Use the resource preset when creating a container.")
                     .font(.callout).foregroundStyle(.secondary)
+            } header: {
+                Label("Apple Container", systemImage: "shippingbox")
             }
         }
         .formStyle(.grouped)

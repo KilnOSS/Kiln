@@ -109,11 +109,13 @@ struct MachineTable: View {
         .safeAreaInset(edge: .top, spacing: 0) {
             HStack {
                 Picker("State", selection: $stateFilter) {
-                    Text("All States").tag(nil as MachineState?)
+                    Text("All").tag(nil as MachineState?)
                     ForEach(MachineState.allCases, id: \.self) { state in
                         Text(state.title).tag(Optional(state))
                     }
                 }
+                .pickerStyle(.segmented)
+                .labelsHidden()
                 .fixedSize()
                 Spacer()
                 Text("\(visible.count) of \(rows.count) machines")
