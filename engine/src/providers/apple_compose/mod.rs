@@ -267,6 +267,12 @@ fn up(plan: &plan::Plan, home: &Path) -> Result<String> {
         None => state::State::new(&plan.project, &plan.config_hash),
     };
     let mut lines = Vec::new();
+    for service in &plan.services {
+        if let Some(argv) = &service.build {
+            runtime("build", argv)?;
+            lines.push(format!("build {}", service.image));
+        }
+    }
     for resource in plan.networks.iter().filter(|resource| !resource.external) {
         if current
             .networks

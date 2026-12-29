@@ -11,6 +11,8 @@ struct K8sStatusBar: View {
     let error: String?
     let busy: Bool
     let onStart: () -> Void
+    let onEnable: () -> Void
+    let onDisable: () -> Void
     let onKubeconfig: () -> Void
 
     private var presentation: K8sStatusPresentation {
@@ -54,10 +56,20 @@ struct K8sStatusBar: View {
                 }
             }
             Spacer(minLength: 8)
+            if phase == "disabled" {
+                Button("Install Kubernetes") { onEnable() }
+                    .disabled(busy)
+                    .accessibilityHint("Installs single-node k3s inside the Docker VM")
+            }
             if canStart {
                 Button("Start Kubernetes") { onStart() }
                     .disabled(busy)
                     .accessibilityHint("Starts the Kubernetes cluster in the Docker VM")
+            }
+            if phase == "stopped" || phase == "running" {
+                Button("Uninstall…") { onDisable() }
+                    .disabled(busy)
+                    .accessibilityHint("Removes k3s from the Docker VM")
             }
             Button("Kubeconfig…") { onKubeconfig() }
                 .disabled(!canManageKubeconfig)

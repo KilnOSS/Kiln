@@ -31,6 +31,8 @@ pub struct ServicePlan {
     pub service: String,
     pub name: String,
     pub image: String,
+    /// Optional `container build ...` argv when the service declares `build:`.
+    pub build: Option<Vec<String>>,
     /// Dependency names, kept for the backward-compatible config output.
     pub depends_on: Vec<String>,
     pub dependencies: Vec<Dependency>,
@@ -306,13 +308,39 @@ fn build_service(
         );
         create.extend(["--label".to_owned(), format!("{key}={value}")]);
     }
-    create.push(crate::engine::model::target(&service.image)?.to_owned());
+    let image = if service.image.is_empty() {
+        format!("{project}-{service_name}:latest")
+    } else {
+        service.image.clone()
+    };
+    let build = service.build.as_ref().map(|cfg| {
+        let mut argv = vec!["build".to_owned(), "-t".to_owned(), image.clone()];
+        let ctx_path = Path::new(&cfg.context);
+        let resolved_ctx = if ctx_path.is_absolute() {
+            ctx_path.to_path_buf()
+        } else {
+            compose_dir.join(ctx_path)
+        };
+        if let Some(df) = &cfg.dockerfile {
+            let df_path = Path::new(df);
+            let resolved_df = if df_path.is_absolute() {
+                df_path.to_path_buf()
+            } else {
+                resolved_ctx.join(df_path)
+            };
+            argv.extend(["-f".to_owned(), resolved_df.to_string_lossy().into_owned()]);
+        }
+        argv.push(resolved_ctx.to_string_lossy().into_owned());
+        argv
+    });
+    create.push(crate::engine::model::target(&image)?.to_owned());
     create.extend(service.command.iter().cloned());
 
     Ok(ServicePlan {
         service: service_name.to_owned(),
         name,
-        image: service.image.clone(),
+        image,
+        build,
         depends_on: service
             .depends_on
             .iter()

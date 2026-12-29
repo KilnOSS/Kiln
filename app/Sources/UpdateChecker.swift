@@ -3,7 +3,7 @@ import Foundation
 /// Outcome of asking GitHub for the newest Kiln release.
 enum UpdateStatus: Equatable, Sendable {
     case upToDate
-    case updateAvailable(version: String, url: URL)
+    case updateAvailable(version: String, url: URL, notes: String? = nil)
     case failed(message: String)
 }
 
@@ -85,11 +85,13 @@ enum UpdateChecker {
         let tagName: String
         let htmlURL: URL
         let prerelease: Bool
+        let body: String?
 
         enum CodingKeys: String, CodingKey {
             case tagName = "tag_name"
             case htmlURL = "html_url"
             case prerelease
+            case body
         }
     }
 
@@ -126,7 +128,15 @@ enum UpdateChecker {
             // `releases/latest` excludes pre-releases, but label one honestly
             // if the API ever returns it.
             let version = release.prerelease ? "\(release.tagName) (pre-release)" : release.tagName
-            return .updateAvailable(version: version, url: release.htmlURL)
+            let trimmedNotes = release.body?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .prefix(600)
+                .description
+            return .updateAvailable(
+                version: version,
+                url: release.htmlURL,
+                notes: (trimmedNotes?.isEmpty == false) ? trimmedNotes : nil
+            )
         } catch let error as URLError {
             return .failed(message: "Could not reach GitHub (\(error.localizedDescription)). Check your network connection and try again.")
         } catch {
@@ -148,15 +158,19 @@ extension UpdateStatus {
         switch self {
         case .upToDate:
             return "Kiln \(UpdateChecker.currentVersion) is the latest version."
-        case let .updateAvailable(version, _):
-            return "Kiln \(version) is available. You are running \(UpdateChecker.currentVersion)."
+        case let .updateAvailable(version, _, notes):
+            let base = "Kiln \(version) is available. You are running \(UpdateChecker.currentVersion)."
+            if let notes {
+                return "\(base)\n\n\(notes)"
+            }
+            return base
         case let .failed(message):
             return message
         }
     }
 
     var downloadURL: URL? {
-        if case let .updateAvailable(_, url) = self { return url }
+        if case let .updateAvailable(_, url, _) = self { return url }
         return nil
     }
 }

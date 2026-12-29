@@ -823,6 +823,8 @@ struct Workspace: View {
                     error: k8sStatus?.error,
                     busy: busy,
                     onStart: { act("Kubernetes", ["k8s-start"]) },
+                    onEnable: { act("Kubernetes", ["k8s-enable"]) },
+                    onDisable: { act("Kubernetes", ["k8s-disable", "--yes"]) },
                     onKubeconfig: { fetchKubeconfig() }
                 )
                 K8sNamespaceBar(namespace: $k8sNamespace, statuses: k8sStatuses, status: $k8sStatusFilter)
