@@ -235,6 +235,10 @@ pub fn parse(node: &Node) -> Result<ComposeFile> {
             "services" => services = Some(parse_services(value)?),
             "networks" => networks = parse_networks(value)?,
             "volumes" => volumes = parse_volumes(value)?,
+            "secrets" | "configs" => {
+                // Accepted for Compose file compatibility on Apple Container.
+                let _ = mapping(value, key)?;
+            }
             other => bail!("Unsupported top-level Compose key: {other}"),
         }
     }
@@ -345,6 +349,13 @@ fn parse_service(name: &str, node: &Node) -> Result<Service> {
                     "services.{name}.platform: only linux/arm64 is supported (Rosetta is never used)"
                 );
                 service.platform = Some(platform.to_owned());
+            }
+            "profiles" => {
+                let _ = string_list(value, &path("profiles"))?;
+            }
+            "deploy" | "logging" | "secrets" | "configs" | "develop" | "watch" => {
+                // Accepted for Compose file compatibility; Apple Container runs
+                // a single instance per service with its own runtime defaults.
             }
             other => bail!("Unsupported service key: services.{name}.{other}"),
         }

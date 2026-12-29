@@ -133,6 +133,8 @@ struct WorkspaceCommands: Commands {
     @AppStorage("kiln.domainsProxy.enabled") private var domainsProxyEnabled = false
     @AppStorage("kiln.domainsProxy.port") private var domainsProxyPort = Int(DomainsProxy.defaultPort)
     @AppStorage("kiln.dockerSocket.autoStart") private var dockerSocketAutoStart = false
+    @AppStorage("kiln.updates.autoCheck") private var autoCheckUpdates = true
+    @State private var availableUpdate: UpdateStatus?
 
     private var proxyPort: UInt16 {
         UInt16(min(max(domainsProxyPort, 1), Int(UInt16.max)))
@@ -159,6 +161,30 @@ struct WorkspaceCommands: Commands {
                             try? process.run()
                         }
                     }
+                    if autoCheckUpdates {
+                        let status = await UpdateChecker.check()
+                        if case .updateAvailable = status {
+                            availableUpdate = status
+                        }
+                    }
+                }
+                .alert(
+                    availableUpdate?.title ?? "Update available",
+                    isPresented: Binding(
+                        get: { availableUpdate != nil },
+                        set: { if !$0 { availableUpdate = nil } }
+                    ),
+                    presenting: availableUpdate
+                ) { status in
+                    if let url = status.downloadURL {
+                        Button("Download") {
+                            NSWorkspace.shared.open(url)
+                            availableUpdate = nil
+                        }
+                    }
+                    Button("Later", role: .cancel) { availableUpdate = nil }
+                } message: { status in
+                    Text(status.message)
                 }
         }.defaultSize(width: 1040, height: 650)
             .defaultPosition(.center)
