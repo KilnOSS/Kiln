@@ -12,40 +12,61 @@ dmg="$out/Kiln-$version.dmg"
 rw_dmg="$out/Kiln-$version-rw.dmg"
 
 ditto -c -k --keepParent "$app" "$zip"
-shasum -a 256 "$zip" > "$zip.sha256"
+(cd "$out" && shasum -a 256 "Kiln-$version.zip" > "Kiln-$version.zip.sha256")
 
-staging="$out/dmg-root"
-rm -rf "$staging" "$rw_dmg"
-mkdir -p "$staging/.background"
-cp -R "$app" "$staging/"
-ln -s /Applications "$staging/Applications"
-
-# Generate Retina installer background (660x400 logical, 1320x800 pixels).
+bg_png="$out/dmg-bg.png"
 swift -module-cache-path "${TMPDIR:-/tmp}/swift-module-cache" \
-  scripts/make-dmg-bg.swift "$staging/.background/background.png" "$version"
+  scripts/make-dmg-bg.swift "$bg_png" "$version"
 
-# Build a writable DMG first so we can style its Finder window layout.
-hdiutil create -quiet -volname "$volname" -srcfolder "$staging" -ov -format UDRW -fs HFS+ "$rw_dmg"
-rm -rf "$staging"
+rm -f "$dmg" "$rw_dmg"
+if command -v create-dmg >/dev/null 2>&1; then
+  staging="$out/dmg-root"
+  rm -rf "$staging"
+  mkdir -p "$staging"
+  cp -R "$app" "$staging/"
+  create-dmg \
+    --volname "$volname" \
+    --background "$bg_png" \
+    --window-pos 200 140 \
+    --window-size 660 428 \
+    --icon-size 112 \
+    --text-size 13 \
+    --icon "Kiln.app" 175 195 \
+    --hide-extension "Kiln.app" \
+    --app-drop-link 485 195 \
+    --no-internet-enable \
+    "$dmg" \
+    "$staging"
+  rm -rf "$staging" "$bg_png"
+else
+  staging="$out/dmg-root"
+  rm -rf "$staging"
+  mkdir -p "$staging/.background"
+  cp -R "$app" "$staging/"
+  ln -s /Applications "$staging/Applications"
+  cp "$bg_png" "$staging/.background/background.png"
+  rm -f "$bg_png"
 
-mount_dir="/Volumes/$volname"
-cleanup() {
+  # Build a writable DMG first so we can style its Finder window layout.
+  hdiutil create -quiet -volname "$volname" -srcfolder "$staging" -ov -format UDRW -fs HFS+ "$rw_dmg"
+  rm -rf "$staging"
+
+  mount_dir="/Volumes/$volname"
+  cleanup() {
+    if [[ -d "$mount_dir" ]]; then
+      hdiutil detach -quiet "$mount_dir" || hdiutil detach -force -quiet "$mount_dir" || true
+    fi
+    rm -f "$rw_dmg"
+  }
+  trap cleanup EXIT
+
   if [[ -d "$mount_dir" ]]; then
     hdiutil detach -quiet "$mount_dir" || hdiutil detach -force -quiet "$mount_dir" || true
   fi
-  rm -f "$rw_dmg"
-}
-trap cleanup EXIT
 
-# Detach any stale mount with the same volume name first.
-if [[ -d "$mount_dir" ]]; then
-  hdiutil detach -quiet "$mount_dir" || hdiutil detach -force -quiet "$mount_dir" || true
-fi
+  hdiutil attach -quiet -readwrite -noverify -noautoopen "$rw_dmg"
 
-hdiutil attach -quiet -readwrite -noverify -noautoopen "$rw_dmg"
-
-# Style the DMG window in Finder (best-effort; skips cleanly on headless CI if Finder isn't available).
-if osascript <<EOF
+  if osascript <<EOF
 tell application "Finder"
   tell disk "$volname"
     open
@@ -68,21 +89,20 @@ tell application "Finder"
   end tell
 end tell
 EOF
-then
-  echo "Styled DMG Finder layout."
-else
-  echo "Warning: Could not style DMG Finder layout via osascript; continuing." >&2
+  then
+    echo "Styled DMG Finder layout."
+  else
+    echo "Warning: Could not style DMG Finder layout via osascript; continuing." >&2
+  fi
+
+  SetFile -a V "$mount_dir/.background" 2>/dev/null || true
+  sync
+  hdiutil detach -quiet "$mount_dir"
+
+  hdiutil convert -quiet "$rw_dmg" -format UDZO -imagekey zlib-level=9 -ov -o "$dmg"
+  rm -f "$rw_dmg"
+  trap - EXIT
 fi
-
-# Hide the .background folder and flush pending writes before detaching.
-SetFile -a V "$mount_dir/.background" 2>/dev/null || true
-sync
-hdiutil detach -quiet "$mount_dir"
-
-# Convert to compressed read-only DMG.
-hdiutil convert -quiet "$rw_dmg" -format UDZO -imagekey zlib-level=9 -ov -o "$dmg"
-rm -f "$rw_dmg"
-trap - EXIT
 
 # Sign the DMG too, with the user's identity when one exists (ad hoc otherwise).
 identity="$(security find-identity -v -p codesigning 2>/dev/null | sed -n 's/^ *[0-9]*) [0-9A-F]* "\(.*\)"/\1/p' | head -1)"
@@ -91,7 +111,7 @@ echo "Signing DMG as: $sign_id"
 codesign --force --sign "$sign_id" "$dmg"
 codesign --verify "$dmg"
 
-shasum -a 256 "$dmg" > "$dmg.sha256"
+(cd "$out" && shasum -a 256 "Kiln-$version.dmg" > "Kiln-$version.dmg.sha256")
 
 echo "Packaged Kiln $version:"
 echo "  $zip"

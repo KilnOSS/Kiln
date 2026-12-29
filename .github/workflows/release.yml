@@ -33,6 +33,9 @@ jobs:
       - name: Verify signature
         run: codesign --verify --deep --strict .build/Kiln.app
 
+      - name: Install create-dmg
+        run: brew install create-dmg
+
       - name: Package app
         run: ./scripts/package.sh
 
