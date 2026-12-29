@@ -4,12 +4,12 @@ All notable changes to Kiln are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versions are
 pre-release (`0.x`). The project is hosted at
-[github.com/KlinOSS/Kiln](https://github.com/KlinOSS/Kiln), which currently
+[github.com/KilnOSS/Kiln](https://github.com/KilnOSS/Kiln), which currently
 publishes pre-release developer builds only.
 
 ## [0.2.0] - 2026-12-29
 
-Apple Container cleanup parity, commit to image, live read-write folder shares, and the move to KlinOSS/Kiln.
+Apple Container cleanup parity, commit to image, live read-write folder shares, and the move to KilnOSS/Kiln.
 
 ### Added
 
@@ -40,7 +40,7 @@ Apple Container cleanup parity, commit to image, live read-write folder shares, 
   Container as well as the Docker VM, with runtime-specific confirmation copy.
 - Runtime Actions shows **Trim Disk** and **Clean Share Cache** for both runtimes;
   guest shell, Docker socket/context and Kubernetes remain Docker-only.
-- Moved the project repository to [github.com/KlinOSS/Kiln](https://github.com/KlinOSS/Kiln);
+- Moved the project repository to [github.com/KilnOSS/Kiln](https://github.com/KilnOSS/Kiln);
   the update checker, release feed, documentation links and CI badges point to the new home.
 
 ### Not added for Apple Container
@@ -92,7 +92,7 @@ Container operations, Apple/Docker parity, engine and UI performance work, and a
 - App source layout split into `app/Sources` (`KilnApp.swift`, `Workspace.swift`,
   `Inventory.swift`, `Models/`, `Views/`), `app/Tests` and `app/Info.plist`.
 - Public GitHub repository at
-  [github.com/KlinOSS/Kiln](https://github.com/KlinOSS/Kiln), with `v0.1.0`
+  [github.com/KilnOSS/Kiln](https://github.com/KilnOSS/Kiln), with `v0.1.0`
   available as a pre-release developer build.
 - On-demand update checker: the app checks the GitHub releases page when asked and never
   installs an update silently.
