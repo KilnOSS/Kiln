@@ -23,6 +23,7 @@ struct SettingsView: View {
     @State private var updateState = UpdateState.idle
     @AppStorage("kiln.domainsProxy.enabled") private var domainsProxyEnabled = false
     @AppStorage("kiln.domainsProxy.port") private var domainsProxyPort = Int(DomainsProxy.defaultPort)
+    @AppStorage("kiln.dockerSocket.autoStart") private var dockerSocketAutoStart = false
     @ObservedObject private var domainsProxy = DomainsProxy.shared
     @ObservedObject private var domainsInstaller = LocalDomainsInstaller.shared
     @State private var showDomainCommands = false
@@ -52,12 +53,24 @@ struct SettingsView: View {
                     .font(.caption).foregroundStyle(.secondary)
                 Text("The engine ignores out-of-range or non-numeric values field by field and falls back to 2 CPUs and 2048 MiB.")
                     .font(.caption).foregroundStyle(.secondary)
+                Text("Dynamic memory return (virtio-balloon free-page reporting) is active automatically so unused guest RAM is released back to macOS.")
+                    .font(.caption).foregroundStyle(.secondary)
                 Text("Takes effect the next time the Docker VM starts.")
                     .font(.caption).foregroundStyle(.secondary)
+                Toggle("Auto-start Docker API socket on launch (~/.kiln/docker.sock)", isOn: $dockerSocketAutoStart)
+                    .accessibilityLabel("Auto-start Docker API socket on launch")
                 HStack {
                     Button("Save") { save() }
                         .accessibilityLabel("Save Docker VM resources")
                         .accessibilityHint("Writes the CPU and memory settings to vm.json")
+                    Button("Auto (Recommended)") {
+                        let hostCPUs = ProcessInfo.processInfo.processorCount
+                        cpus = min(max(hostCPUs / 2, 2), 8)
+                        let hostMiB = Int(ProcessInfo.processInfo.physicalMemory / (1024 * 1024))
+                        let targetMiB = (hostMiB / 4 / 512) * 512
+                        memory = min(max(targetMiB, 2048), 8192)
+                    }
+                    .accessibilityLabel("Use recommended Docker VM resources")
                     if !status.isEmpty {
                         Text(status).font(.callout).foregroundStyle(.secondary)
                     }

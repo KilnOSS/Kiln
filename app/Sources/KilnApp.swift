@@ -132,6 +132,7 @@ struct WorkspaceCommands: Commands {
     @State private var inventory = Inventory()
     @AppStorage("kiln.domainsProxy.enabled") private var domainsProxyEnabled = false
     @AppStorage("kiln.domainsProxy.port") private var domainsProxyPort = Int(DomainsProxy.defaultPort)
+    @AppStorage("kiln.dockerSocket.autoStart") private var dockerSocketAutoStart = false
 
     private var proxyPort: UInt16 {
         UInt16(min(max(domainsProxyPort, 1), Int(UInt16.max)))
@@ -144,6 +145,19 @@ struct WorkspaceCommands: Commands {
                 .task {
                     if domainsProxyEnabled, DomainsProxy.shared.status == .stopped {
                         DomainsProxy.shared.start(port: proxyPort)
+                    }
+                    if dockerSocketAutoStart {
+                        Task.detached(priority: .utility) {
+                            guard let exe = Bundle.main.executableURL?
+                                .deletingLastPathComponent()
+                                .appendingPathComponent("kiln-engine") else { return }
+                            let process = Process()
+                            process.executableURL = exe
+                            process.arguments = ["docker", "socket-start"]
+                            process.standardOutput = FileHandle.nullDevice
+                            process.standardError = FileHandle.nullDevice
+                            try? process.run()
+                        }
                     }
                 }
         }.defaultSize(width: 1040, height: 650)
