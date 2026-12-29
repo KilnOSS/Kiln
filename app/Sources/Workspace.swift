@@ -104,6 +104,7 @@ struct Workspace: View {
     @State private var statsTarget: Item?
     @State private var logsTarget: Item?
     @State private var shellTarget: Item?
+    @State private var debugShellTarget: Item?
     @State private var guestShellShown = false
     @FocusState private var focused: WorkspaceField?
     @State private var image = ""
@@ -531,6 +532,9 @@ struct Workspace: View {
         .sheet(item: $shellTarget) { item in
             TerminalSheet(runtime: runtime, item: item)
         }
+        .sheet(item: $debugShellTarget) { item in
+            TerminalSheet(runtime: runtime, item: item, action: "debug-shell")
+        }
         .sheet(isPresented: $guestShellShown) {
             TerminalSheet(
                 runtime: .docker,
@@ -702,7 +706,7 @@ struct Workspace: View {
                 || tagTarget != nil || pushTarget != nil
                 || networkAttachTarget != nil
                 || registryLoginShown || registryLogoutShown
-                || statsTarget != nil || logsTarget != nil || shellTarget != nil
+                || statsTarget != nil || logsTarget != nil || shellTarget != nil || debugShellTarget != nil
                 || guestShellShown
                 || logTarget != nil || kubeconfig != nil || forwardRequest != nil,
             paletteVisible: showPalette
@@ -960,6 +964,9 @@ struct Workspace: View {
             Button("Stop with Timeout…") { stopTimeoutTarget = item }
             Button("Kill…") { killTarget = item }
             Button("Run shell command…") { console(item) }
+            if runtime == .docker {
+                Button("Debug shell…") { debugShellTarget = item }
+            }
             Button("Live resource usage…") { statsTarget = item }
             if runtime == .docker {
                 Button("Pause") { act(item.name, ["pause", item.key]) }
