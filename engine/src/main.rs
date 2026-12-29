@@ -1202,6 +1202,28 @@ fn run(args: &[String]) -> Result<Outcome> {
             let command = rest.get(1).map(String::as_str);
             return Ok(Outcome::Session(crate::engine::pty::run(d, id, command)?));
         }
+        // Attach an ephemeral toolbox container sharing the target's network
+        // and PID namespaces — useful for distroless or minimal containers.
+        "debug-shell" => {
+            let id = arg(0)?;
+            ensure!(
+                d,
+                "Debug shell is currently available with the Kiln Docker VM only"
+            );
+            ensure!(
+                !id.is_empty()
+                    && id
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.'),
+                "Invalid container identifier"
+            );
+            let mut cmd = vm::ssh_tty()?;
+            cmd.arg(format!(
+                "{}run --rm -it --network container:{id} --pid container:{id} alpine:3.21 sh",
+                vm::docker_prefix()
+            ));
+            return Ok(Outcome::Session(crate::engine::pty::run_command(&mut cmd)?));
+        }
         "compose" if d => {
             let file = rest.first().context("Select a Compose file")?;
             compose::run(file, arg(1)?, arg(2)?, rest.get(3..).unwrap_or_default())?
