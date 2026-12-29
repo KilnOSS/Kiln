@@ -66,11 +66,13 @@ struct RunSheet: View {
     @Binding var network: String
     @Binding var volume: String
     @Binding var folder: String
+    @Binding var folderReadWrite: Bool
     @Binding var profile: String
     @Binding var isPresented: Bool
     let focused: FocusState<WorkspaceField?>.Binding
     let onPull: () -> Void
     let onRun: () -> Void
+    @State private var confirmReadWrite = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -108,17 +110,35 @@ struct RunSheet: View {
                                 let panel = NSOpenPanel()
                                 panel.canChooseDirectories = true
                                 panel.canChooseFiles = false
-                                if panel.runModal() == .OK, let url = panel.url { folder = url.path }
+                                if panel.runModal() == .OK, let url = panel.url {
+                                    folder = url.path
+                                    folderReadWrite = false
+                                }
                             } label: {
                                 Label("Share folder…", systemImage: "folder")
                             }
                             if !folder.isEmpty {
                                 Text(folder).lineLimit(1).truncationMode(.middle).help(folder)
-                                Button("Clear") { folder = "" }
+                                Button("Clear") {
+                                    folder = ""
+                                    folderReadWrite = false
+                                }
                             }
                         }
-                        Text("The container can read all files in this folder at /workspace.")
-                            .font(.caption).foregroundStyle(.secondary)
+                        if !folder.isEmpty {
+                            Toggle("Read-write access", isOn: $folderReadWrite)
+                                .help("Let the container modify or delete files in the shared folder")
+                            Text(folderReadWrite
+                                 ? "The container can read and change files in this folder at /workspace. Changes go directly to this Mac folder."
+                                 : "The container can read all files in this folder at /workspace.")
+                                .font(.caption).foregroundStyle(.secondary)
+                            if folderReadWrite {
+                                Text("Read-write: the container can modify or delete files in \(folder). Share this only if you trust the image.")
+                                    .font(.caption)
+                                    .foregroundStyle(.orange)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                        }
                         TextField("Local TCP port", text: $port, prompt: Text("8080:80 (optional)"))
                     }
                 } else {
@@ -147,15 +167,33 @@ struct RunSheet: View {
                 Button("Cancel") { isPresented = false }.keyboardShortcut(.cancelAction)
                 Spacer()
                 Button("Pull image") { onPull() }.disabled(image.isEmpty)
-                Button("Run") { onRun() }.keyboardShortcut(.defaultAction).disabled(image.isEmpty || name.isEmpty)
-                    .accessibilityHint(image.isEmpty || name.isEmpty ? "Enter an image and a name to enable Run" : "")
+                Button("Run") {
+                    if runtime == .apple && !folder.isEmpty && folderReadWrite {
+                        confirmReadWrite = true
+                    } else {
+                        onRun()
+                    }
+                }
+                .keyboardShortcut(.defaultAction)
+                .disabled(image.isEmpty || name.isEmpty)
+                .accessibilityHint(image.isEmpty || name.isEmpty ? "Enter an image and a name to enable Run" : "")
             }
             .modifier(GlassBar())
         }
-        .frame(width: 480, height: 620)
+        .frame(width: 480, height: 660)
         .onAppear { focused.wrappedValue = .image }
         .onChange(of: dockerHostNetwork) { _, enabled in
             if enabled { port = "" }
+        }
+        .confirmationDialog(
+            "Share folder read-write?",
+            isPresented: $confirmReadWrite,
+            titleVisibility: .visible
+        ) {
+            Button("Run Read-Write", role: .destructive) { onRun() }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Read-write: the container can modify or delete files in \(folder). Share this only if you trust the image.")
         }
     }
 }

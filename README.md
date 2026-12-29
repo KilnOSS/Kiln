@@ -84,10 +84,10 @@ open .build/Kiln.app
 - **Containers:** `+` creates a container. Pick an image, a unique name, and optionally:
   - a resource preset (Small 1 CPU / 256 MiB, Balanced 2 CPU / 512 MiB, or Apple defaults),
   - a local TCP mapping such as `8080:80` (bound to `127.0.0.1` only),
-  - a network, a named volume mounted at `/data`, and a read-only shared folder at `/workspace`.
+  - a network, a named volume mounted at `/data`, and a shared folder at `/workspace` (read-only by default; enable **Read-write access** to make it a live read-write mount after confirming).
 - **Images:** pull by reference, then run from the row.
 - **Networks and Volumes:** use `+` to create named resources.
-- **Row menu:** streamed logs, inspection, interactive shell, live stats, restart, stop/start, pause/unpause, rename, live resource limits and commit to image (the last four are Docker VM only), plus removal.
+- **Row menu:** streamed logs, inspection, interactive shell, live stats, restart, stop/start, pause/unpause, rename, live resource limits, commit to image, and checkpoints, plus removal. Pause/unpause, rename, live resource limits and checkpoints are Docker VM only; commit to image works on both runtimes (Apple Container needs CLI 1.6.0+).
 - **Networks:** on the Docker VM, connect or disconnect a container from a network's row menu or context menu without forcing the disconnect. Apple Container networks remain create/list/inspect/remove.
 - **Registry credentials:** use **Kiln → Registry Login…** or **Registry Logout…** from the menu bar or ⌘K palette with either runtime. Login prompts for a registry, username and masked password; the password is streamed to the runtime on standard input and is never stored by Kiln.
 - **Container filesystem:** export a container's root filesystem from its row menu. On Docker, import a filesystem tar from the Containers toolbar to create an image; use **Load Image** on the Images page for OCI archives.
@@ -116,6 +116,12 @@ Kiln checks the GitHub releases page [on demand](https://github.com/ranveersoni9
 ### Apple Container (default)
 
 Works directly on the Mac through Apple's runtime. Use the sidebar power menu to start a stopped runtime, and to see storage usage.
+
+- Containers can launch with per-container CPU/memory presets, a named volume, and a host folder at `/workspace`. The shared folder is read-only by default; read-write access is per launch, names the folder in a confirmation before running, and writes directly to the Mac folder. Kiln rejects your home directory, its parents, `~/.kiln`, runtime mount points, and sensitive key directories for read-write shares.
+- **Runtime Actions → Trim Disk** asks Apple Container to clean running containers' filesystems so disk space can be reclaimed. It requires Apple Container 1.4.1 or newer; older CLIs get an explicit upgrade error.
+- **Storage Usage → Prune** supports per-type pruning, **Unused Resources…** (stopped containers, unused images, networks and anonymous volumes), and **Build Cache…** (deletes Apple's shared builder container; it is recreated on the next build).
+- **Runtime Actions → Clean Share Cache** removes Kiln's staged Compose share copies under `~/.kiln/shares` on both runtimes.
+- **Commit to Image…** appears in the container row menu. It requires Apple Container 1.6.0 or newer; older CLIs get an explicit upgrade error.
 
 ### Kiln Docker VM (optional)
 
@@ -189,7 +195,8 @@ kiln-engine (Rust)
 - No x86 emulation or multi-architecture image builds.
 - Checkpoints require Docker experimental support and CRIU in the guest.
 - Docker bind mounts are staged read-only by default; live read-write sharing is opt-in for a configured root.
-- Kubernetes, container pause/unpause, rename, live resource limits, commit-to-image and network connect/disconnect are available only with the Docker VM; Apple Container does not expose those commands.
+- Kubernetes, container pause/unpause, rename, live resource limits, network connect/disconnect and CRIU checkpoints are available only with the Docker VM; Apple Container does not expose those commands.
+- Apple Container trim disk needs CLI 1.4.1+ and commit to image needs CLI 1.6.0+; older installed CLIs report the required version instead of falling back to Docker.
 - The app is ad hoc signed and not notarized.
 
 ## Roadmap

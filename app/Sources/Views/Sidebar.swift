@@ -83,14 +83,14 @@ struct Sidebar: View {
                     Button("Stop Docker Socket", systemImage: "stop", action: onSocketStop)
                     Button("Create Docker Context", systemImage: "plus.square", action: onCreateDockerContext)
                 }
-                Section("Maintenance") {
-                    Button("Trim Disk", systemImage: "internaldrive", action: onTrim)
-                    Button("Clean Share Cache", systemImage: "folder", action: onCleanShares)
-                }
                 Section("Kubernetes") {
                     Button("Start Kubernetes", systemImage: "play", action: onK8sStart)
                     Button("Stop Kubernetes", systemImage: "stop", action: onK8sStop)
                 }
+            }
+            Section("Maintenance") {
+                Button("Trim Disk", systemImage: "internaldrive", action: onTrim)
+                Button("Clean Share Cache", systemImage: "folder", action: onCleanShares)
             }
             Divider()
             Button("Start Runtime", systemImage: "power", action: onStart)

@@ -7,6 +7,45 @@ pre-release (`0.x`). The project is hosted at
 [github.com/ranveersoni98/Kiln](https://github.com/ranveersoni98/Kiln), which currently
 publishes pre-release developer builds only.
 
+## [Unreleased]
+
+### Added
+
+- Apple Container cleanup parity in the engine and app:
+  - Full **Unused Resources…** prune runs `container prune`, `image prune --all`,
+    `network prune`, and `volume prune`. Every step runs even if an earlier one
+    fails, and the error lists all failures.
+  - **Build Cache…** prunes with `container builder delete --force`; the shared
+    builder container is recreated on the next build.
+  - **Trim Disk** runs `container clean` for every running container. Requires
+    Apple Container 1.4.1+ with a clear upgrade error on older CLIs.
+  - **Clean Share Cache** now works for both runtimes and removes Kiln's staged
+    Compose shares under `~/.kiln/shares`.
+- Apple Container commit to image (`container commit`), available from the
+  container row menu, context menu and command palette. Requires Apple Container
+  1.6.0+ with a clear upgrade error on older CLIs.
+- Live read-write host folder for Apple containers: the New Container sheet adds
+  a read-write toggle for the `/workspace` folder, shows a destructive
+  confirmation naming the folder, and the engine accepts repeatable
+  `--share <host>:<target>:<ro|rw>` options (up to 8, no overlapping or runtime
+  targets, shared host-path validation, sensitive key directories refused for
+  read-write). The legacy positional folder stays read-only at `/workspace`.
+- Engine `launch` supports `--share` alongside `--env` before the mandatory `--`.
+
+### Changed
+
+- Storage Usage shows **Unused Resources…** and **Build Cache…** for Apple
+  Container as well as the Docker VM, with runtime-specific confirmation copy.
+- Runtime Actions shows **Trim Disk** and **Clean Share Cache** for both runtimes;
+  guest shell, Docker socket/context and Kubernetes remain Docker-only.
+
+### Not added for Apple Container
+
+- Pause/unpause, rename, live resource limits, CRIU checkpoints, guest shell, and
+  network connect/disconnect stay Docker-only: Apple Container exposes no
+  corresponding commands or API, even in upstream 1.8.0. Kiln reports this
+  explicitly instead of emulating them.
+
 ## [0.1.1] - 2026-12-28
 
 Container operations, Apple/Docker parity, engine and UI performance work, and a bundled DMG.

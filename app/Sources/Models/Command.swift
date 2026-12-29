@@ -381,12 +381,21 @@ enum CommandCatalog {
         return .available
     }
 
-    private static func dockerContainerReason(_ context: CommandContext) -> UnavailableReason? {
+    private static func anyContainerReason(_ context: CommandContext) -> UnavailableReason? {
         if context.busy { return .busy }
-        if context.runtime != .docker { return .requiresDocker }
         guard let subject = context.subject else { return .noSelection }
         if subject.resource != .containers { return .notAContainer }
         return nil
+    }
+
+    private static func anyContainer(_ context: CommandContext) -> CommandAvailability {
+        anyContainerReason(context).map(CommandAvailability.unavailable) ?? .available
+    }
+
+    private static func dockerContainerReason(_ context: CommandContext) -> UnavailableReason? {
+        if context.busy { return .busy }
+        if context.runtime != .docker { return .requiresDocker }
+        return anyContainerReason(context)
     }
 
     private static func dockerContainer(_ context: CommandContext) -> CommandAvailability {
@@ -814,7 +823,7 @@ enum CommandCatalog {
             symbol: "camera",
             impact: .none,
             surfaces: [.palette, .contextMenu],
-            availability: dockerContainer,
+            availability: anyContainer,
             action: { invocation, _ in
                 guard let subject = invocation.subject else { return .none }
                 return .openCommitSheet(subject.item)

@@ -340,6 +340,89 @@ fn add_docker_host_gateway(docker: bool, command: &mut Vec<&str>) {
     }
 }
 
+/// Apple Container has no `system prune`; its full cleanup is the four
+/// non-interactive per-kind commands in this order. Volumes are limited to
+/// anonymous ones, matching Docker's `system prune --volumes`.
+const APPLE_PRUNE_STEPS: &[(&str, &[&str])] = &[
+    ("container prune", &["prune"]),
+    ("image prune", &["image", "prune", "--all"]),
+    ("network prune", &["network", "prune"]),
+    ("volume prune", &["volume", "prune"]),
+];
+
+/// Run cleanup steps in sequence, continuing after a failure so one locked
+/// resource cannot keep the remaining kinds from being reclaimed. Returns the
+/// combined non-empty output; if any step failed, the error lists every
+/// failure after all steps have run.
+fn run_steps<F>(steps: &[(&str, &[&str])], mut run_step: F) -> Result<String>
+where
+    F: FnMut(&str, &[&str]) -> Result<String>,
+{
+    let mut output = Vec::new();
+    let mut failures = Vec::new();
+    for (label, args) in steps {
+        match run_step(label, args) {
+            Ok(text) => {
+                let text = text.trim();
+                if !text.is_empty() {
+                    output.push(format!("{label}:\n{text}"));
+                }
+            }
+            Err(error) => failures.push(format!("{label}: {error:#}")),
+        }
+    }
+    ensure!(
+        failures.is_empty(),
+        "Some cleanup steps failed:\n{}",
+        failures.join("\n")
+    );
+    Ok(if output.is_empty() {
+        "Nothing to remove.".to_owned()
+    } else {
+        output.join("\n")
+    })
+}
+
+/// Apple Container's `clean` (1.4.1) and `commit` (1.6.0) are absent from
+/// older CLIs, where they surface as missing plugins. Probe `--help` before a
+/// destructive or mutating command and explain that upgrading Apple Container
+/// is the fix.
+fn require_apple_subcommand(
+    mut probe: impl FnMut(&str) -> Result<String>,
+    subcommand: &str,
+    feature: &str,
+    minimum: &str,
+) -> Result<()> {
+    if probe(subcommand).is_err() {
+        bail!(
+            "unsupported: {feature} requires Apple Container {minimum} or newer (`container {subcommand}` is not available in the installed version). Upgrade Apple Container and try again."
+        );
+    }
+    Ok(())
+}
+
+fn apple_help(subcommand: &str) -> Result<String> {
+    let mut cmd = command(false, &[subcommand, "--help"])?;
+    checked(&mut cmd)
+}
+
+/// Parse `container ls --quiet` into container ids for `container clean`.
+fn running_ids(raw: &str) -> Result<Vec<String>> {
+    raw.lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(|line| {
+            ensure!(
+                !line.starts_with('-')
+                    && !line.contains(char::is_whitespace)
+                    && !line.contains('\0'),
+                "Unexpected container id from the runtime"
+            );
+            Ok(line.to_owned())
+        })
+        .collect()
+}
+
 /// A normal action returns the one-shot JSON reply; a streaming action has
 /// already written its frames to stdout, so `main` must print nothing more.
 enum Outcome {
@@ -617,7 +700,7 @@ fn run(args: &[String]) -> Result<Outcome> {
         }
         "create-volume" => call("volume create", &["volume", "create", arg(0)?])?,
         "launch" if !d => {
-            let flags = launch(rest)?;
+            let flags = launch(rest, &vm::home()?)?;
             call("run", &flags.iter().map(String::as_str).collect::<Vec<_>>())?
         }
         "usage" => call("stats", &["stats", "--no-stream"])?,
@@ -810,15 +893,30 @@ fn run(args: &[String]) -> Result<Outcome> {
             cmd.arg("sudo -n fstrim -av");
             checked(&mut cmd)?
         }
-        "trim" => bail!("Disk reclamation is only available with the Kiln Docker VM"),
-        // Reclaim unused Docker resources. `--volumes` is opt-in at the engine
+        "trim" => {
+            ensure!(rest.is_empty(), "Trim disk takes no arguments");
+            require_apple_subcommand(apple_help, "clean", "Trimming container disks", "1.4.1")?;
+            let raw = call("ls", &["ls", "--quiet"])?;
+            let ids = running_ids(&raw)?;
+            if ids.is_empty() {
+                "No running containers to trim.".to_owned()
+            } else {
+                let mut args = vec!["clean"];
+                args.extend(ids.iter().map(String::as_str));
+                call("clean", &args)?
+            }
+        }
+        // Reclaim unused resources. `--volumes` is opt-in at the engine
         // boundary and the UI gates this behind an explicit destructive
         // confirmation, so a volume is never pruned by a routine refresh.
         "prune" if d => {
             ensure!(rest.is_empty(), "Docker prune takes no arguments");
             call("system prune", &["system", "prune", "-af", "--volumes"])?
         }
-        "prune" => bail!("Docker resource pruning is only available with the Kiln Docker VM"),
+        "prune" => {
+            ensure!(rest.is_empty(), "Apple Container prune takes no arguments");
+            run_steps(APPLE_PRUNE_STEPS, |label, args| call(label, args))?
+        }
         // Explicit per-kind cleanup available on both providers. The UI gates
         // each kind behind its own destructive confirmation.
         "prune-resource" => {
@@ -831,16 +929,26 @@ fn run(args: &[String]) -> Result<Outcome> {
             call("builder prune", &["builder", "prune", "-af"])?
         }
         "prune-build-cache" => {
-            bail!("Docker build-cache pruning is only available with the Kiln Docker VM")
+            ensure!(rest.is_empty(), "Build-cache prune takes no arguments");
+            // Deleting the builder container is Apple's cache reset. `--force`
+            // is required when the shared builder is still running; the next
+            // build recreates it.
+            let output = call("builder delete", &["builder", "delete", "--force"])?;
+            let output = output.trim();
+            if output.is_empty() {
+                "Removed the build cache and builder container. The builder is recreated on the next build.".to_owned()
+            } else {
+                output.to_owned()
+            }
         }
         // Drop staged bind-mount caches. Content-addressed, so the next mount
         // re-stages on demand; nothing running is affected.
-        "clean-shares" if d => {
+        "clean-shares" => {
+            ensure!(rest.is_empty(), "Share cleanup takes no arguments");
             let home = vm::home()?;
             let (entries, bytes) = share::clean(&home)?;
             format!("Removed {entries} staged share(s), reclaimed {}.", human_bytes(bytes))
         }
-        "clean-shares" => bail!("Share cleanup is only available with the Kiln Docker VM"),
         "restart" => {
             let id = arg(0)?;
             if d {
@@ -906,17 +1014,26 @@ fn run(args: &[String]) -> Result<Outcome> {
         }
         "commit" => {
             ensure!(
-                d,
-                "Committing a container to an image is only available with the Kiln Docker VM"
-            );
-            ensure!(
                 rest.len() == 2,
                 "Expected a container name and an image reference"
             );
             let id = arg(0)?;
             let reference = image_reference(rest[1].as_str())?;
+            if !d {
+                require_apple_subcommand(
+                    apple_help,
+                    "commit",
+                    "Committing a container to an image",
+                    "1.6.0",
+                )?;
+            }
             let output = call("commit", &["commit", id, reference])?;
-            format!("Created image {reference} from {id}: {}", output.trim())
+            let output = output.trim();
+            if output.is_empty() {
+                format!("Created image {reference} from {id}")
+            } else {
+                format!("Created image {reference} from {id}: {output}")
+            }
         }
         // Registry credentials are read from stdin, never argv or output.
         // Docker keeps them in the guest; Apple Container keeps them in its
@@ -1138,8 +1255,9 @@ mod tests {
     use super::{
         add_docker_host_gateway, checkpoint_name, container_name, dashboard_runtime_details,
         dashboard_stats, delete_target, image_reference, network_create_args, parse_password,
-        registry_login_args, registry_server, registry_username, resource_limits, run,
-        runtime_running, MAX_PASSWORD_BYTES,
+        registry_login_args, registry_server, registry_username, require_apple_subcommand,
+        resource_limits, run, run_steps, running_ids, runtime_running, APPLE_PRUNE_STEPS,
+        MAX_PASSWORD_BYTES,
     };
 
     #[test]
@@ -1496,7 +1614,6 @@ mod tests {
             "unpause",
             "rename",
             "update-limits",
-            "commit",
             "network-connect",
             "network-disconnect",
         ] {
@@ -1506,6 +1623,11 @@ mod tests {
                 "{action}: {message}"
             );
         }
+        // Commit is available on Apple Container too, but invalid arguments
+        // still fail before any runtime call.
+        assert!(error(&["apple", "commit", "web"]).contains("Expected"));
+        assert!(error(&["apple", "commit", "web", "-bad"]).contains("Expected"));
+        assert!(error(&["apple", "commit", "-web", "image:tag"]).contains("Expected"));
         // Invalid Docker arguments fail before any SSH or runtime call.
         assert!(error(&["docker", "pause"]).contains("Expected"));
         assert!(error(&["docker", "pause", "web", "extra"]).contains("Expected"));
@@ -1522,5 +1644,95 @@ mod tests {
         assert!(error(&["docker", "registry-login", "ghcr.io", "bad user"]).contains("username"));
         assert!(error(&["apple", "registry-logout", "https://x"]).contains("Enter a registry host"));
         assert!(error(&["docker", "registry-logout"]).contains("Expected"));
+    }
+
+    #[test]
+    fn apple_prune_runs_every_kind_and_aggregates_failures() {
+        assert_eq!(
+            APPLE_PRUNE_STEPS,
+            [
+                ("container prune", &["prune"][..]),
+                ("image prune", &["image", "prune", "--all"][..]),
+                ("network prune", &["network", "prune"][..]),
+                ("volume prune", &["volume", "prune"][..]),
+            ]
+        );
+        let steps = [
+            ("first", &["a"][..]),
+            ("second", &["b"][..]),
+            ("third", &["c"][..]),
+        ];
+        let mut called = Vec::new();
+        let combined = run_steps(&steps, |label, _| {
+            called.push(label.to_owned());
+            Ok(match label {
+                "first" => "removed a\n".to_owned(),
+                _ => "  \n".to_owned(),
+            })
+        })
+        .unwrap();
+        assert_eq!(called, ["first", "second", "third"]);
+        assert_eq!(combined, "first:\nremoved a");
+
+        let empty = run_steps(&steps, |_, _| Ok(String::new())).unwrap();
+        assert_eq!(empty, "Nothing to remove.");
+
+        called.clear();
+        let error = run_steps(&steps, |label, _| {
+            called.push(label.to_owned());
+            match label {
+                "first" => Ok("removed a".to_owned()),
+                "second" => Err(anyhow::anyhow!("image locked")),
+                _ => Ok("removed c".to_owned()),
+            }
+        })
+        .unwrap_err();
+        assert_eq!(called, ["first", "second", "third"]);
+        let message = format!("{error:#}");
+        assert!(message.contains("Some cleanup steps failed"));
+        assert!(message.contains("second: image locked"));
+        assert!(!message.contains("removed c"));
+    }
+
+    #[test]
+    fn apple_subcommand_probe_reports_upgrade_requirement() {
+        let mut probed = Vec::new();
+        require_apple_subcommand(
+            |name| {
+                probed.push(name.to_owned());
+                Ok(String::new())
+            },
+            "clean",
+            "Trimming container disks",
+            "1.4.1",
+        )
+        .unwrap();
+        assert_eq!(probed, ["clean"]);
+
+        let error = require_apple_subcommand(
+            |_| Err(anyhow::anyhow!("Plugin 'container-commit' not found.")),
+            "commit",
+            "Committing a container to an image",
+            "1.6.0",
+        )
+        .unwrap_err();
+        let message = format!("{error:#}");
+        assert!(message.starts_with("unsupported:"), "{message}");
+        assert!(
+            message.contains("Apple Container 1.6.0 or newer"),
+            "{message}"
+        );
+        assert!(message.contains("`container commit`"), "{message}");
+    }
+
+    #[test]
+    fn running_ids_parse_quiet_listing() {
+        assert!(running_ids("").unwrap().is_empty());
+        assert_eq!(
+            running_ids("web\ndb\n\n").unwrap(),
+            vec!["web".to_owned(), "db".to_owned()]
+        );
+        assert!(running_ids("-bad\n").is_err());
+        assert!(running_ids("two words\n").is_err());
     }
 }

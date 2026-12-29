@@ -11,6 +11,7 @@ struct Workspace: View {
     let inventory: Inventory
     @State private var profile = "small"
     @State private var folder = ""
+    @State private var folderReadWrite = false
     @State private var network = ""
     @State private var volume = ""
     private func reload() {
@@ -348,6 +349,7 @@ struct Workspace: View {
                 network: $network,
                 volume: $volume,
                 folder: $folder,
+                folderReadWrite: $folderReadWrite,
                 profile: $profile,
                 isPresented: $showRun,
                 focused: $focused,
@@ -358,7 +360,12 @@ struct Workspace: View {
                 onRun: {
                     showRun = false
                     if runtime == .apple {
-                        let args = ["launch", name, image, profile, port, network, volume, folder]
+                        var args = ["launch", name, image, profile, port, network, volume]
+                        if !folder.isEmpty && folderReadWrite {
+                            args += ["--share", "\(folder):/workspace:rw", "--"]
+                        } else {
+                            args.append(folder)
+                        }
                         act("Run", args + (command.isEmpty ? [] : ["sh", "-c", command]))
                     } else {
                         // `run-published` is the host-forwarding contract:
@@ -976,9 +983,9 @@ struct Workspace: View {
         if runtime == .docker {
             Button("Rename…") { renameTarget = item }
             Button("Resource Limits…") { limitsTarget = item }
-            Button("Commit to Image…") { commitTarget = item }
             Button("Manage Checkpoints…") { checkpointTarget = item }
         }
+        Button("Commit to Image…") { commitTarget = item }
         Button("Copy ID") {
             NSPasteboard.general.clearContents()
             NSPasteboard.general.setString(item.key, forType: .string)
@@ -1461,7 +1468,7 @@ struct Workspace: View {
     }
 
     private func prepareRun(_ ref: String = "") {
-        folder = ""; network = ""; volume = ""
+        folder = ""; folderReadWrite = false; network = ""; volume = ""
         image = ref; name = ""; command = ""; port = ""; showRun = true
     }
 

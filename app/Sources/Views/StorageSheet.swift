@@ -38,16 +38,20 @@ struct StorageSheet: View {
         .frame(width: 700, height: 480)
         .task(id: reload) { await load() }
         .confirmationDialog(
-            "Prune unused Docker resources?",
+            runtime == .apple
+                ? "Prune unused Apple Container resources?"
+                : "Prune unused Docker resources?",
             isPresented: $confirmPrune,
             titleVisibility: .visible
         ) {
             Button("Prune Resources", role: .destructive) { prune(["prune"]) }
         } message: {
-            Text("This removes stopped containers, unused networks, unused images and unused volumes.")
+            Text("This removes stopped containers, unused networks, unused images and anonymous volumes.")
         }
         .confirmationDialog(
-            "Prune Docker build cache?",
+            runtime == .apple
+                ? "Prune Apple Container build cache?"
+                : "Prune Docker build cache?",
             isPresented: $confirmBuildCache,
             titleVisibility: .visible
         ) {
@@ -55,7 +59,9 @@ struct StorageSheet: View {
                 prune(["prune-build-cache"])
             }
         } message: {
-            Text("This removes Docker build cache entries. Running builds are not affected.")
+            Text(runtime == .apple
+                 ? "This deletes the shared builder container and its build cache. The builder is recreated on the next build."
+                 : "This removes Docker build cache entries. Running builds are not affected.")
         }
         .confirmationDialog(
             pruneKind?.confirmationTitle ?? "Prune unused resources?",
@@ -238,11 +244,9 @@ struct StorageSheet: View {
                 ForEach(ResourcePruneKind.allCases) { kind in
                     Button("\(kind.title)…", role: .destructive) { pruneKind = kind }
                 }
-                if runtime == .docker {
-                    Divider()
-                    Button("Unused Resources…", role: .destructive) { confirmPrune = true }
-                    Button("Build Cache…", role: .destructive) { confirmBuildCache = true }
-                }
+                Divider()
+                Button("Unused Resources…", role: .destructive) { confirmPrune = true }
+                Button("Build Cache…", role: .destructive) { confirmBuildCache = true }
             }
             .disabled(pruning)
             .help("Remove unused resources from \(runtime.title)")

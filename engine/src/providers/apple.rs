@@ -1,6 +1,10 @@
-use crate::engine::model::{human_bytes, publish, target};
+use crate::{
+    engine::model::{human_bytes, publish, target},
+    providers::share,
+};
 use anyhow::{bail, ensure, Context, Result};
 use serde_json::{json, Value};
+use std::path::Path;
 
 /// Build a local image with Apple's runtime. The platform is pinned to
 /// arm64 so x86 emulation can never be requested.
@@ -244,52 +248,208 @@ pub(crate) fn disk_summary(items: &[Value]) -> String {
         .join("\n")
 }
 
-pub(crate) fn launch<S: AsRef<str>>(args: &[S]) -> Result<Vec<String>> {
-    let [name, image, profile, port, network, volume, folder, command @ ..] = args else {
+/// Maximum number of host folders one Apple container can bind-mount.
+pub(crate) const MAX_SHARES: usize = 8;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ShareAccess {
+    ReadOnly,
+    ReadWrite,
+}
+
+impl ShareAccess {
+    /// Apple's mount option is `readonly` for read-only binds and absent for
+    /// read-write binds, matching the Compose planner.
+    fn mount_flag(self) -> &'static str {
+        match self {
+            Self::ReadOnly => ",readonly",
+            Self::ReadWrite => "",
+        }
+    }
+}
+
+struct Share {
+    host: String,
+    target: String,
+    access: ShareAccess,
+}
+
+/// Validate one `KEY=value` environment pair. Names are limited to the
+/// portable uppercase form; values cannot contain line breaks.
+fn env_assignment(assignment: &str) -> Result<&str> {
+    let (key, value) = assignment
+        .split_once('=')
+        .context("Environment values must use KEY=value format")?;
+    ensure!(
+        !key.is_empty()
+            && key.bytes().enumerate().all(|(index, byte)| {
+                byte == b'_' || byte.is_ascii_uppercase() || (index > 0 && byte.is_ascii_digit())
+            }),
+        "Environment variable names must use uppercase letters, digits and underscores"
+    );
+    ensure!(
+        !value.contains(['\n', '\r']),
+        "Environment values cannot contain line breaks"
+    );
+    Ok(assignment)
+}
+
+/// Container-side mount point rules, matching the Docker share contract:
+/// absolute, normalized, not `/`, and never over the runtime's own mounts.
+fn validate_share_target(target: &str) -> Result<()> {
+    let hint = "Share targets must be absolute container paths without commas, colons, '.' or '..' components";
+    ensure!(
+        target.starts_with('/') && !target.contains([',', ':', '\n', '\r', '\0']),
+        "{hint}"
+    );
+    ensure!(target != "/", "Choose a target inside the container, not /");
+    let mut parts = target.split('/');
+    ensure!(parts.next() == Some(""), "{hint}");
+    for part in parts {
+        ensure!(!part.is_empty() && part != "." && part != "..", "{hint}");
+    }
+    for reserved in ["/proc", "/sys", "/dev", "/mnt/kiln", "/mnt/kiln-rw"] {
+        ensure!(
+            target != reserved && !target.starts_with(&format!("{reserved}/")),
+            "Cannot mount a share over {reserved} or its contents"
+        );
+    }
+    Ok(())
+}
+
+/// Parse `--share <host>:<target>:<ro|rw>`. Split from the right so a colon
+/// inside a macOS host path stays part of the host.
+fn share_spec(spec: &str) -> Result<(&str, &str, ShareAccess)> {
+    let hint = "Use --share <host>:<target>:<ro|rw>";
+    let mut parts = spec.rsplitn(3, ':');
+    let access = match parts.next().context(hint)? {
+        "ro" => ShareAccess::ReadOnly,
+        "rw" => ShareAccess::ReadWrite,
+        other => bail!("Share access must be ro or rw, not {other:?}"),
+    };
+    let target = parts.next().context(hint)?;
+    let host = parts.next().context(hint)?;
+    ensure!(!host.is_empty(), "Choose a folder to share");
+    validate_share_target(target)?;
+    Ok((host, target, access))
+}
+
+/// Resolve a host folder through the same validation as Docker shares, so
+/// `$HOME`, its ancestors, volume roots and `~/.kiln` are never mounted.
+fn resolve_share(host: &str, target: &str, access: ShareAccess, home: &Path) -> Result<Share> {
+    let canonical = share::validate_source(host, home)?;
+    ensure!(canonical.is_dir(), "Choose a folder to share, not a file");
+    if access == ShareAccess::ReadWrite {
+        for relative in [
+            ".ssh",
+            ".gnupg",
+            ".aws",
+            ".config/gcloud",
+            "Library/Keychains",
+        ] {
+            ensure!(
+                !canonical.starts_with(home.join(relative)),
+                "Sensitive folders such as ~/{relative} cannot be shared read-write"
+            );
+        }
+    }
+    let host = canonical
+        .to_str()
+        .context("The shared folder path is not valid UTF-8")?
+        .to_owned();
+    Ok(Share {
+        host,
+        target: target.to_owned(),
+        access,
+    })
+}
+
+pub(crate) fn launch<S: AsRef<str>>(args: &[S], home: &Path) -> Result<Vec<String>> {
+    let [name, image, profile, port, network, volume, rest @ ..] = args else {
         bail!("Missing launch settings")
     };
-    let (environment, command) = if command.first().is_some_and(|arg| arg.as_ref() == "--env") {
-        let separator = command
-            .iter()
-            .position(|arg| arg.as_ref() == "--")
-            .context("Environment options must end with --")?;
-        let options = &command[..separator];
-        ensure!(
-            options.len() % 2 == 0,
-            "Each --env option needs a KEY=value argument"
-        );
-        let mut environment = Vec::with_capacity(options.len() / 2);
-        for pair in options.as_chunks::<2>().0 {
-            ensure!(pair[0].as_ref() == "--env", "Unsupported launch option");
-            let assignment = pair[1].as_ref();
-            let (key, value) = assignment
-                .split_once('=')
-                .context("Environment values must use KEY=value format")?;
-            ensure!(
-                !key.is_empty()
-                    && key.bytes().enumerate().all(|(index, byte)| {
-                        byte == b'_'
-                            || byte.is_ascii_uppercase()
-                            || (index > 0 && byte.is_ascii_digit())
-                    }),
-                "Environment variable names must use uppercase letters, digits and underscores"
-            );
-            ensure!(
-                !value.contains(['\n', '\r']),
-                "Environment values cannot contain line breaks"
-            );
-            environment.push(assignment.to_owned());
+    ensure!(!rest.is_empty(), "Missing launch settings");
+    let name = target(name.as_ref())?;
+    let image = target(image.as_ref())?;
+    let mut environment = Vec::new();
+    let mut shares: Vec<Share> = Vec::new();
+    let command: &[S];
+
+    if rest[0].as_ref().starts_with('-') {
+        // Option form: `--share` and `--env` pairs ending at a mandatory `--`.
+        let mut index = 0;
+        loop {
+            let value = rest
+                .get(index)
+                .context("Launch options must end with --")?
+                .as_ref();
+            if value == "--" {
+                index += 1;
+                break;
+            }
+            let argument = rest
+                .get(index + 1)
+                .with_context(|| format!("{value} needs an argument"))?
+                .as_ref();
+            match value {
+                "--share" => {
+                    ensure!(
+                        shares.len() < MAX_SHARES,
+                        "At most {MAX_SHARES} shared folders are supported"
+                    );
+                    let (host, target_path, access) = share_spec(argument)?;
+                    for share in &shares {
+                        let overlaps = share.target == target_path
+                            || target_path.starts_with(&format!("{}/", share.target))
+                            || share.target.starts_with(&format!("{target_path}/"));
+                        ensure!(
+                            !overlaps,
+                            "Share targets cannot overlap: {} and {target_path}",
+                            share.target
+                        );
+                    }
+                    shares.push(resolve_share(host, target_path, access, home)?);
+                }
+                "--env" => environment.push(env_assignment(argument)?.to_owned()),
+                other => bail!("Unsupported launch option {other}"),
+            }
+            index += 2;
         }
-        (environment, &command[separator + 1..])
+        command = &rest[index..];
     } else {
-        (Vec::new(), command)
-    };
-    let mut cmd = vec![
-        "run".into(),
-        "-d".into(),
-        "--name".into(),
-        target(name.as_ref())?.into(),
-    ];
+        // Legacy seventh positional: the folder (or empty string) mounted
+        // read-only at /workspace. A following --env block keeps its old form.
+        let folder = rest[0].as_ref();
+        if !folder.is_empty() {
+            shares.push(resolve_share(
+                folder,
+                "/workspace",
+                ShareAccess::ReadOnly,
+                home,
+            )?);
+        }
+        let tail = &rest[1..];
+        if tail.first().is_some_and(|arg| arg.as_ref() == "--env") {
+            let separator = tail
+                .iter()
+                .position(|arg| arg.as_ref() == "--")
+                .context("Environment options must end with --")?;
+            let options = &tail[..separator];
+            ensure!(
+                options.len() % 2 == 0,
+                "Each --env option needs a KEY=value argument"
+            );
+            for pair in options.as_chunks::<2>().0 {
+                ensure!(pair[0].as_ref() == "--env", "Unsupported launch option");
+                environment.push(env_assignment(pair[1].as_ref())?.to_owned());
+            }
+            command = &tail[separator + 1..];
+        } else {
+            command = tail;
+        }
+    }
+
+    let mut cmd = vec!["run".into(), "-d".into(), "--name".into(), name.into()];
     let limits = match profile.as_ref() {
         "small" => Some(("1", "256M")),
         "balanced" => Some(("2", "512M")),
@@ -324,22 +484,21 @@ pub(crate) fn launch<S: AsRef<str>>(args: &[S]) -> Result<Vec<String>> {
             format!("type=volume,source={source},target={target_path}"),
         ]);
     }
-    let folder = folder.as_ref();
-    if !folder.is_empty() {
-        let path = std::path::Path::new(folder);
-        ensure!(
-            path.is_absolute() && path.is_dir() && !folder.contains([',', '\n', '\r']),
-            "Choose a local folder without commas or line breaks"
-        );
+    for share in &shares {
         cmd.extend([
             "--mount".into(),
-            format!("type=bind,source={folder},target=/workspace,readonly"),
+            format!(
+                "type=bind,source={},target={}{}",
+                share.host,
+                share.target,
+                share.access.mount_flag()
+            ),
         ]);
     }
     for value in &environment {
-        cmd.extend(["--env".into(), value.to_owned()]);
+        cmd.extend(["--env".into(), value.clone()]);
     }
-    cmd.push(target(image.as_ref())?.into());
+    cmd.push(image.into());
     cmd.extend(command.iter().map(|s| s.as_ref().to_owned()));
     Ok(cmd)
 }
@@ -364,14 +523,43 @@ mod tests {
         assert!(build_command("x", "/tmp", Some("/definitely/missing/Dockerfile")).is_err());
     }
     use super::*;
+    use std::{
+        fs,
+        path::{Path, PathBuf},
+        time::{SystemTime, UNIX_EPOCH},
+    };
+
+    fn temp_home(label: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("kiln-apple-{}-{label}-{nanos}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::canonicalize(&dir).unwrap()
+    }
+
+    fn fake_home() -> &'static Path {
+        Path::new("/nonexistent/kiln-test-home")
+    }
 
     #[test]
     fn presets() {
+        let home = temp_home("presets");
+        let project = home.join("project");
+        fs::create_dir_all(&project).unwrap();
+        let folder = project.to_str().unwrap();
         let mut args = [
-            "demo", "alpine", "small", "8000:80", "dev", "files", "/tmp", "sleep", "30",
+            "demo", "alpine", "small", "8000:80", "dev", "files", folder, "sleep", "30",
         ];
+        let mount = format!("type=bind,source={folder},target=/workspace,readonly");
         assert_eq!(
-            launch(&args).unwrap(),
+            launch(&args, &home)
+                .unwrap()
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
             [
                 "run",
                 "-d",
@@ -388,19 +576,281 @@ mod tests {
                 "--mount",
                 "type=volume,source=files,target=/data",
                 "--mount",
-                "type=bind,source=/tmp,target=/workspace,readonly",
+                mount.as_str(),
                 "alpine",
                 "sleep",
                 "30"
             ]
         );
         args[4] = "dev,mtu=123";
-        assert!(launch(&args).is_err());
+        assert!(launch(&args, &home).is_err());
         assert_eq!(
-            launch(&["web", "nginx", "default", "", "", "", ""]).unwrap(),
+            launch(&["web", "nginx", "default", "", "", "", ""], &home).unwrap(),
             ["run", "-d", "--name", "web", "nginx"]
         );
-        assert!(launch(&["web", "--privileged", "balanced", "", "", "", ""]).is_err());
+        assert!(launch(&["web", "--privileged", "balanced", "", "", "", ""], &home).is_err());
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn launch_supports_read_write_and_repeatable_shares() {
+        let home = temp_home("rw");
+        let project = home.join("project");
+        let other = home.join("other");
+        fs::create_dir_all(&project).unwrap();
+        fs::create_dir_all(&other).unwrap();
+        let folder = project.to_str().unwrap();
+        let other_folder = other.to_str().unwrap();
+        let read_write = format!("{folder}:/work:rw");
+        let read_only = format!("{other_folder}:/config:ro");
+        let args = [
+            "demo",
+            "alpine",
+            "default",
+            "",
+            "",
+            "",
+            "--share",
+            read_write.as_str(),
+            "--share",
+            read_only.as_str(),
+            "--env",
+            "APP_ENV=dev",
+            "--",
+            "sleep",
+            "5",
+        ];
+        let command = launch(&args, &home).unwrap();
+        let expected_rw = format!("type=bind,source={folder},target=/work");
+        let expected_ro = format!("type=bind,source={other_folder},target=/config,readonly");
+        assert!(command.contains(&expected_rw), "{command:?}");
+        assert!(command.contains(&expected_ro), "{command:?}");
+        assert_eq!(
+            command
+                .iter()
+                .map(String::as_str)
+                .rev()
+                .take(3)
+                .collect::<Vec<_>>(),
+            ["5", "sleep", "alpine"]
+        );
+        assert!(command
+            .windows(2)
+            .any(|pair| pair[0] == "--env" && pair[1] == "APP_ENV=dev"));
+
+        // Option form with no command after the separator is valid.
+        let bare = [
+            "demo",
+            "alpine",
+            "default",
+            "",
+            "",
+            "",
+            "--share",
+            read_write.as_str(),
+            "--",
+        ];
+        assert_eq!(
+            launch(&bare, &home).unwrap().last().map(String::as_str),
+            Some("alpine")
+        );
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn launch_rejects_unsafe_or_malformed_shares() {
+        let home = temp_home("share-errors");
+        let project = home.join("project");
+        fs::create_dir_all(&project).unwrap();
+        let folder = project.to_str().unwrap();
+        let file = home.join("file.txt");
+        fs::write(&file, "x").unwrap();
+        let spec = |host: &str, target: &str, access: &str| format!("{host}:{target}:{access}");
+
+        let rw = spec(folder, "/work", "rw");
+        let base = ["demo", "alpine", "default", "", "", "", "--share"];
+        let mut missing_separator = base.to_vec();
+        missing_separator.push(rw.as_str());
+        assert!(launch(&missing_separator, &home).is_err());
+
+        for (host, target, access) in [
+            (folder.to_owned(), "/work".to_owned(), "rx".to_owned()),
+            (
+                "relative/path".to_owned(),
+                "/work".to_owned(),
+                "rw".to_owned(),
+            ),
+            (
+                file.to_str().unwrap().to_owned(),
+                "/work".to_owned(),
+                "rw".to_owned(),
+            ),
+            (
+                home.to_str().unwrap().to_owned(),
+                "/work".to_owned(),
+                "rw".to_owned(),
+            ),
+            (
+                home.join(".kiln").to_str().unwrap().to_owned(),
+                "/work".to_owned(),
+                "rw".to_owned(),
+            ),
+            (folder.to_owned(), "work".to_owned(), "rw".to_owned()),
+            (folder.to_owned(), "/wo,rk".to_owned(), "rw".to_owned()),
+            (folder.to_owned(), "/work".to_owned(), "rw:extra".to_owned()),
+        ] {
+            let bad = spec(&host, &target, &access);
+            let args = [
+                "demo",
+                "alpine",
+                "default",
+                "",
+                "",
+                "",
+                "--share",
+                bad.as_str(),
+                "--",
+            ];
+            assert!(
+                launch(&args, &home).is_err(),
+                "accepted --share {bad} at {home:?}"
+            );
+        }
+
+        // Container-side target rules reject root, runtime mounts and paths
+        // that are not normalized.
+        for target in [
+            "/",
+            "/proc",
+            "/proc/self",
+            "/sys",
+            "/dev",
+            "/mnt/kiln",
+            "/mnt/kiln/abc",
+            "/mnt/kiln-rw",
+            "/work/../etc",
+            "/work/./etc",
+            "/work//etc",
+            "/work/",
+            "work",
+        ] {
+            let bad = spec(folder, target, "rw");
+            let args = [
+                "demo",
+                "alpine",
+                "default",
+                "",
+                "",
+                "",
+                "--share",
+                bad.as_str(),
+                "--",
+            ];
+            assert!(launch(&args, &home).is_err(), "accepted target {target}");
+        }
+
+        // Duplicate and nested targets are rejected.
+        let first = spec(folder, "/work", "ro");
+        for second_target in ["/work", "/work/sub", "/"] {
+            let second = spec(folder, second_target, "ro");
+            let args = [
+                "demo",
+                "alpine",
+                "default",
+                "",
+                "",
+                "",
+                "--share",
+                first.as_str(),
+                "--share",
+                second.as_str(),
+                "--",
+            ];
+            assert!(launch(&args, &home).is_err(), "accepted {second_target}");
+        }
+        // A mount at /workspace/foo overlaps a first mount at /workspace.
+        let workspace = spec(folder, "/workspace", "ro");
+        let nested = spec(folder, "/workspace/data", "rw");
+        let args = [
+            "demo",
+            "alpine",
+            "default",
+            "",
+            "",
+            "",
+            "--share",
+            workspace.as_str(),
+            "--share",
+            nested.as_str(),
+            "--",
+        ];
+        assert!(launch(&args, &home).is_err());
+
+        // Sensitive directories can still be shared read-only, never rw.
+        let ssh = home.join(".ssh");
+        fs::create_dir_all(&ssh).unwrap();
+        let ssh_path = ssh.to_str().unwrap();
+        let ssh_rw = spec(ssh_path, "/keys", "rw");
+        let args = [
+            "demo",
+            "alpine",
+            "default",
+            "",
+            "",
+            "",
+            "--share",
+            ssh_rw.as_str(),
+            "--",
+        ];
+        assert!(launch(&args, &home).is_err());
+        let ssh_ro = spec(ssh_path, "/keys", "ro");
+        let args = [
+            "demo",
+            "alpine",
+            "default",
+            "",
+            "",
+            "",
+            "--share",
+            ssh_ro.as_str(),
+            "--",
+        ];
+        assert!(launch(&args, &home).is_ok());
+
+        // Legacy positional folder applies the same validation.
+        let legacy_home = [
+            "demo",
+            "alpine",
+            "default",
+            "",
+            "",
+            "",
+            home.to_str().unwrap(),
+        ];
+        assert!(launch(&legacy_home, &home).is_err());
+        let legacy_file = [
+            "demo",
+            "alpine",
+            "default",
+            "",
+            "",
+            "",
+            file.to_str().unwrap(),
+        ];
+        assert!(launch(&legacy_file, &home).is_err());
+
+        // A ninth --share is rejected before touching the runtime.
+        let rw = spec(folder, "/work", "rw");
+        let mut too_many = ["demo", "alpine", "default", "", "", "", "--share"].to_vec();
+        let mut option_count = 0;
+        while option_count < MAX_SHARES + 1 {
+            too_many.extend([rw.as_str(), "--share"]);
+            option_count += 1;
+        }
+        too_many.pop();
+        too_many.push("--");
+        assert!(launch(&too_many, &home).is_err());
+        let _ = fs::remove_dir_all(&home);
     }
 
     #[test]
@@ -419,7 +869,7 @@ mod tests {
             "POSTGRES_PASSWORD=local-secret",
             "--",
         ];
-        let command = launch(&args).unwrap();
+        let command = launch(&args, fake_home()).unwrap();
         let mount = command
             .iter()
             .position(|arg| {
@@ -451,11 +901,11 @@ mod tests {
         let base = ["db", "postgres:17-alpine", "balanced", "", "", "", ""];
         let mut bad_environment = base.to_vec();
         bad_environment.extend(["--env", "password=unsafe", "--"]);
-        assert!(launch(&bad_environment).is_err());
+        assert!(launch(&bad_environment, fake_home()).is_err());
 
         let mut bad_mount = base.to_vec();
         bad_mount[5] = "kiln-data:relative";
-        assert!(launch(&bad_mount).is_err());
+        assert!(launch(&bad_mount, fake_home()).is_err());
     }
 
     #[test]
