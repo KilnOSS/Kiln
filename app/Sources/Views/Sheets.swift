@@ -180,7 +180,7 @@ struct RunSheet: View {
             }
             .modifier(GlassBar())
         }
-        .frame(width: 480, height: 660)
+        .frame(minWidth: 460, idealWidth: 480, maxWidth: 520, minHeight: 400, idealHeight: 520, maxHeight: 580)
         .onAppear { focused.wrappedValue = .image }
         .onChange(of: dockerHostNetwork) { _, enabled in
             if enabled { port = "" }
