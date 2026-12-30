@@ -19,6 +19,8 @@ struct WorkspaceActions {
     var selectedContainer: Item?
     var sidebarVisible: Bool
     var runtime: Runtime
+    var runtimeRunning: Bool
+    var startingRuntime: Bool
 }
 
 private struct WorkspaceActionsKey: FocusedValueKey {
@@ -106,10 +108,16 @@ struct WorkspaceCommands: Commands {
             .keyboardShortcut("u", modifiers: [.command, .shift])
             .disabled(actions == nil || actions?.checkingForUpdates == true)
             Divider()
-            Button("Start Runtime") { actions?.startRuntime() }
-                .disabled(actions == nil)
-            Button("Stop Runtime…") { actions?.stopRuntime() }
-                .disabled(actions == nil)
+            if actions?.runtimeRunning == true {
+                Button("Stop Runtime…") { actions?.stopRuntime() }
+                    .disabled(actions == nil)
+            } else if actions?.startingRuntime == true {
+                Button("Starting Runtime…") {}
+                    .disabled(true)
+            } else {
+                Button("Start Runtime") { actions?.startRuntime() }
+                    .disabled(actions == nil)
+            }
             Divider()
             Button("Live Resource Usage…") { actions?.statsForSelection() }
                 .disabled(actions?.selectedContainer == nil)

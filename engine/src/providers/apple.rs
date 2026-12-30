@@ -7,7 +7,11 @@ use crate::{
 };
 use anyhow::{bail, ensure, Context, Result};
 use serde_json::{json, Map, Value};
-use std::path::Path;
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+};
 
 /// Build a local image with Apple's runtime. The platform is pinned to
 /// arm64 so x86 emulation can never be requested.
@@ -632,6 +636,73 @@ pub(crate) fn launch<S: AsRef<str>>(args: &[S], home: &Path) -> Result<Vec<Strin
     Ok(cmd)
 }
 
+const KERNEL_FILE: &str = "default.kernel-arm64";
+// `--force` lets an interrupted earlier download be repaired: the CLI fails
+// with "file exists" when the kernel binary landed but the default symlink
+// was never configured. We only spawn this when the default kernel is
+// missing, so overwriting a half-installed copy is safe.
+const KERNEL_INSTALL_ARGS: [&str; 5] = ["system", "kernel", "set", "--recommended", "--force"];
+
+pub(crate) fn kernel_path(home: &Path) -> PathBuf {
+    home.join("Library/Application Support/com.apple.container/kernels")
+        .join(KERNEL_FILE)
+}
+
+pub(crate) fn kernel_installed(home: &Path) -> bool {
+    kernel_path(home).exists()
+}
+
+fn kernel_install_running(pid_file: &Path) -> bool {
+    let Ok(raw) = fs::read_to_string(pid_file) else {
+        return false;
+    };
+    let Ok(pid) = raw.trim().parse::<u32>() else {
+        return false;
+    };
+    // A stale pidfile may point at a recycled PID; only treat it as our
+    // installer when the process really is `container` (or its helper).
+    let output = match Command::new("/bin/ps")
+        .args(["-p", &pid.to_string(), "-o", "comm="])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+    {
+        Ok(output) if output.status.success() => output,
+        _ => return false,
+    };
+    String::from_utf8_lossy(&output.stdout).contains("container")
+}
+
+/// Download Apple's recommended default kernel in a detached process.
+/// `container system start --enable-kernel-install` bundles the same download
+/// (hundreds of megabytes) and blocks until it finishes, which would freeze
+/// startup for minutes on a first run. Returns true when a new installer was
+/// spawned; false when the kernel already exists or an installer is running.
+pub(crate) fn start_kernel_install(home: &Path) -> Result<bool> {
+    if kernel_installed(home) {
+        return Ok(false);
+    }
+    let root = home.join(".kiln");
+    fs::create_dir_all(&root).with_context(|| format!("Could not create {}", root.display()))?;
+    let pid_file = root.join("kernel-install.pid");
+    if kernel_install_running(&pid_file) {
+        return Ok(false);
+    }
+    let log_path = root.join("kernel-install.log");
+    let log = fs::File::create(&log_path)
+        .with_context(|| format!("Could not create {}", log_path.display()))?;
+    let errors = log.try_clone()?;
+    let child = Command::new("/usr/local/bin/container")
+        .args(KERNEL_INSTALL_ARGS)
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(log))
+        .stderr(Stdio::from(errors))
+        .spawn()
+        .context("Could not start the Apple Container kernel installer")?;
+    fs::write(&pid_file, child.id().to_string())?;
+    Ok(true)
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -652,11 +723,7 @@ mod tests {
         assert!(build_command("x", "/tmp", Some("/definitely/missing/Dockerfile")).is_err());
     }
     use super::*;
-    use std::{
-        fs,
-        path::{Path, PathBuf},
-        time::{SystemTime, UNIX_EPOCH},
-    };
+    use std::time::{SystemTime, UNIX_EPOCH};
 
     fn temp_home(label: &str) -> PathBuf {
         let nanos = SystemTime::now()
@@ -1217,6 +1284,32 @@ mod tests {
         for key in CAPABILITY_FEATURES {
             assert_eq!(docker["features"][key]["available"], true, "{key}");
         }
+    }
+
+    #[test]
+    fn kernel_install_is_skipped_when_present() {
+        let dir = std::env::temp_dir().join(format!("kiln-kernel-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let kernel = super::kernel_path(&dir);
+        assert!(!super::kernel_installed(&dir));
+        std::fs::create_dir_all(kernel.parent().unwrap()).unwrap();
+        std::fs::write(&kernel, b"kernel").unwrap();
+        assert!(super::kernel_installed(&dir));
+        assert!(!super::start_kernel_install(&dir).unwrap());
+        assert_eq!(
+            super::KERNEL_INSTALL_ARGS,
+            ["system", "kernel", "set", "--recommended", "--force"]
+        );
+        assert!(!super::kernel_install_running(Path::new(
+            "/nonexistent/kiln-pid-file"
+        )));
+        let pid_file = dir.join("kernel-install.pid");
+        std::fs::write(&pid_file, "not-a-pid").unwrap();
+        assert!(!super::kernel_install_running(&pid_file));
+        // Even a live PID is not ours unless its command is `container`.
+        std::fs::write(&pid_file, std::process::id().to_string()).unwrap();
+        assert!(!super::kernel_install_running(&pid_file));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

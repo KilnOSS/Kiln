@@ -44,6 +44,12 @@ struct Workspace: View {
     /// actions and Compose use their own scoped progress instead so the rest of
     /// the window stays responsive.
     @State private var busy = false
+    /// True while the Apple runtime is being started automatically at launch
+    /// or after switching to the Apple provider.
+    @State private var startingRuntime = false
+    /// Set after `boot` succeeds so the loading state stays visible until the
+    /// post-boot listing arrives, avoiding a flash of the pre-boot error view.
+    @State private var awaitingBootReload = false
     /// Optimistic per-row overlays, keyed by `Item.key`.
     @State private var pending: [String: PendingAction] = [:]
     /// Keys with an engine call in flight. Prevents a duplicate destructive
@@ -251,6 +257,7 @@ struct Workspace: View {
                 onCleanShares: { act("Clean share cache", ["clean-shares"]) },
                 onK8sStart: { act("Kubernetes", ["k8s-start"]) },
                 onK8sStop: { act("Kubernetes", ["k8s-stop"]) },
+                starting: startingRuntime,
                 onStart: { act("Start", ["boot"]) },
                 onStop: { confirmStop = true }
             )
@@ -602,13 +609,46 @@ struct Workspace: View {
             await loadSection()
         }
         .task(id: runtime.rawValue) {
-            await loadCapabilities()
+            await prepareRuntime()
         }
         .onAppear {
             // Kubernetes pages are Docker-only; a restored selection must not
             // point at them when the Apple runtime is selected.
             if runtime == .apple && resource.isKubernetes { resource = .containers }
         }
+    }
+
+    private func prepareRuntime() async {
+        let provider = runtime
+        startingRuntime = provider == .apple
+        awaitingBootReload = false
+        await loadCapabilities()
+        guard provider == .apple, runtime == .apple else {
+            startingRuntime = false
+            return
+        }
+        await startAppleRuntimeIfNeeded()
+    }
+
+    /// Apple's apiserver can take tens of seconds to start, especially on the
+    /// first launch after boot. Start it automatically instead of stopping at
+    /// the "Start runtime" prompt; failures still fall through to the normal
+    /// error view with Retry and Start runtime.
+    private func startAppleRuntimeIfNeeded() async {
+        startingRuntime = true
+        let reply = await Reply.request(.apple, ["boot"], timeout: Reply.actionTimeout)
+        guard !Task.isCancelled, runtime == .apple else {
+            startingRuntime = false
+            awaitingBootReload = false
+            return
+        }
+        if reply.error == nil {
+            awaitingBootReload = true
+        } else {
+            startingRuntime = false
+        }
+        inventory.invalidate(.apple)
+        refresh = UUID()
     }
 
     private func loadCapabilities() async {
@@ -640,6 +680,10 @@ struct Workspace: View {
         }
         guard !Task.isCancelled else { return }
         snapshot = reply
+        if awaitingBootReload {
+            awaitingBootReload = false
+            startingRuntime = false
+        }
         if section == .containers, let items = reply.items {
             DomainsProxy.shared.update(containers: items)
         }
@@ -695,7 +739,9 @@ struct Workspace: View {
             selectedItem: commandSelectedRow?.item,
             selectedContainer: resource == .containers ? commandSelectedRow?.item : nil,
             sidebarVisible: sidebarVisible,
-            runtime: runtime
+            runtime: runtime,
+            runtimeRunning: ProviderStatus(runtime: runtime, reply: snapshot) == .connected,
+            startingRuntime: startingRuntime
         )
     }
 
@@ -875,6 +921,8 @@ struct Workspace: View {
             if let error = snapshot.error {
                 if resource == .machines {
                     MachineErrorView(error: error, onRetry: { reload() })
+                } else if runtime == .apple && startingRuntime {
+                    LoadingView(resource: resource, reduceMotion: reduceMotion)
                 } else {
                     RuntimeErrorView(
                         runtime: runtime,
@@ -1817,7 +1865,7 @@ struct Workspace: View {
             // image transfers, builds and pruning can be slow; ordinary verbs
             // keep the short budget.
             let slowVerbs = [
-                "pull", "push", "image-save", "image-load", "build", "commit",
+                "boot", "pull", "push", "image-save", "image-load", "build", "commit",
                 "container-export", "container-import", "volume-export", "volume-import",
                 "trim", "prune", "prune-resource", "prune-build-cache", "clean-shares",
             ]

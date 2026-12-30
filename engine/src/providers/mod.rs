@@ -586,4 +586,78 @@ mod tests {
             ["ls", "-a"]
         );
     }
+
+    #[test]
+    fn quoted_words_are_single_posix_shell_words() {
+        fn quoted(s: &str) -> String {
+            let mut out = String::new();
+            push_quoted(&mut out, s);
+            out
+        }
+        assert_eq!(quoted(""), "''");
+        assert_eq!(quoted("plain"), "'plain'");
+        assert_eq!(quoted("a'b"), "'a'\"'\"'b'");
+        assert_eq!(quoted("a'''b"), "'a'\"'\"''\"'\"''\"'\"'b'");
+        // Special characters stay literal inside single quotes.
+        let tricky = "a b $HOME `id` \\ \n é";
+        assert_eq!(quoted(tricky), format!("'{tricky}'"));
+
+        // Round-trip through a real shell: one word survives intact and none
+        // of the embedded syntax can execute or split it.
+        for value in ["", "plain", "it's", "a b", "$HOME", "`id`", "x\ny", "é'"] {
+            let word = quoted(value);
+            let program = format!("set -- {word}; printf '%s\\n%s' \"$#\" \"$1\"");
+            let output = Command::new("/bin/sh")
+                .args(["-c", &program])
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{value:?}");
+            let stdout = String::from_utf8(output.stdout).unwrap();
+            let (count, roundtrip) = stdout.split_once('\n').unwrap();
+            assert_eq!(count, "1", "{value:?}");
+            assert_eq!(roundtrip, value, "{value:?}");
+        }
+    }
+
+    #[test]
+    fn interactive_command_length_boundary_and_validation() {
+        let longest = "a".repeat(8 * 1024);
+        let ok = interactive_command(false, "web", Some(&longest)).unwrap();
+        let args = ok
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        assert_eq!(args.len(), 6);
+        assert_eq!(args[5].len(), 8 * 1024);
+        assert!(interactive_command(false, "web", Some(&format!("{longest}a"))).is_err());
+        assert!(interactive_command(false, "web", Some("\t\n")).is_err());
+        assert!(interactive_command(false, "web", Some("ok\0")).is_err());
+    }
+
+    #[test]
+    fn error_codes_prioritize_prefixes_and_specific_causes() {
+        for (message, code) in [
+            ("NOT-RUNNING: Start the Docker VM first", "not-running"),
+            ("TIMEOUT: node did not become Ready", "timeout"),
+            ("Unauthorized: bad kubeconfig", "unauthorized"),
+            ("unsupported: feature missing", "unsupported"),
+            ("not-running:", "not-running"),
+            ("not-running : no space before colon", "runtime"),
+            ("conflicting: not a prefix", "runtime"),
+            (
+                "Job timed out while waiting for an invalid image to pull",
+                "timeout",
+            ),
+            ("Error pulling image: connection reset", "pull-failed"),
+            ("failed to resolve reference \"x\"", "pull-failed"),
+            ("no such volume: data", "not-found"),
+            ("unknown container: ignored", "not-found"),
+            ("volume has dependent container", "in-use"),
+            ("container is running; invalid state", "running"),
+            ("unsupported feature without a prefix", "invalid"),
+            ("mystery failure", "runtime"),
+        ] {
+            assert_eq!(error_code(message), code, "{message}");
+        }
+    }
 }

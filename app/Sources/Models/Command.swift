@@ -103,6 +103,7 @@ enum UnavailableReason: Hashable {
     case checkingForUpdates
     case noWorkspace
     case alreadyActive
+    case runtimeNotRunning
     case sheetPresented
 
     var explanation: String {
@@ -124,6 +125,7 @@ enum UnavailableReason: Hashable {
         case .checkingForUpdates: "An update check is already running."
         case .noWorkspace: "The workspace window is not focused."
         case .alreadyActive: "Already active."
+        case .runtimeNotRunning: "Start the runtime first."
         case .sheetPresented: "Finish or close the current sheet first."
         }
     }
@@ -470,7 +472,11 @@ enum CommandCatalog {
             symbol: "power",
             impact: .none,
             surfaces: [.menu, .palette, .library],
-            availability: idle,
+            availability: { context in
+                if context.busy { return .unavailable(.busy) }
+                if context.hasSnapshot { return .unavailable(.alreadyActive) }
+                return .available
+            },
             action: { _, _ in .startRuntime }
         ),
         CommandDescriptor(
@@ -483,7 +489,11 @@ enum CommandCatalog {
             symbol: "poweroff",
             impact: .destructive,
             surfaces: [.menu, .palette, .library],
-            availability: idle,
+            availability: { context in
+                if context.busy { return .unavailable(.busy) }
+                if !context.hasSnapshot { return .unavailable(.runtimeNotRunning) }
+                return .available
+            },
             action: { _, _ in .confirmStopRuntime }
         ),
         CommandDescriptor(

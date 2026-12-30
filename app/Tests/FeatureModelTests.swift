@@ -1,4 +1,5 @@
 import Foundation
+import SwiftUI
 
 /// Deterministic tests for state and configuration logic surfaced by Settings,
 /// Checkpoint and Kubernetes views. No app window or runtime is required.
@@ -16,6 +17,12 @@ struct FeatureModelTests {
         containerOperationsAndPauseState()
         try runtimeCapabilitiesExplainAppleCommandGaps()
         logFrameParserMatchesDecoderSemantics()
+        commandCatalogIntegrityAndShortcuts()
+        commandAvailabilityGatesByRuntimeContext()
+        commandActionsMapToIntents()
+        commandAlternateTitlesAndSurfaces()
+        commandSearchNormalizesRanksAndFilters()
+        commandPortCommandsArePerSubject()
         print("Feature model tests passed")
     }
 
@@ -469,5 +476,1163 @@ struct FeatureModelTests {
             ContainerBatchAction.problem("delete", selectedCount: 2, runningCount: 1) == nil,
             "confirmed batch removal can include both running and stopped containers"
         )
+    }
+
+    // MARK: - Command catalog, commands and search
+
+    static func commandContext(
+        runtime: Runtime = .docker,
+        page: Resource = .containers,
+        busy: Bool = false,
+        checkingForUpdates: Bool = false,
+        hasSnapshot: Bool = true,
+        sidebarVisible: Bool = true,
+        subject: CommandSubject? = nil,
+        selectedContainerCount: Int = 1,
+        blockingSheetPresented: Bool = false,
+        paletteVisible: Bool = false,
+        capabilities: RuntimeCapabilities = .unknown
+    ) -> CommandContext {
+        CommandContext(
+            runtime: runtime,
+            page: page,
+            busy: busy,
+            checkingForUpdates: checkingForUpdates,
+            hasSnapshot: hasSnapshot,
+            sidebarVisible: sidebarVisible,
+            subject: subject,
+            selectedContainerCount: selectedContainerCount,
+            blockingSheetPresented: blockingSheetPresented,
+            paletteVisible: paletteVisible,
+            capabilities: capabilities
+        )
+    }
+
+    static func commandSubject(
+        resource: Resource = .containers,
+        name: String = "web",
+        key: String = "cid",
+        running: Bool = true,
+        paused: Bool = false,
+        ports: [UInt16] = []
+    ) -> CommandSubject {
+        let state = paused ? "paused" : (running ? "running" : "stopped")
+        let item = Item(key: key, name: name, source: "alpine", state: state)
+        let links = ports.map { port in
+            PortLink(port: port, url: URL(string: "http://127.0.0.1:\(port)")!)
+        }
+        return CommandSubject(
+            item,
+            resource: resource,
+            running: running,
+            paused: paused,
+            ports: links
+        )
+    }
+
+    static func commandAvailability(
+        _ id: CommandID,
+        in context: CommandContext
+    ) -> CommandAvailability {
+        guard let descriptor = CommandCatalog.descriptor(id) else {
+            preconditionFailure("missing descriptor for \(id)")
+        }
+        return descriptor.availability(context)
+    }
+
+    static func isUnsupported(
+        _ reason: UnavailableReason?,
+        _ expected: String
+    ) -> Bool {
+        if case .unsupported(let actual)? = reason {
+            return actual == expected
+        }
+        return false
+    }
+
+    static func describe(_ intent: CommandIntent) -> String {
+        switch intent {
+        case .none: return "none"
+        case .reload: return "reload"
+        case .selectPage(let page): return "selectPage:\(page.rawValue)"
+        case .setRuntime(let runtime): return "setRuntime:\(runtime.rawValue)"
+        case .toggleSidebar: return "toggleSidebar"
+        case .showPalette: return "showPalette"
+        case .newItem: return "newItem"
+        case .openRunSheet(let reference): return "openRunSheet:\(reference)"
+        case .openCreateSheet(let resource):
+            return "openCreateSheet:\(resource.rawValue)"
+        case .openCompose: return "openCompose"
+        case .openConsole(let item): return "openConsole:\(item.key)"
+        case .openLogs(let item): return "openLogs:\(item.key)"
+        case .liveStats(let item): return "liveStats:\(item.key)"
+        case .openRenameSheet(let item): return "openRenameSheet:\(item.key)"
+        case .openLimitsSheet(let item): return "openLimitsSheet:\(item.key)"
+        case .openCommitSheet(let item): return "openCommitSheet:\(item.key)"
+        case .openStopTimeoutSheet(let item):
+            return "openStopTimeoutSheet:\(item.key)"
+        case .openKillSheet(let item): return "openKillSheet:\(item.key)"
+        case .openTagSheet(let item): return "openTagSheet:\(item.key)"
+        case .openPushSheet(let item): return "openPushSheet:\(item.key)"
+        case .openNetworkAttach(let item, let connect):
+            return "openNetworkAttach:\(item.key):\(connect)"
+        case .openRegistryLogin: return "openRegistryLogin"
+        case .openRegistryLogout: return "openRegistryLogout"
+        case .copy(let text): return "copy:\(text)"
+        case .open(let url): return "open:\(url.absoluteString)"
+        case .checkForUpdates: return "checkForUpdates"
+        case .storage: return "storage"
+        case .startRuntime: return "startRuntime"
+        case .resourceUsage: return "resourceUsage"
+        case .confirmStopRuntime: return "confirmStopRuntime"
+        case .confirmRemoval(let request):
+            return "confirmRemoval:\(request.kind):\(request.item.key)"
+        case .batchAction(let verb): return "batchAction:\(verb)"
+        case .engine(let caption, let arguments):
+            return "engine:\(caption):\(arguments.joined(separator: ","))"
+        }
+    }
+
+    static func invoke(
+        _ id: CommandID,
+        subject: CommandSubject? = nil,
+        context: CommandContext = commandContext()
+    ) -> String {
+        guard let descriptor = CommandCatalog.descriptor(id) else {
+            preconditionFailure("missing descriptor for \(id)")
+        }
+        let invocation = CommandInvocation(id: id, subject: subject)
+        return describe(descriptor.action(invocation, context.focusing(subject)))
+    }
+
+    static func commandCatalogIntegrityAndShortcuts() {
+        let all = CommandCatalog.all
+        check(all.count == 49, "catalog size is stable: \(all.count)")
+        check(Set(all.map(\.id)).count == all.count, "command ids are unique")
+        for descriptor in all {
+            check(!descriptor.title.isEmpty, "title present for \(descriptor.id)")
+            check(!descriptor.subtitle.isEmpty, "subtitle present for \(descriptor.id)")
+            check(!descriptor.keywords.isEmpty, "keywords present for \(descriptor.id)")
+            check(!descriptor.symbol.isEmpty, "symbol present for \(descriptor.id)")
+            check(
+                descriptor.normalizedTitle == CommandSearch.normalize(descriptor.title),
+                "normalized title is precomputed for \(descriptor.id)"
+            )
+            check(
+                descriptor.normalizedSubtitle == CommandSearch.normalize(descriptor.subtitle),
+                "normalized subtitle is precomputed for \(descriptor.id)"
+            )
+            check(
+                CommandCatalog.descriptor(descriptor.id)?.id == descriptor.id,
+                "descriptor lookup round-trips for \(descriptor.id)"
+            )
+            if descriptor.impact == .destructive {
+                check(
+                    descriptor.menuRole == .destructive,
+                    "destructive commands use the destructive menu role"
+                )
+            } else {
+                check(descriptor.menuRole == nil, "default menu role is nil")
+            }
+        }
+        let destructive: Set<CommandID> = [.stopRuntime, .killItem, .removeItem, .batchDelete]
+        check(
+            Set(all.filter { $0.impact == .destructive }.map(\.id)) == destructive,
+            "only the confirmed destructive commands are marked destructive"
+        )
+
+        let shortcuts = all.compactMap(\.shortcut)
+        let shortcutKeys = Set(shortcuts.map { "\($0.key)|\($0.modifiers.rawValue)" })
+        check(shortcutKeys.count == shortcuts.count, "command shortcuts are unique")
+
+        let refresh = CommandShortcut(key: "r", modifiers: .command)
+        check(refresh.glyphs == "⌘R", "command glyph")
+        check(refresh.spoken == "Command R", "spoken shortcut")
+        check(refresh.keyEquivalent == KeyEquivalent("r"), "key equivalent")
+        check(refresh.keyboardShortcut.modifiers == .command, "keyboard shortcut modifiers")
+
+        let full = CommandShortcut(
+            key: "x",
+            modifiers: [.control, .option, .shift, .command]
+        )
+        check(full.glyphs == "⌃⌥⇧⌘X", "modifier glyph order")
+        check(
+            full.spoken == "Control Option Shift Command X",
+            "spoken modifier order"
+        )
+        let delete = CommandShortcut(key: "\u{8}", modifiers: .command)
+        check(delete.glyphs == "⌘⌫", "delete glyph")
+        check(delete.spoken == "Command Delete", "spoken delete")
+
+        let refreshDescriptor = CommandCatalog.descriptor(.refresh)!
+        check(refreshDescriptor.helpText(.available) == "Refresh (⌘R)", "shortcut help")
+        check(
+            refreshDescriptor.helpText(.unavailable(.busy))
+                == "Refresh unavailable. Another action is running.",
+            "unavailable help explains the reason"
+        )
+        let startDescriptor = CommandCatalog.descriptor(.startItem)!
+        check(startDescriptor.helpText(.available) == "Start", "plain help without shortcut")
+        check(
+            UnavailableReason.unsupported("Missing subcommand").explanation
+                == "Missing subcommand",
+            "capability reason is surfaced"
+        )
+        check(
+            UnavailableReason.requiresDocker.explanation
+                == "Switch to the Kiln Docker VM.",
+            "Docker requirement explanation"
+        )
+        check(
+            UnavailableReason.sheetPresented.explanation
+                == "Finish or close the current sheet first.",
+            "sheet explanation"
+        )
+        check(
+            UnavailableReason.runtimeNotRunning.explanation
+                == "Start the runtime first.",
+            "runtime state explanation"
+        )
+
+        check(
+            CommandCategory.allCases.map(\.title)
+                == ["Runtime", "Navigation", "Selection", "Creation", "Updates"],
+            "category titles and order"
+        )
+        for (index, category) in CommandCategory.allCases.enumerated() {
+            check(category.index == index, "category index matches declaration order")
+        }
+    }
+
+    static func commandAvailabilityGatesByRuntimeContext() {
+        let running = commandSubject(running: true)
+        let stopped = commandSubject(running: false)
+        let paused = commandSubject(running: false, paused: true)
+        let image = commandSubject(resource: .images, key: "img", running: true)
+        let volume = commandSubject(resource: .volumes, key: "vol", running: true)
+        let network = commandSubject(resource: .networks, key: "net", running: true)
+        let pod = commandSubject(resource: .pods, key: "pod", running: true)
+
+        // Idle commands take only busy into account.
+        check(commandAvailability(.refresh, in: commandContext()) == .available,
+              "refresh is available")
+        check(
+            commandAvailability(.refresh, in: commandContext(busy: true))
+                == .unavailable(.busy),
+            "busy gates idle commands"
+        )
+        check(
+            commandAvailability(
+                .checkForUpdates,
+                in: commandContext(busy: true, checkingForUpdates: true)
+            ) == .unavailable(.checkingForUpdates),
+            "update check state takes precedence over busy"
+        )
+
+        // Only one runtime power action applies at a time.
+        check(
+            commandAvailability(.startRuntime, in: commandContext(hasSnapshot: true))
+                == .unavailable(.alreadyActive),
+            "start runtime is unavailable while connected"
+        )
+        check(
+            commandAvailability(.startRuntime, in: commandContext(hasSnapshot: false))
+                == .available,
+            "start runtime is available when stopped"
+        )
+        check(
+            commandAvailability(.stopRuntime, in: commandContext(hasSnapshot: false))
+                == .unavailable(.runtimeNotRunning),
+            "stop runtime requires a running runtime"
+        )
+        check(
+            commandAvailability(.stopRuntime, in: commandContext(hasSnapshot: true))
+                == .available,
+            "stop runtime is available while connected"
+        )
+        check(
+            commandAvailability(.stopRuntime, in: commandContext(busy: true, hasSnapshot: true))
+                == .unavailable(.busy),
+            "busy takes precedence over runtime state"
+        )
+
+        check(commandAvailability(.openCompose, in: commandContext()) == .available,
+              "compose requires Docker")
+        check(
+            commandAvailability(.openCompose, in: commandContext(runtime: .apple))
+                == .unavailable(.requiresDocker),
+            "compose explains the Docker requirement on Apple"
+        )
+        check(
+            commandAvailability(
+                .openCompose,
+                in: commandContext(runtime: .apple, busy: true)
+            ) == .unavailable(.busy),
+            "busy precedes runtime requirement"
+        )
+        check(
+            commandAvailability(
+                .useAppleRuntime,
+                in: commandContext(runtime: .apple)
+            ) == .unavailable(.alreadyActive),
+            "Apple runtime switch is disabled when already active"
+        )
+        check(commandAvailability(.useAppleRuntime, in: commandContext()) == .available,
+              "Apple runtime switch is available from Docker")
+        check(
+            commandAvailability(
+                .useDockerRuntime,
+                in: commandContext(runtime: .docker)
+            ) == .unavailable(.alreadyActive),
+            "Docker runtime switch is disabled when already active"
+        )
+
+        // Page navigation and Kubernetes capability gating.
+        check(
+            commandAvailability(.page(.containers), in: commandContext())
+                == .unavailable(.alreadyActive),
+            "current page is already active"
+        )
+        check(commandAvailability(.page(.images), in: commandContext()) == .available,
+              "other pages are available")
+        check(commandAvailability(.page(.pods), in: commandContext()) == .available,
+              "Docker exposes Kubernetes pages")
+        let kubernetesApple = commandAvailability(
+            .page(.pods),
+            in: commandContext(runtime: .apple)
+        )
+        check(
+            kubernetesApple == .unavailable(.unsupported(RuntimeFeature.kubernetes.fallbackReason)),
+            "Apple gates the Kubernetes page with its capability reason"
+        )
+        let supported = RuntimeCapabilities(
+            runtime: "apple",
+            cliVersion: "1.8.0",
+            features: ["kubernetes": FeatureCapability(available: true, reason: nil)]
+        )
+        check(
+            commandAvailability(
+                .page(.services),
+                in: commandContext(runtime: .apple, capabilities: supported)
+            ) == .available,
+            "reported capability unlocks the page"
+        )
+        check(
+            commandAvailability(.page(.images), in: commandContext(busy: true))
+                == .unavailable(.busy),
+            "page navigation is gated by busy"
+        )
+
+        // Palette and sheet gating.
+        check(commandAvailability(.openPalette, in: commandContext()) == .available,
+              "palette can open")
+        check(
+            commandAvailability(
+                .openPalette,
+                in: commandContext(paletteVisible: true)
+            ) == .unavailable(.alreadyActive),
+            "palette cannot open twice"
+        )
+        check(
+            commandAvailability(
+                .openPalette,
+                in: commandContext(blockingSheetPresented: true)
+            ) == .unavailable(.sheetPresented),
+            "blocking sheet prevents another sheet"
+        )
+        check(
+            commandAvailability(
+                .openPalette,
+                in: commandContext(blockingSheetPresented: true, paletteVisible: true)
+            ) == .unavailable(.alreadyActive),
+            "palette visibility is checked before sheets"
+        )
+        check(
+            commandAvailability(
+                .resourceUsage,
+                in: commandContext(page: .images)
+            ) == .unavailable(.notAContainer),
+            "usage is only on the container page"
+        )
+        check(
+            commandAvailability(
+                .resourceUsage,
+                in: commandContext(hasSnapshot: false)
+            ) == .unavailable(.noSnapshot),
+            "usage requires a snapshot"
+        )
+        check(commandAvailability(.newItem, in: commandContext()) == .available,
+              "new item is available")
+        check(
+            commandAvailability(
+                .newItem,
+                in: commandContext(blockingSheetPresented: true)
+            ) == .unavailable(.sheetPresented),
+            "new item is blocked by a presented sheet"
+        )
+        check(
+            commandAvailability(.newItem, in: commandContext(busy: true))
+                == .unavailable(.busy),
+            "new item is blocked while busy"
+        )
+
+        // Container lifecycle availability.
+        check(
+            commandAvailability(.startItem, in: commandContext(subject: stopped))
+                == .available,
+            "start requires a stopped container"
+        )
+        check(
+            commandAvailability(.startItem, in: commandContext(subject: running))
+                == .unavailable(.containerAlreadyRunning),
+            "start rejects a running container"
+        )
+        check(
+            commandAvailability(.startItem, in: commandContext(subject: paused))
+                == .unavailable(.containerPaused),
+            "start rejects a paused container"
+        )
+        check(
+            commandAvailability(.startItem, in: commandContext(subject: image))
+                == .unavailable(.notAContainer),
+            "start rejects non-containers"
+        )
+        check(
+            commandAvailability(.startItem, in: commandContext())
+                == .unavailable(.noSelection),
+            "start requires a selection"
+        )
+        check(
+            commandAvailability(.stopItem, in: commandContext(subject: running))
+                == .available,
+            "stop requires a running container"
+        )
+        check(
+            commandAvailability(.stopItem, in: commandContext(subject: stopped))
+                == .unavailable(.containerNotRunning),
+            "stop rejects a stopped container"
+        )
+        check(
+            commandAvailability(.stopItem, in: commandContext(subject: paused))
+                == .unavailable(.containerNotRunning),
+            "stop rejects a paused container"
+        )
+        check(
+            commandAvailability(.stopItem, in: commandContext(subject: image))
+                == .unavailable(.notAContainer),
+            "stop rejects non-containers before lifecycle state"
+        )
+        for id in [CommandID.restartItem, .stopWithTimeout, .killItem, .openShell, .liveStats] {
+            check(
+                commandAvailability(id, in: commandContext(subject: running))
+                    == .available,
+                "running-container action available: \(id)"
+            )
+            check(
+                commandAvailability(id, in: commandContext(subject: stopped))
+                    == .unavailable(.containerNotRunning),
+                "running-container action requires running: \(id)"
+            )
+            check(
+                commandAvailability(id, in: commandContext(subject: paused))
+                    == .unavailable(.containerNotRunning),
+                "running-container action rejects paused: \(id)"
+            )
+            check(
+                commandAvailability(id, in: commandContext(busy: true, subject: running))
+                    == .unavailable(.busy),
+                "running-container action is busy gated: \(id)"
+            )
+        }
+
+        check(
+            commandAvailability(.commitItem, in: commandContext(subject: stopped))
+                == .available,
+            "commit accepts stopped containers"
+        )
+        check(
+            commandAvailability(.commitItem, in: commandContext(subject: image))
+                == .unavailable(.notAContainer),
+            "commit rejects non-containers"
+        )
+        check(
+            commandAvailability(.commitItem, in: commandContext())
+                == .unavailable(.noSelection),
+            "commit requires a selection"
+        )
+        for id in [CommandID.showLogs, .copyID, .openPrimary] {
+            check(
+                commandAvailability(id, in: commandContext(subject: volume)) == .available,
+                "subject action works for any resource: \(id)"
+            )
+            check(
+                commandAvailability(id, in: commandContext()) == .unavailable(.noSelection),
+                "subject action requires a selection: \(id)"
+            )
+        }
+        check(
+            commandAvailability(.showLogs, in: commandContext(busy: true, subject: running))
+                == .unavailable(.busy),
+            "logs respect busy"
+        )
+        check(
+            commandAvailability(.inspectItem, in: commandContext(subject: volume))
+                == .available,
+            "volumes are inspectable"
+        )
+        check(
+            commandAvailability(.inspectItem, in: commandContext(subject: pod))
+                == .unavailable(.notInspectable),
+            "pods are not inspectable"
+        )
+        check(
+            commandAvailability(.inspectItem, in: commandContext(busy: true, subject: running))
+                == .unavailable(.busy),
+            "inspect respects busy"
+        )
+        for id in [CommandID.tagImage, .pushImage] {
+            check(
+                commandAvailability(id, in: commandContext(subject: image)) == .available,
+                "image action available: \(id)"
+            )
+            check(
+                commandAvailability(id, in: commandContext(subject: running))
+                    == .unavailable(.notAnImage),
+                "image action rejects non-images: \(id)"
+            )
+            check(
+                commandAvailability(id, in: commandContext()) == .unavailable(.noSelection),
+                "image action requires a selection: \(id)"
+            )
+        }
+
+        check(commandAvailability(.removeItem, in: commandContext(subject: volume)) == .available,
+              "remove works for any selected resource")
+        check(
+            commandAvailability(.removeItem, in: commandContext(busy: true, subject: volume))
+                == .unavailable(.busy),
+            "remove respects busy"
+        )
+        check(
+            commandAvailability(
+                .removeItem,
+                in: commandContext(subject: volume, blockingSheetPresented: true)
+            ) == .unavailable(.sheetPresented),
+            "remove is blocked by a presented sheet"
+        )
+        check(
+            commandAvailability(
+                .removeItem,
+                in: commandContext(busy: true, blockingSheetPresented: true)
+            ) == .unavailable(.busy),
+            "remove checks busy before sheet state"
+        )
+        check(commandAvailability(.removeItem, in: commandContext()) == .unavailable(.noSelection),
+              "remove requires a selection")
+
+        let imagePage = commandContext(page: .images, subject: image)
+        check(
+            commandAvailability(.runImage, in: imagePage) == .available,
+            "run image is available on the images page"
+        )
+        check(
+            commandAvailability(
+                .runImage,
+                in: commandContext(page: .containers, subject: image)
+            ) == .unavailable(.notAnImage),
+            "run image requires the images page"
+        )
+        check(
+            commandAvailability(
+                .runImage,
+                in: commandContext(page: .images)
+            ) == .unavailable(.noSelection),
+            "run image requires an image selection"
+        )
+        check(
+            commandAvailability(
+                .runImage,
+                in: commandContext(page: .images, busy: true, subject: image)
+            ) == .unavailable(.busy),
+            "run image respects busy"
+        )
+
+        // Apple capability gating for pause, rename, limits and networks.
+        for id in [CommandID.pauseItem, .unpauseItem] {
+            let reason = id == .pauseItem
+                ? RuntimeFeature.pause.fallbackReason
+                : RuntimeFeature.unpause.fallbackReason
+            let result = commandAvailability(
+                id,
+                in: commandContext(runtime: .apple, subject: running)
+            )
+            if case .unavailable(let reasonValue) = result {
+                check(isUnsupported(reasonValue, reason), "Apple pause gap reason: \(id)")
+            } else {
+                check(false, "Apple pause gap should be unavailable: \(id)")
+            }
+            check(
+                commandAvailability(
+                    id,
+                    in: commandContext(runtime: .apple, busy: true, subject: running)
+                ) == .unavailable(.busy),
+                "busy precedes the Apple capability gap: \(id)"
+            )
+        }
+        check(
+            commandAvailability(.pauseItem, in: commandContext(subject: running))
+                == .available,
+            "Docker pause is available on a running container"
+        )
+        check(
+            commandAvailability(.pauseItem, in: commandContext(subject: paused))
+                == .unavailable(.containerAlreadyPaused),
+            "pause rejects an already paused container"
+        )
+        check(
+            commandAvailability(.pauseItem, in: commandContext(subject: stopped))
+                == .unavailable(.containerNotRunning),
+            "pause requires a running container"
+        )
+        check(
+            commandAvailability(.unpauseItem, in: commandContext(subject: paused))
+                == .available,
+            "unpause requires a paused container"
+        )
+        check(
+            commandAvailability(.unpauseItem, in: commandContext(subject: running))
+                == .unavailable(.containerNotPaused),
+            "unpause rejects a running container"
+        )
+
+        for id in [CommandID.renameItem, .editLimits] {
+            let feature: RuntimeFeature = id == .renameItem ? .rename : .updateLimits
+            let apple = commandAvailability(
+                id,
+                in: commandContext(runtime: .apple, subject: running)
+            )
+            if case .unavailable(let reason) = apple {
+                check(
+                    isUnsupported(reason, feature.fallbackReason),
+                    "Apple feature gap reason: \(id)"
+                )
+            } else {
+                check(false, "Apple feature gap should be unavailable: \(id)")
+            }
+            check(
+                commandAvailability(id, in: commandContext(subject: paused)) == .available,
+                "Docker feature accepts paused containers: \(id)"
+            )
+            check(
+                commandAvailability(id, in: commandContext(subject: image))
+                    == .unavailable(.notAContainer),
+                "Docker feature requires a container: \(id)"
+            )
+            check(
+                commandAvailability(id, in: commandContext()) == .unavailable(.noSelection),
+                "Docker feature requires a selection: \(id)"
+            )
+            check(
+                commandAvailability(id, in: commandContext(busy: true, subject: running))
+                    == .unavailable(.busy),
+                "Docker feature respects busy: \(id)"
+            )
+        }
+
+        for id in [CommandID.connectNetwork, .disconnectNetwork] {
+            let feature: RuntimeFeature = id == .connectNetwork
+                ? .networkConnect
+                : .networkDisconnect
+            check(
+                commandAvailability(id, in: commandContext(subject: network)) == .available,
+                "network action available on a network: \(id)"
+            )
+            check(
+                commandAvailability(id, in: commandContext(subject: running))
+                    == .unavailable(.notANetwork),
+                "network action rejects non-networks: \(id)"
+            )
+            check(
+                commandAvailability(id, in: commandContext()) == .unavailable(.noSelection),
+                "network action requires a selection: \(id)"
+            )
+            let apple = commandAvailability(
+                id,
+                in: commandContext(runtime: .apple, subject: network)
+            )
+            if case .unavailable(let reason) = apple {
+                check(
+                    isUnsupported(reason, feature.fallbackReason),
+                    "Apple network gap reason: \(id)"
+                )
+            } else {
+                check(false, "Apple network gap should be unavailable: \(id)")
+            }
+            check(
+                commandAvailability(
+                    id,
+                    in: commandContext(runtime: .apple, busy: true, subject: network)
+                ) == .unavailable(.busy),
+                "busy precedes the Apple network gap: \(id)"
+            )
+        }
+
+        let customApple = RuntimeCapabilities(
+            runtime: "apple",
+            cliVersion: "1.8.0",
+            features: [
+                "rename": FeatureCapability(available: false, reason: "Missing rename subcommand"),
+                "pause": FeatureCapability(available: false, reason: ""),
+                "unpause": FeatureCapability(available: true, reason: nil),
+                "updateLimits": FeatureCapability(available: true, reason: "ignored"),
+            ]
+        )
+        let appleContext = commandContext(
+            runtime: .apple,
+            subject: commandSubject(running: false, paused: true),
+            capabilities: customApple
+        )
+        if case .unavailable(let renameReason) = commandAvailability(.renameItem, in: appleContext) {
+            check(
+                isUnsupported(renameReason, "Missing rename subcommand"),
+                "engine-provided reason overrides the fallback"
+            )
+        } else {
+            check(false, "custom Apple rename gap should be unavailable")
+        }
+        if case .unavailable(let pauseReason) = commandAvailability(.pauseItem, in: appleContext) {
+            check(
+                isUnsupported(pauseReason, RuntimeFeature.pause.fallbackReason),
+                "an empty capability reason falls back to the documented gap"
+            )
+        } else {
+            check(false, "empty Apple pause reason should still be unavailable")
+        }
+        check(
+            commandAvailability(.unpauseItem, in: appleContext) == .available,
+            "an explicitly available Apple capability unlocks the command"
+        )
+        check(
+            commandAvailability(.editLimits, in: appleContext) == .available,
+            "an available reason string does not block the command"
+        )
+
+        // Batch descriptors.
+        for id in [CommandID.batchStart, .batchStop, .batchRestart, .batchDelete] {
+            check(
+                commandAvailability(
+                    id,
+                    in: commandContext(page: .containers, selectedContainerCount: 2)
+                ) == .available,
+                "batch action requires a multi-container selection: \(id)"
+            )
+            check(
+                commandAvailability(
+                    id,
+                    in: commandContext(page: .containers, selectedContainerCount: 1)
+                ) == .unavailable(.noSelection),
+                "batch action rejects a single selection: \(id)"
+            )
+            check(
+                commandAvailability(
+                    id,
+                    in: commandContext(page: .images, selectedContainerCount: 2)
+                ) == .unavailable(.noSelection),
+                "batch action requires the container page: \(id)"
+            )
+            check(
+                commandAvailability(
+                    id,
+                    in: commandContext(
+                        page: .containers,
+                        busy: true,
+                        selectedContainerCount: 2
+                    )
+                ) == .unavailable(.busy),
+                "batch action respects busy: \(id)"
+            )
+        }
+    }
+
+    static func commandActionsMapToIntents() {
+        let base = commandContext()
+        let running = commandSubject(name: "web", key: "cid", running: true)
+        let stopped = commandSubject(name: "web", key: "cid", running: false)
+        let image = commandSubject(
+            resource: .images,
+            name: "alpine:3.20",
+            key: "sha256:abc",
+            running: false
+        )
+        let volume = commandSubject(
+            resource: .volumes,
+            name: "data",
+            key: "vol",
+            running: false
+        )
+        let pod = commandSubject(resource: .pods, name: "pod-1", key: "pod", running: true)
+
+        check(invoke(.refresh) == "reload", "refresh reloads")
+        check(invoke(.storage) == "storage", "storage opens usage")
+        check(invoke(.startRuntime) == "startRuntime", "start runtime")
+        check(invoke(.stopRuntime) == "confirmStopRuntime", "stop runtime asks confirmation")
+        check(invoke(.resourceUsage) == "resourceUsage", "resource usage")
+        check(invoke(.checkForUpdates) == "checkForUpdates", "update check")
+        check(invoke(.openCompose) == "openCompose", "compose sheet")
+        check(invoke(.registryLogin) == "openRegistryLogin", "registry login")
+        check(invoke(.registryLogout) == "openRegistryLogout", "registry logout")
+        check(invoke(.useAppleRuntime) == "setRuntime:apple", "switch to Apple")
+        check(invoke(.useDockerRuntime) == "setRuntime:docker", "switch to Docker")
+        check(invoke(.page(.volumes)) == "selectPage:volumes", "navigate to a page")
+        check(invoke(.toggleSidebar) == "toggleSidebar", "toggle sidebar")
+        check(invoke(.openPalette) == "showPalette", "open palette")
+        check(invoke(.newItem) == "newItem", "new item sheet")
+        check(invoke(.createNetwork) == "openCreateSheet:networks", "create network")
+        check(invoke(.createVolume) == "openCreateSheet:volumes", "create volume")
+
+        check(
+            invoke(.runImage, subject: image, context: commandContext(runtime: .apple))
+                == "openRunSheet:alpine:3.20",
+            "Apple runs images by name"
+        )
+        check(
+            invoke(.runImage, subject: image, context: commandContext(runtime: .docker))
+                == "openRunSheet:sha256:abc",
+            "Docker runs images by id"
+        )
+        check(
+            invoke(.runImage, subject: nil, context: commandContext(page: .images)) == "none",
+            "run image without a subject is a no-op"
+        )
+
+        check(invoke(.startItem, subject: stopped) == "engine:web:start,cid",
+              "start runs the engine verb")
+        check(invoke(.stopItem, subject: running) == "engine:web:stop,cid",
+              "stop runs the engine verb")
+        check(invoke(.restartItem, subject: running) == "engine:web:restart,cid",
+              "restart runs the engine verb")
+        check(invoke(.pauseItem, subject: running) == "engine:web:pause,cid",
+              "pause runs the engine verb")
+        check(invoke(.unpauseItem, subject: running) == "engine:web:unpause,cid",
+              "unpause runs the engine verb")
+        check(invoke(.stopWithTimeout, subject: running) == "openStopTimeoutSheet:cid",
+              "stop timeout opens its sheet")
+        check(invoke(.killItem, subject: running) == "openKillSheet:cid", "kill opens its sheet")
+        check(invoke(.renameItem, subject: running) == "openRenameSheet:cid",
+              "rename opens its sheet")
+        check(invoke(.editLimits, subject: running) == "openLimitsSheet:cid",
+              "limits opens its sheet")
+        check(invoke(.commitItem, subject: running) == "openCommitSheet:cid",
+              "commit opens its sheet")
+        check(
+            invoke(.connectNetwork, subject: running) == "openNetworkAttach:cid:true",
+            "connect network opens attach sheet in connect mode"
+        )
+        check(
+            invoke(.disconnectNetwork, subject: running) == "openNetworkAttach:cid:false",
+            "disconnect network opens attach sheet in detach mode"
+        )
+        check(invoke(.openShell, subject: running) == "openConsole:cid",
+              "shell opens a console")
+        check(invoke(.liveStats, subject: running) == "liveStats:cid", "live stats")
+        check(invoke(.showLogs, subject: running) == "openLogs:cid", "logs")
+        check(invoke(.copyID, subject: running) == "copy:cid", "copy id")
+        check(invoke(.tagImage, subject: image) == "openTagSheet:sha256:abc",
+              "tag opens its sheet")
+        check(invoke(.pushImage, subject: image) == "openPushSheet:sha256:abc",
+              "push opens its sheet")
+        check(
+            invoke(.inspectItem, subject: running)
+                == "engine:Inspect:inspect-resource,container,cid",
+            "inspect dispatches the resource kind and id"
+        )
+        check(
+            invoke(.inspectItem, subject: image)
+                == "engine:Inspect:inspect-resource,image,sha256:abc",
+            "image inspect uses its own kind"
+        )
+        check(invoke(.inspectItem, subject: pod) == "none",
+              "non-inspectable resources produce no action")
+        check(invoke(.removeItem, subject: running) == "confirmRemoval:container:cid",
+              "remove asks confirmation")
+        check(invoke(.removeItem, subject: volume) == "confirmRemoval:volume:vol",
+              "volume removal asks confirmation")
+
+        let removal = CommandCatalog.descriptor(.removeItem)!.action(
+            CommandInvocation(id: .removeItem, subject: volume),
+            base.focusing(volume)
+        )
+        if case .confirmRemoval(let request) = removal {
+            check(request.actionTitle == "Delete Volume and Data",
+                  "volume removal title names data loss")
+            check(request.item.key == "vol", "removal keeps the item")
+        } else {
+            check(false, "remove item should request confirmation")
+        }
+
+        check(invoke(.openPrimary, subject: running) == "openConsole:cid",
+              "primary action opens console for a running container")
+        check(invoke(.openPrimary, subject: stopped) == "openLogs:cid",
+              "primary action shows logs for a stopped container")
+        check(invoke(.openPrimary, subject: nil) == "none",
+              "primary action without a subject is a no-op")
+
+        for (id, verb) in [
+            (CommandID.batchStart, "start"),
+            (.batchStop, "stop"),
+            (.batchRestart, "restart"),
+            (.batchDelete, "delete"),
+        ] {
+            check(
+                invoke(
+                    id,
+                    context: commandContext(page: .containers, selectedContainerCount: 2)
+                ) == "batchAction:\(verb)",
+                "batch action dispatches verb: \(verb)"
+            )
+        }
+    }
+
+    static func commandAlternateTitlesAndSurfaces() {
+        let shown = commandContext(sidebarVisible: true)
+        let hidden = commandContext(sidebarVisible: false)
+        let toggle = CommandCatalog.descriptor(.toggleSidebar)!
+        check(toggle.title == "Show/Hide Sidebar", "toggle keeps stable identity")
+        check(toggle.resolvedTitle(in: shown) == "Hide Sidebar", "sidebar shown offers hide")
+        check(toggle.resolvedTitle(in: hidden) == "Show Sidebar", "sidebar hidden offers show")
+
+        let remove = CommandCatalog.descriptor(.removeItem)!
+        check(remove.title == "Remove…", "remove keeps stable identity")
+        check(remove.resolvedTitle(in: commandContext()) == "Remove Selected…",
+              "remove without a selection uses the fallback title")
+        let container = commandSubject(name: "web", key: "cid")
+        check(remove.resolvedTitle(in: commandContext().focusing(container)) == "Remove web…",
+              "container removal names the item")
+        let volume = commandSubject(resource: .volumes, name: "data", key: "vol")
+        check(
+            remove.resolvedTitle(in: commandContext().focusing(volume))
+                == "Delete Volume and Data…",
+            "volume removal names data deletion"
+        )
+        check(CommandCatalog.descriptor(.refresh)!.resolvedTitle(in: commandContext())
+                == "Refresh",
+              "descriptors without alternateTitle keep their title")
+
+        let menu = CommandCatalog.commands(on: .menu)
+        check(menu.allSatisfy { $0.surfaces.contains(.menu) }, "menu filters surfaces")
+        check(menu.contains { $0.id == .removeItem }, "menu includes remove")
+        check(!menu.contains { $0.id == .startItem }, "menu excludes per-row start")
+        check(menu.contains { $0.id == .checkForUpdates }, "menu includes update check")
+        check(menu.contains { $0.id == .newItem }, "menu includes new item")
+
+        let toolbar = CommandCatalog.commands(on: .toolbar)
+        check(toolbar.allSatisfy { $0.surfaces.contains(.toolbar) }, "toolbar filters surfaces")
+        check(toolbar.contains { $0.id == .refresh }, "toolbar includes refresh")
+        check(toolbar.contains { $0.id == .resourceUsage }, "toolbar includes usage")
+        check(toolbar.contains { $0.id == .newItem }, "toolbar includes new item")
+        check(!toolbar.contains { $0.id == .startItem }, "toolbar excludes per-row start")
+
+        let palette = CommandCatalog.commands(on: .palette)
+        check(palette.allSatisfy { $0.surfaces.contains(.palette) }, "palette filters surfaces")
+        check(palette.contains { $0.id == .startItem }, "palette includes per-row start")
+        check(palette.contains { $0.id == .batchStart }, "palette includes batch actions")
+        check(palette.contains { $0.id == .useAppleRuntime }, "palette includes runtime switch")
+
+        let library = CommandCatalog.commands(on: .library)
+        check(library.allSatisfy { $0.surfaces.contains(.library) },
+              "library filters surfaces")
+        check(library.contains { $0.id == .removeItem }, "library includes remove")
+        check(!library.contains { $0.id == .openShell }, "library excludes per-row shell")
+
+        let contextMenu = CommandCatalog.commands(on: .contextMenu)
+        check(contextMenu.allSatisfy { $0.surfaces.contains(.contextMenu) },
+              "context menu filters surfaces")
+        check(contextMenu.contains { $0.id == .openShell }, "context menu includes shell")
+        check(!contextMenu.contains { $0.id == .refresh }, "context menu excludes refresh")
+    }
+
+    static func commandSearchNormalizesRanksAndFilters() {
+        check(CommandSearch.normalize("Café") == "cafe", "search folds case and accents")
+        check(CommandSearch.normalize("ÜBER") == "uber", "search folds uppercase diacritics")
+        check(CommandSearch.normalize("Ready") == "ready", "search folds ASCII case")
+
+        let context = commandContext(subject: commandSubject(running: true))
+        let descriptors = CommandCatalog.all
+        let ordered = CommandSearch.results(query: "   ", descriptors: descriptors, context: context)
+        check(ordered.count == descriptors.count,
+              "blank query returns every command in display order")
+        for (lhs, rhs) in zip(ordered, ordered.dropFirst()) {
+            if lhs.isAvailable != rhs.isAvailable {
+                check(lhs.isAvailable, "available results precede unavailable results")
+            } else if lhs.descriptor.category != rhs.descriptor.category {
+                check(
+                    lhs.descriptor.category.index <= rhs.descriptor.category.index,
+                    "results follow category order"
+                )
+            } else {
+                check(
+                    lhs.descriptor.title.localizedCaseInsensitiveCompare(rhs.descriptor.title)
+                        != .orderedDescending,
+                    "results are sorted by title within a category"
+                )
+            }
+        }
+
+        let refresh = CommandSearch.results(
+            query: "REFRESH",
+            descriptors: descriptors,
+            context: context
+        )
+        check(refresh.first?.id == .refresh, "exact title match ranks first")
+        check(refresh.allSatisfy { $0.descriptor.availability(context).isAvailable },
+              "availability is evaluated on each result")
+
+        let shutdown = CommandSearch.results(
+            query: "shutdown",
+            descriptors: descriptors,
+            context: context
+        )
+        check(shutdown.first?.id == .stopRuntime, "keyword match prefers the runtime category")
+        check(shutdown.contains { $0.id == .stopWithTimeout },
+              "keyword search finds all matching commands")
+
+        let volume = CommandSearch.results(
+            query: "new volume",
+            descriptors: descriptors,
+            context: context
+        )
+        check(volume.first?.id == .createVolume, "all query tokens must match and rank first")
+        check(volume.contains { $0.id == .createVolume }, "multi-token query finds create volume")
+
+        let subsequence = CommandSearch.results(
+            query: "rfsh",
+            descriptors: descriptors,
+            context: context
+        )
+        check(subsequence.contains { $0.id == .refresh },
+              "fuzzy subsequence matching finds refresh")
+
+        check(
+            CommandSearch.results(
+                query: "zzzzzz",
+                descriptors: descriptors,
+                context: context
+            ).isEmpty,
+            "non-matching query returns nothing"
+        )
+        check(
+            CommandSearch.results(
+                query: "refresh zzz",
+                descriptors: descriptors,
+                context: context
+            ).isEmpty,
+            "one missing token excludes the command"
+        )
+
+        let synthetic: (CommandID, CommandCategory, CommandAvailability) -> CommandDescriptor = {
+            id, category, availability in
+            CommandDescriptor(
+                id: id,
+                title: "Test Action",
+                subtitle: "Runs a synthetic action",
+                keywords: ["same"],
+                category: category,
+                shortcut: nil,
+                symbol: "star",
+                impact: .none,
+                surfaces: [.palette],
+                availability: { _ in availability },
+                action: { _, _ in .none }
+            )
+        }
+        let ranked = CommandSearch.results(
+            query: "test",
+            descriptors: [
+                synthetic(.storage, .selection, .unavailable(.busy)),
+                synthetic(.refresh, .selection, .available),
+            ],
+            context: commandContext()
+        )
+        check(ranked.count == 2, "unavailable matches remain searchable")
+        check(ranked.first?.id == .refresh, "available commands rank before unavailable ones")
+
+        let byCategory = CommandSearch.results(
+            query: "test",
+            descriptors: [
+                synthetic(.storage, .creation, .available),
+                synthetic(.refresh, .runtime, .available),
+            ],
+            context: commandContext()
+        )
+        check(byCategory.first?.id == .refresh, "category order breaks equal-score ties")
+    }
+
+    static func commandPortCommandsArePerSubject() {
+        let subject = commandSubject(running: true, ports: [3000, 8080])
+        check(CommandCatalog.descriptor(.openPort(3000)) == nil,
+              "port commands are not static catalog entries")
+
+        func portIDs(_ descriptors: [CommandDescriptor]) -> [CommandID] {
+            descriptors.compactMap { descriptor in
+                if case .openPort = descriptor.id { return descriptor.id }
+                return nil
+            }
+        }
+
+        let palette = CommandCatalog.commands(on: .palette, subject: subject)
+        let portCommands = palette.filter { descriptor in
+            if case .openPort = descriptor.id { return true }
+            return false
+        }
+        check(
+            portIDs(palette) == [.openPort(3000), .openPort(8080)],
+            "palette appends one command per published port in order"
+        )
+        check(portCommands.count == 2, "port commands are separate entries")
+        let first = portCommands[0]
+        check(first.title == "Open localhost:3000", "port command names the port")
+        check(first.subtitle.contains("browser"), "port command explains the action")
+        check(first.keywords.contains("3000") && first.keywords.contains("port"),
+              "port command is searchable by port")
+        check(first.category == .selection, "port command category")
+        check(first.impact == .none, "port command is non-destructive")
+        check(first.surfaces == [.palette, .contextMenu], "port command surfaces")
+        check(first.menuRole == nil, "port command has default menu role")
+
+        let contextMenu = CommandCatalog.commands(on: .contextMenu, subject: subject)
+        check(
+            portIDs(contextMenu) == [.openPort(3000), .openPort(8080)],
+            "context menu includes port commands"
+        )
+        let menu = CommandCatalog.commands(on: .menu, subject: subject)
+        check(portIDs(menu).isEmpty, "menu never includes per-row port commands")
+
+        let runningContext = commandContext(subject: subject)
+        check(first.availability(runningContext) == .available,
+              "port command works while the container runs")
+        let stopped = commandSubject(running: false, ports: [3000])
+        check(
+            first.availability(commandContext(subject: stopped))
+                == .unavailable(.containerNotRunning),
+            "port command requires a running container"
+        )
+        check(
+            first.availability(commandContext()) == .unavailable(.containerNotRunning),
+            "port command without a subject is unavailable"
+        )
+
+        let opened = first.action(
+            CommandInvocation(id: .openPort(3000), subject: subject),
+            runningContext
+        )
+        check(describe(opened) == "open:http://127.0.0.1:3000",
+              "port command opens the matching loopback URL")
+        let other = commandSubject(running: true, ports: [8080])
+        let missing = first.action(
+            CommandInvocation(id: .openPort(3000), subject: other),
+            commandContext(subject: other)
+        )
+        check(describe(missing) == "none",
+              "opening a port the subject no longer publishes is a no-op")
     }
 }

@@ -119,7 +119,7 @@ Kiln checks the GitHub releases page [on demand](https://github.com/KilnOSS/Kiln
 
 ### Apple Container (default)
 
-Works directly on the Mac through Apple's runtime. Use the sidebar power menu to start a stopped runtime, and to see storage usage.
+Works directly on the Mac through Apple's runtime. When the Apple provider is selected, Kiln starts the runtime automatically at launch (and reloads the list once it is ready) instead of prompting with **Start runtime**. On first use, Apple's default kernel (a few hundred megabytes) downloads in the background without blocking the app; progress is logged to `~/.kiln/kernel-install.log`, and containers can run once it finishes. The sidebar power menu shows **Stop Runtime…** while connected and **Start Runtime** only when the runtime is stopped.
 
 - Containers can launch with per-container CPU/memory presets, a named volume, and a host folder at `/workspace`. The shared folder is read-only by default; read-write access is per launch, names the folder in a confirmation before running, and writes directly to the Mac folder. Kiln rejects your home directory, its parents, `~/.kiln`, runtime mount points, and sensitive key directories for read-write shares.
 - **Runtime Actions → Trim Disk** asks Apple Container to clean running containers' filesystems so disk space can be reclaimed. It requires Apple Container 1.4.1 or newer; older CLIs get an explicit upgrade error.

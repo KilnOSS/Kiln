@@ -590,4 +590,50 @@ services:
         assert_eq!(parse("").unwrap(), Node::Null);
         assert_eq!(parse("# only a comment\n").unwrap(), Node::Null);
     }
+
+    #[test]
+    fn handles_crlf_escapes_null_values_and_flow_edges() {
+        // CRLF input parses identically to LF.
+        let root = parse("a: 1\r\nb: two\r\n").unwrap();
+        assert_eq!(field(&root, "a"), &Node::Scalar("1".into()));
+        assert_eq!(field(&root, "b"), &Node::Scalar("two".into()));
+
+        let root = parse(
+            "empty:\nnext: 1\nquoted: \"line\\n\\t\\\"\\\\\"\nflow: [\"a,b\", 'c''d', plain]\nempty_flow: []\nempty_map: {}\nnested:\n  - - one\n    - two\n",
+        )
+        .unwrap();
+        assert_eq!(field(&root, "empty"), &Node::Null);
+        assert_eq!(field(&root, "next"), &Node::Scalar("1".into()));
+        assert_eq!(field(&root, "quoted"), &Node::Scalar("line\n\t\"\\".into()));
+        assert_eq!(
+            field(&root, "flow"),
+            &Node::Seq(vec![
+                Node::Scalar("a,b".into()),
+                Node::Scalar("c'd".into()),
+                Node::Scalar("plain".into()),
+            ])
+        );
+        assert_eq!(field(&root, "empty_flow"), &Node::Seq(Vec::new()));
+        assert_eq!(field(&root, "empty_map"), &Node::Map(Vec::new()));
+        assert_eq!(
+            field(&root, "nested"),
+            &Node::Seq(vec![Node::Seq(vec![
+                Node::Scalar("one".into()),
+                Node::Scalar("two".into()),
+            ])])
+        );
+
+        for (input, needle) in [
+            ("a: \"line\\n\" trailing\n", "unexpected text"),
+            ("a: \"\\q\"\n", "unsupported escape"),
+            ("a: \"open\\", "unterminated"),
+            ("a: [b,]\n", "empty item"),
+            ("a: [b] trailing\n", "unterminated flow"),
+            ("a: {b: c}\n", "flow mappings"),
+        ] {
+            let error = parse(input).unwrap_err();
+            let message = format!("{error:#}");
+            assert!(message.contains(needle), "{input:?} => {message}");
+        }
+    }
 }

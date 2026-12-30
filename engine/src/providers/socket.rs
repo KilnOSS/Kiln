@@ -88,10 +88,16 @@ fn read_private(path: &Path) -> Option<String> {
 }
 
 /// A ps command line is ours only when it names our ssh binary and our exact
-/// forward. A recycled PID therefore never authorizes a kill.
+/// forward as whole words. A recycled PID therefore never authorizes a kill.
 fn tunnel_command(command: &str, socket: &Path) -> bool {
-    command.contains("/usr/bin/ssh")
-        && command.contains(&format!("-L {}:{GUEST_SOCKET}", socket.display()))
+    let whole_word = |needle: &str| {
+        command.match_indices(needle).any(|(index, _)| {
+            let before = command[..index].chars().next_back();
+            let after = command[index + needle.len()..].chars().next();
+            before.is_none_or(char::is_whitespace) && after.is_none_or(char::is_whitespace)
+        })
+    };
+    whole_word("/usr/bin/ssh") && whole_word(&format!("-L {}:{GUEST_SOCKET}", socket.display()))
 }
 
 fn is_our_tunnel(pid: u32, socket: &Path) -> bool {
@@ -568,6 +574,130 @@ mod tests {
         remove_pidfile(&home).unwrap();
         assert!(exists(&path));
         assert!(target.exists());
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn socket_selection_is_exact_at_the_byte_limit() {
+        // lengths choose the home path so docker.sock or d.sock land exactly
+        // on 103 bytes (the maximum path length is SUN_PATH_MAX - 1).
+        let home = |len: usize| PathBuf::from(format!("/{}", "a".repeat(len - 1)));
+
+        let fits = home(91);
+        assert_eq!(fits.join(SOCKET).as_os_str().as_bytes().len(), 103);
+        assert_eq!(select_socket(&fits).unwrap(), fits.join(SOCKET));
+
+        // 104 bytes is one too many, so the shorter fallback is selected.
+        let fallback = home(92);
+        assert_eq!(fallback.join(SOCKET).as_os_str().as_bytes().len(), 104);
+        assert_eq!(
+            select_socket(&fallback).unwrap(),
+            fallback.join(FALLBACK_SOCKET)
+        );
+
+        let fallback_edge = home(96);
+        assert_eq!(
+            fallback_edge
+                .join(FALLBACK_SOCKET)
+                .as_os_str()
+                .as_bytes()
+                .len(),
+            103
+        );
+        assert_eq!(
+            select_socket(&fallback_edge).unwrap(),
+            fallback_edge.join(FALLBACK_SOCKET)
+        );
+
+        let too_long = home(97);
+        assert_eq!(
+            too_long.join(FALLBACK_SOCKET).as_os_str().as_bytes().len(),
+            104
+        );
+        let error = select_socket(&too_long).unwrap_err().to_string();
+        assert!(error.contains("103 bytes maximum"), "{error}");
+    }
+
+    #[test]
+    fn tunnel_command_requires_whole_word_tokens() {
+        let socket = Path::new("/Users/me/.kiln/docker.sock");
+        let forward = format!("-L {}:{GUEST_SOCKET}", socket.display());
+        for good in [
+            format!("/usr/bin/ssh -N {forward} ubuntu@127.0.0.1"),
+            format!("/usr/bin/ssh\n-N\n{forward}\nubuntu@127.0.0.1"),
+            format!("env /usr/bin/ssh -N {forward} "),
+        ] {
+            assert!(tunnel_command(&good, socket), "{good:?}");
+        }
+        for bad in [
+            format!("/opt/usr/bin/ssh -N {forward} ubuntu@127.0.0.1"),
+            format!("/usr/bin/ssh-helper -N {forward} ubuntu@127.0.0.1"),
+            format!("/usr/bin/ssh -N {forward}extra ubuntu@127.0.0.1"),
+            format!("/usr/bin/ssh -N {forward}:extra ubuntu@127.0.0.1"),
+            format!("/usr/bin/ssh -N x{forward} ubuntu@127.0.0.1"),
+            format!("ssh -N {forward} ubuntu@127.0.0.1"),
+        ] {
+            assert!(!tunnel_command(&bad, socket), "{bad:?}");
+        }
+        // Paths with spaces remain recognizable as one forward argument.
+        let spaced = Path::new("/Users/me/My Kiln/docker.sock");
+        let command = format!(
+            "/usr/bin/ssh -N -L {}:{GUEST_SOCKET} ubuntu@127.0.0.1",
+            spaced.display()
+        );
+        assert!(tunnel_command(&command, spaced));
+    }
+
+    #[test]
+    fn log_tail_is_bounded_and_trimmed() {
+        let home = temp_home("log");
+        let log = home.join(LOGFILE);
+        assert_eq!(log_tail(&home), "The Docker API tunnel did not start");
+        fs::write(&log, " \n\t").unwrap();
+        assert_eq!(log_tail(&home), "The Docker API tunnel did not start");
+        fs::write(&log, "  bind failed  \n").unwrap();
+        assert_eq!(
+            log_tail(&home),
+            "The Docker API tunnel did not start: bind failed"
+        );
+
+        // Long logs keep the last 2000 characters, never splitting a scalar.
+        let long = "x".repeat(2500);
+        fs::write(&log, &long).unwrap();
+        let tail = log_tail(&home);
+        let expected = format!("The Docker API tunnel did not start: {}", "x".repeat(2000));
+        assert_eq!(tail, expected);
+
+        let unicode = "é".repeat(2100);
+        fs::write(&log, unicode).unwrap();
+        let tail = log_tail(&home);
+        let prefix = "The Docker API tunnel did not start: ";
+        let expected_tail = "é".repeat(2000);
+        assert_eq!(tail.strip_prefix(prefix), Some(expected_tail.as_str()));
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn started_message_names_the_socket_pid_and_warning() {
+        let socket = Path::new("/Users/me/.kiln/docker.sock");
+        let message = started(socket, 4242);
+        assert!(message.contains("pid 4242"), "{message}");
+        assert!(message.contains("unix:///Users/me/.kiln/docker.sock"));
+        assert!(message.contains("export DOCKER_HOST="));
+        assert!(message.contains("root-equivalent"));
+    }
+
+    #[test]
+    fn probe_distinguishes_absent_and_stale_sockets() {
+        let home = temp_home("probe");
+        let socket = home.join(SOCKET);
+        assert_eq!(probe(&home, &socket).unwrap(), State::Absent);
+
+        let listener = UnixListener::bind(&socket).unwrap();
+        mode(&socket, 0o600);
+        // No live tunnel serves this socket and no pidfile records one.
+        drop(listener);
+        assert_eq!(probe(&home, &socket).unwrap(), State::Stale);
         let _ = fs::remove_dir_all(&home);
     }
 }

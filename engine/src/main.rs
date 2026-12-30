@@ -545,14 +545,31 @@ fn run(args: &[String]) -> Result<Outcome> {
             // Starting an already-running runtime re-registers launchd
             // services and pays several XPC round trips. Probe first.
             let status = checked(&mut command(false, &["system", "status"])?).unwrap_or_default();
-            if runtime_running(&status) {
+            let mut output = if runtime_running(&status) {
                 "Apple Container runtime is already running".to_owned()
             } else {
+                // The kernel download is hundreds of megabytes; never hold
+                // app startup (or a sidebar click) hostage to it. Start the
+                // apiserver now and fetch the kernel detached below.
                 call(
                     "system start",
-                    &["system", "start", "--enable-kernel-install"],
+                    &["system", "start", "--disable-kernel-install"],
                 )?
+            };
+            let home = vm::home()?;
+            if !crate::providers::apple::kernel_installed(&home) {
+                let spawned = crate::providers::apple::start_kernel_install(&home)?;
+                let state = if spawned {
+                    "downloading Apple Container's default kernel in the background"
+                } else {
+                    "Apple Container default kernel download is already running"
+                };
+                output.push_str(&format!(
+                    "\n{state}; containers can run once it finishes (log: {})",
+                    home.join(".kiln/kernel-install.log").display()
+                ));
             }
+            output
         }
         "socket" if d => socket::start()?,
         "socket-stop" if d => socket::stop()?,

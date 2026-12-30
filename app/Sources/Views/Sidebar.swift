@@ -14,6 +14,7 @@ struct Sidebar: View {
     let onCleanShares: () -> Void
     let onK8sStart: () -> Void
     let onK8sStop: () -> Void
+    let starting: Bool
     let onStart: () -> Void
     let onStop: () -> Void
 
@@ -73,7 +74,7 @@ struct Sidebar: View {
                         .labelStyle(.iconOnly)
                         .buttonStyle(.borderless)
                         .help("Show listening ports on this Mac")
-                    runtimeMenu
+                    runtimeMenu(status: status)
                 }
             }.modifier(GlassFooter())
         }
@@ -81,7 +82,7 @@ struct Sidebar: View {
         .disabled(busy)
     }
 
-    private var runtimeMenu: some View {
+    private func runtimeMenu(status: ProviderStatus) -> some View {
         Menu {
             Button("Storage Usage", systemImage: "internaldrive", action: onStorage)
             Button("Open Ports", systemImage: "network", action: onOpenPorts)
@@ -102,8 +103,14 @@ struct Sidebar: View {
                 Button("Clean Share Cache", systemImage: "folder", action: onCleanShares)
             }
             Divider()
-            Button("Start Runtime", systemImage: "power", action: onStart)
-            Button("Stop Runtime…", systemImage: "power", role: .destructive, action: onStop)
+            if status == .connected {
+                Button("Stop Runtime…", systemImage: "poweroff", role: .destructive, action: onStop)
+            } else if starting {
+                Button("Starting Runtime…", systemImage: "hourglass") {}
+                    .disabled(true)
+            } else {
+                Button("Start Runtime", systemImage: "power", action: onStart)
+            }
         } label: {
             Label("Runtime Actions", systemImage: "ellipsis.circle")
                 .labelStyle(.iconOnly)

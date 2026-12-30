@@ -71,6 +71,7 @@ struct RuntimeErrorView: View {
                 .multilineTextAlignment(.center).frame(width: 385)
             HStack(spacing: 10) {
                 Button("Retry") { onRetry() }.buttonStyle(.bordered)
+                    .accessibilityLabel("Retry")
                 if let onStartKubernetes {
                     Button("Start Kubernetes") { onStartKubernetes() }
                         .buttonStyle(.borderedProminent)
@@ -95,8 +96,10 @@ struct StartRuntimeButton: View {
     var body: some View {
         if #available(macOS 26, *) {
             Button("Start runtime") { onStart() }.buttonStyle(.glassProminent)
+                .accessibilityLabel("Start runtime")
         } else {
             Button("Start runtime") { onStart() }.buttonStyle(.borderedProminent)
+                .accessibilityLabel("Start runtime")
         }
     }
 }
