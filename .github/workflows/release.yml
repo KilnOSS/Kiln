@@ -1,9 +1,20 @@
 name: Release
 
-# Tag a commit (for example `git tag v0.1.0 && git push --tags`) to build and
-# attach a developer build to a GitHub release. Until a Developer ID signing
-# secret is configured, the artifact is ad hoc or Apple Development signed and
-# is not notarized.
+# Tag a commit (for example `git tag v0.2.4 && git push --tags`) to build and
+# attach a release to GitHub. When the signing secrets below are configured the
+# app and DMG are Developer ID signed, notarized by Apple and stapled before
+# publishing. Without them the artifact stays ad hoc or Apple Development
+# signed and Gatekeeper will not trust it on another Mac.
+#
+# Repository secrets for a notarized release (requires a paid Apple Developer
+# Program membership and a "Developer ID Application" certificate):
+#   MACOS_CERTIFICATE_P12        base64 of the Developer ID Application .p12
+#   MACOS_CERTIFICATE_PASSWORD   password for that .p12
+#   MACOS_KEYCHAIN_PASSWORD      password for the temporary CI keychain
+#   MACOS_SIGN_IDENTITY          Developer ID Application: Name (TEAMID)
+#   NOTARY_APPLE_ID              Apple ID enrolled in the Developer Program
+#   NOTARY_TEAM_ID               Developer Team ID
+#   NOTARY_PASSWORD              app-specific password for NOTARY_APPLE_ID
 on:
   push:
     tags: ["v*"]
@@ -27,7 +38,43 @@ jobs:
         with:
           workspaces: engine
 
+      - name: Import Developer ID certificate
+        if: ${{ secrets.MACOS_CERTIFICATE_P12 != '' }}
+        env:
+          CERTIFICATE_P12: ${{ secrets.MACOS_CERTIFICATE_P12 }}
+          CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+          KEYCHAIN_PASSWORD: ${{ secrets.MACOS_KEYCHAIN_PASSWORD }}
+        run: |
+          set -euo pipefail
+          keychain="$RUNNER_TEMP/kiln-signing.keychain-db"
+          password="${KEYCHAIN_PASSWORD:-$(openssl rand -base64 32)}"
+          printf '%s' "$CERTIFICATE_P12" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          security create-keychain -p "$password" "$keychain"
+          security set-keychain-settings -lut 21600 "$keychain"
+          security unlock-keychain -p "$password" "$keychain"
+          security import "$RUNNER_TEMP/cert.p12" -k "$keychain" \
+            -P "$CERTIFICATE_PASSWORD" -T /usr/bin/codesign -T /usr/bin/security
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$password" "$keychain"
+          security list-keychains -d user -s "$keychain" $(security list-keychains -d user | tr -d '"')
+          rm -f "$RUNNER_TEMP/cert.p12"
+          security find-identity -v -p codesigning "$keychain"
+
+      - name: Store notary credentials
+        if: ${{ secrets.NOTARY_APPLE_ID != '' }}
+        env:
+          NOTARY_APPLE_ID: ${{ secrets.NOTARY_APPLE_ID }}
+          NOTARY_TEAM_ID: ${{ secrets.NOTARY_TEAM_ID }}
+          NOTARY_PASSWORD: ${{ secrets.NOTARY_PASSWORD }}
+        run: |
+          xcrun notarytool store-credentials kiln-notary \
+            --apple-id "$NOTARY_APPLE_ID" \
+            --team-id "$NOTARY_TEAM_ID" \
+            --password "$NOTARY_PASSWORD"
+
       - name: Build app
+        env:
+          KILN_SIGN_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY }}
+          KILN_NOTARY_PROFILE: ${{ secrets.NOTARY_APPLE_ID != '' && 'kiln-notary' || '' }}
         run: ./build.sh
 
       - name: Verify signature
@@ -37,13 +84,32 @@ jobs:
         run: brew install create-dmg
 
       - name: Package app
+        env:
+          KILN_SIGN_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY }}
+          KILN_NOTARY_PROFILE: ${{ secrets.NOTARY_APPLE_ID != '' && 'kiln-notary' || '' }}
         run: ./scripts/package.sh
+
+      - name: Remove signing keychain
+        if: always()
+        run: |
+          keychain="$RUNNER_TEMP/kiln-signing.keychain-db"
+          if [ -f "$keychain" ]; then
+            security delete-keychain "$keychain" || true
+          fi
 
       - name: Publish release
         env:
           GH_TOKEN: ${{ github.token }}
+          SIGNED: ${{ secrets.MACOS_CERTIFICATE_P12 != '' && '1' || '0' }}
+          NOTARIZED: ${{ secrets.NOTARY_APPLE_ID != '' && '1' || '0' }}
         run: |
-          notes="Developer build: ad hoc or Apple Development signed (a Developer ID identity and notarization are not configured yet), so Gatekeeper will not trust it on another Mac."
+          if [ "$SIGNED" = 1 ] && [ "$NOTARIZED" = 1 ]; then
+            notes="Developer ID signed, notarized by Apple and stapled. After unzipping, verify with: codesign --verify --deep --strict Kiln.app && spctl -a -t exec -vv Kiln.app"
+          elif [ "$SIGNED" = 1 ]; then
+            notes="Developer ID signed but not notarized (notary credentials are not configured), so Gatekeeper may warn on another Mac."
+          else
+            notes="Developer build: ad hoc or Apple Development signed (a Developer ID identity and notarization are not configured yet), so Gatekeeper will not trust it on another Mac."
+          fi
           assets=(.build/Kiln-*.zip .build/Kiln-*.dmg .build/Kiln-*.sha256)
           if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
             # Re-running for an existing tag: replace the assets instead of failing.

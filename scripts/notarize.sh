@@ -24,6 +24,16 @@ profile="${KILN_NOTARY_PROFILE:-}"
 [ -e "$artifact" ] || { echo "Missing artifact: $artifact" >&2; exit 1; }
 command -v xcrun >/dev/null || { echo "xcrun is required (Xcode or Command Line Tools)." >&2; exit 1; }
 
+# The notary service rejects development and ad hoc signatures.
+case "$artifact" in
+  *.app|*.dmg)
+    if ! codesign -dv --verbose=2 "$artifact" 2>&1 | grep -q "^Authority=Developer ID Application"; then
+      echo "Notarization requires a Developer ID Application signature: $artifact" >&2
+      exit 1
+    fi
+    ;;
+esac
+
 tmp_dir="$(mktemp -d)"
 trap 'rm -rf "$tmp_dir"' EXIT
 

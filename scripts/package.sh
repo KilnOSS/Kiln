@@ -10,6 +10,20 @@ volname="Kiln $version"
 zip="$out/Kiln-$version.zip"
 dmg="$out/Kiln-$version.dmg"
 rw_dmg="$out/Kiln-$version-rw.dmg"
+notary_profile="${KILN_NOTARY_PROFILE:-}"
+
+# A notarized release needs the app stapled before it goes into the ZIP and
+# DMG, so the ticket travels with both artifacts. build.sh does that step.
+if [ -n "$notary_profile" ]; then
+  if ! codesign -dv --verbose=2 "$app" 2>&1 | grep -q "^Authority=Developer ID Application"; then
+    echo "KILN_NOTARY_PROFILE is set but $app is not Developer ID signed; run KILN_NOTARY_PROFILE=$notary_profile ./build.sh first." >&2
+    exit 1
+  fi
+  if ! xcrun stapler validate "$app" >/dev/null 2>&1; then
+    echo "$app has no stapled notarization ticket; run KILN_NOTARY_PROFILE=$notary_profile ./build.sh first." >&2
+    exit 1
+  fi
+fi
 
 ditto -c -k --keepParent "$app" "$zip"
 (cd "$out" && shasum -a 256 "Kiln-$version.zip" > "Kiln-$version.zip.sha256")
@@ -104,12 +118,25 @@ EOF
   trap - EXIT
 fi
 
-# Sign the DMG too, with the user's identity when one exists (ad hoc otherwise).
-identity="$(security find-identity -v -p codesigning 2>/dev/null | sed -n 's/^ *[0-9]*) [0-9A-F]* "\(.*\)"/\1/p' | head -1)"
+# Sign the DMG with the same Developer ID preference as build.sh (ad hoc
+# otherwise). Only a Developer ID signature can be notarized or timestamped.
+identities="$(security find-identity -v -p codesigning 2>/dev/null | sed -n 's/^ *[0-9]*) [0-9A-F]* "\(.*\)"/\1/p')"
+identity="${KILN_SIGN_IDENTITY:-$(printf '%s\n' "$identities" | sed -n '/^Developer ID Application:/p' | head -1)}"
+[ -n "$identity" ] || identity="$(printf '%s\n' "$identities" | head -1)"
 sign_id="${identity:--}"
-echo "Signing DMG as: $sign_id"
-codesign --force --sign "$sign_id" "$dmg"
+case "$sign_id" in
+  "Developer ID"*) timestamp=(--timestamp) ;;
+  *) timestamp=(--timestamp=none) ;;
+esac
+echo "Signing DMG as: $sign_id (${timestamp[0]})"
+codesign --force "${timestamp[@]}" --sign "$sign_id" "$dmg"
 codesign --verify "$dmg"
+
+# Notarize and staple the DMG before checksums are written, because stapling
+# changes the file. The DMG holds the already-stapled app.
+if [ -n "$notary_profile" ]; then
+  scripts/notarize.sh "$dmg"
+fi
 
 (cd "$out" && shasum -a 256 "Kiln-$version.dmg" > "Kiln-$version.dmg.sha256")
 
