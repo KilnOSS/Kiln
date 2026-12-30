@@ -1080,10 +1080,77 @@ private final class PipeReader: @unchecked Sendable {
     }
 }
 
+/// A feature that one provider exposes and another may not. Raw values match
+/// the engine's `capabilities` reply so the UI never has to parse prose.
+enum RuntimeFeature: String, CaseIterable, Hashable, Sendable {
+    case kubernetes
+    case pause
+    case unpause
+    case rename
+    case updateLimits
+    case networkConnect
+    case networkDisconnect
+    case checkpoints
+
+    /// Wording used when an older engine does not send a capabilities reply
+    /// or omits this feature. It still names the missing `container` command.
+    var fallbackReason: String {
+        switch self {
+        case .kubernetes:
+            "Kubernetes (k3s) runs only in the Kiln Docker VM; Apple Container has no Kubernetes cluster runtime."
+        case .pause:
+            "Apple Container has no `container pause` command. Use the Kiln Docker VM."
+        case .unpause:
+            "Apple Container has no `container unpause` command. Use the Kiln Docker VM."
+        case .rename:
+            "Apple Container has no `container rename` command. Use the Kiln Docker VM."
+        case .updateLimits:
+            "Apple Container has no `container update` command for live CPU and memory limit changes. Use the Kiln Docker VM."
+        case .networkConnect:
+            "Apple Container has no `container network connect` command; networks can only be chosen when a container is created. Use the Kiln Docker VM."
+        case .networkDisconnect:
+            "Apple Container has no `container network disconnect` command; networks can only be chosen when a container is created. Use the Kiln Docker VM."
+        case .checkpoints:
+            "Apple Container has no `container checkpoint` commands and does not support CRIU checkpoint/restore. Use the Kiln Docker VM."
+        }
+    }
+}
+
+struct FeatureCapability: Codable, Equatable, Sendable {
+    let available: Bool
+    let reason: String?
+}
+
+/// Engine-provided feature availability for the selected runtime. Docker
+/// supports every listed feature; Apple reports false with the missing CLI
+/// subcommand and installed CLI version so actions can be explained up front.
+struct RuntimeCapabilities: Codable, Equatable, Sendable {
+    let runtime: String
+    let cliVersion: String?
+    let features: [String: FeatureCapability]
+
+    static let unknown = RuntimeCapabilities(runtime: "", cliVersion: nil, features: [:])
+
+    func supports(_ feature: RuntimeFeature, on runtime: Runtime) -> Bool {
+        if runtime == .docker { return true }
+        return features[feature.rawValue]?.available ?? false
+    }
+
+    func unavailableReason(for feature: RuntimeFeature, on runtime: Runtime) -> String? {
+        if runtime == .docker { return nil }
+        if let capability = features[feature.rawValue] {
+            if capability.available { return nil }
+            if let reason = capability.reason, !reason.isEmpty { return reason }
+        }
+        return feature.fallbackReason
+    }
+}
+
 struct Reply: Decodable, Sendable {
     var items: [Item]?
     var output: String?
     var error: String?
+    var capabilities: RuntimeCapabilities?
 
     static let cancelledMessage = "Cancelled."
     static let timeoutPrefix = "The request timed out"
@@ -1099,12 +1166,14 @@ struct Reply: Decodable, Sendable {
     /// unbounded string in the cache and the UI.
     static let outputLimit = 512 * 1024
 
-    enum CodingKeys: String, CodingKey { case items, output, error }
+    enum CodingKeys: String, CodingKey { case items, output, error, capabilities }
 
-    init(items: [Item]? = nil, output: String? = nil, error: String? = nil) {
+    init(items: [Item]? = nil, output: String? = nil, error: String? = nil,
+         capabilities: RuntimeCapabilities? = nil) {
         self.items = items
         self.output = output
         self.error = error
+        self.capabilities = capabilities
     }
 
     init(from decoder: Decoder) throws {
@@ -1114,6 +1183,7 @@ struct Reply: Decodable, Sendable {
         // Keep the tail: the end of logs and exec output is the useful part.
         output = text.map { Self.tail($0, limit: Self.outputLimit) }
         error = try container.decodeIfPresent(String.self, forKey: .error)
+        capabilities = try container.decodeIfPresent(RuntimeCapabilities.self, forKey: .capabilities)
     }
 
     /// Keeps at most `limit` UTF-8 bytes from the end of `text`. Counting

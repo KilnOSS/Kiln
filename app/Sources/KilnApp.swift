@@ -155,7 +155,8 @@ struct WorkspaceCommands: Commands {
                                 .appendingPathComponent("kiln-engine") else { return }
                             let process = Process()
                             process.executableURL = exe
-                            process.arguments = ["docker", "socket-start"]
+                            process.arguments = ["docker", "socket"]
+                            process.standardInput = FileHandle.nullDevice
                             process.standardOutput = FileHandle.nullDevice
                             process.standardError = FileHandle.nullDevice
                             try? process.run()

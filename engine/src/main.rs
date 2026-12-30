@@ -395,7 +395,7 @@ fn require_apple_subcommand(
 ) -> Result<()> {
     if probe(subcommand).is_err() {
         bail!(
-            "unsupported: {feature} requires Apple Container {minimum} or newer (`container {subcommand}` is not available in the installed version). Upgrade Apple Container and try again."
+            "unsupported: {feature} requires Apple Container {minimum} or newer (`container {subcommand}` is not available in the installed version). Upgrade Apple Container and try again, or use the Kiln Docker VM."
         );
     }
     Ok(())
@@ -404,6 +404,29 @@ fn require_apple_subcommand(
 fn apple_help(subcommand: &str) -> Result<String> {
     let mut cmd = command(false, &[subcommand, "--help"])?;
     checked(&mut cmd)
+}
+
+/// Error for capabilities Apple Container's CLI does not provide. The message
+/// names the missing `container` subcommand, the installed CLI version when
+/// it can be read, and both ways out: use the Docker VM or update Apple
+/// Container if a newer release adds the command.
+fn apple_missing_command_message(version: Option<&str>, feature: &str, command: &str) -> String {
+    let cli = match version {
+        Some(version) => format!("Apple Container CLI {version}"),
+        None => "The installed Apple Container CLI".to_owned(),
+    };
+    format!(
+        "unsupported: {feature} requires the Kiln Docker VM: {cli} has no `container {command}` command. Use the Kiln Docker VM, or update Apple Container if a newer release adds support."
+    )
+}
+
+fn apple_missing_command(feature: &str, command: &str) -> anyhow::Error {
+    let version = crate::providers::apple::cli_version();
+    anyhow::anyhow!(apple_missing_command_message(
+        version.as_deref(),
+        feature,
+        command
+    ))
 }
 
 /// Parse `container ls --quiet` into container ids for `container clean`.
@@ -461,6 +484,15 @@ fn run(args: &[String]) -> Result<Outcome> {
             .with_context(|| format!("{runtime} {label}"))
     };
     let text = match action {
+        // Capability facts are read-only and never boot a runtime. The UI
+        // uses them to disable unavailable Apple Container actions with an
+        // accurate reason instead of launching them and showing an error.
+        "capabilities" => {
+            ensure!(rest.is_empty(), "Capabilities takes no arguments");
+            return Ok(Outcome::Reply(json!({
+                "capabilities": crate::providers::apple::capabilities(d),
+            })));
+        }
         "containers" | "images" | "networks" | "volumes" => {
             let mut cmd = match action {
                 "containers" => vec!["ls", "-a"],
@@ -539,7 +571,7 @@ fn run(args: &[String]) -> Result<Outcome> {
         "k8s-status" | "k8s-enable" | "k8s-start" | "k8s-stop" | "k8s-disable"
         | "k8s-kubeconfig" | "k8s-forward-start" | "k8s-forward-stop" | "pods" | "services"
         | "pod-logs" => bail!(
-            "unsupported: Kubernetes is not available with Apple Container yet. Use the Kiln Docker VM."
+            "unsupported: Kubernetes requires the Kiln Docker VM: k3s runs inside the Docker VM and Apple Container has no Kubernetes cluster runtime."
         ),
         "shutdown" if d => {
             // Remove the tunnels before the guest goes away, so no socket or
@@ -968,24 +1000,22 @@ fn run(args: &[String]) -> Result<Outcome> {
         // Freeze all processes without stopping the container. The port
         // forwards stay in place: connections queue until unpause.
         "pause" | "unpause" => {
-            let label = if action == "pause" {
-                "Pausing"
-            } else {
-                "Unpausing"
-            };
-            ensure!(
-                d,
-                "{label} containers is only available with the Kiln Docker VM"
-            );
+            if !d {
+                let feature = if action == "pause" {
+                    "Pausing containers"
+                } else {
+                    "Unpausing containers"
+                };
+                return Err(apple_missing_command(feature, action));
+            }
             ensure!(rest.len() == 1, "Expected a container name");
             let id = arg(0)?;
             call(action, &[action, id])?
         }
         "rename" => {
-            ensure!(
-                d,
-                "Renaming containers is only available with the Kiln Docker VM"
-            );
+            if !d {
+                return Err(apple_missing_command("Renaming containers", "rename"));
+            }
             ensure!(rest.len() == 2, "Expected a container name and a new name");
             let id = arg(0)?;
             let new_name = container_name(rest[1].as_str())?;
@@ -995,10 +1025,12 @@ fn run(args: &[String]) -> Result<Outcome> {
             output
         }
         "update-limits" => {
-            ensure!(
-                d,
-                "Updating container resource limits is only available with the Kiln Docker VM"
-            );
+            if !d {
+                return Err(apple_missing_command(
+                    "Updating container resource limits",
+                    "update",
+                ));
+            }
             ensure!(
                 rest.len() == 3,
                 "Expected a container name, CPU count and memory in MiB"
@@ -1063,10 +1095,17 @@ fn run(args: &[String]) -> Result<Outcome> {
             }
         }
         "network-connect" | "network-disconnect" => {
-            ensure!(
-                d,
-                "Connecting or disconnecting containers on a network is only available with the Kiln Docker VM"
-            );
+            if !d {
+                let (feature, subcommand) = if action == "network-connect" {
+                    ("Connecting a container to a network", "network connect")
+                } else {
+                    (
+                        "Disconnecting a container from a network",
+                        "network disconnect",
+                    )
+                };
+                return Err(apple_missing_command(feature, subcommand));
+            }
             ensure!(
                 rest.len() == 2,
                 "Expected a network name and a container name"
@@ -1081,10 +1120,9 @@ fn run(args: &[String]) -> Result<Outcome> {
             call(label, &["network", subcommand, network, container])?
         }
         "checkpoint-list" => {
-            ensure!(
-                d,
-                "Container checkpoints are only available with the Kiln Docker VM"
-            );
+            if !d {
+                return Err(apple_missing_command("Managing container checkpoints", "checkpoint"));
+            }
             ensure!(rest.len() == 1, "Expected a container name");
             call("checkpoint ls", &["checkpoint", "ls", arg(0)?])?
         }
@@ -1093,13 +1131,12 @@ fn run(args: &[String]) -> Result<Outcome> {
             checkpoint::enable()?
         }
         "checkpoint-enable" => {
-            bail!("Container checkpoints are only available with the Kiln Docker VM")
+            return Err(apple_missing_command("Managing container checkpoints", "checkpoint"));
         }
         "checkpoint-create" => {
-            ensure!(
-                d,
-                "Container checkpoints are only available with the Kiln Docker VM"
-            );
+            if !d {
+                return Err(apple_missing_command("Managing container checkpoints", "checkpoint"));
+            }
             ensure!(rest.len() == 2, "Expected a container and checkpoint name");
             let container = arg(0)?;
             let checkpoint = checkpoint_name(rest[1].as_str())?;
@@ -1111,10 +1148,9 @@ fn run(args: &[String]) -> Result<Outcome> {
             output
         }
         "checkpoint-restore" => {
-            ensure!(
-                d,
-                "Container checkpoints are only available with the Kiln Docker VM"
-            );
+            if !d {
+                return Err(apple_missing_command("Managing container checkpoints", "checkpoint"));
+            }
             ensure!(rest.len() == 2, "Expected a container and checkpoint name");
             let container = arg(0)?;
             let checkpoint = checkpoint_name(rest[1].as_str())?;
@@ -1275,11 +1311,11 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::{
-        add_docker_host_gateway, checkpoint_name, container_name, dashboard_runtime_details,
-        dashboard_stats, delete_target, image_reference, network_create_args, parse_password,
-        registry_login_args, registry_server, registry_username, require_apple_subcommand,
-        resource_limits, run, run_steps, running_ids, runtime_running, APPLE_PRUNE_STEPS,
-        MAX_PASSWORD_BYTES,
+        add_docker_host_gateway, apple_missing_command_message, checkpoint_name, container_name,
+        dashboard_runtime_details, dashboard_stats, delete_target, image_reference,
+        network_create_args, parse_password, registry_login_args, registry_server,
+        registry_username, require_apple_subcommand, resource_limits, run, run_steps, running_ids,
+        runtime_running, Outcome, APPLE_PRUNE_STEPS, MAX_PASSWORD_BYTES,
     };
 
     #[test]
@@ -1631,20 +1667,33 @@ mod tests {
                 .map(|error| format!("{error:#}"))
                 .unwrap_or_default()
         };
-        for action in [
-            "pause",
-            "unpause",
-            "rename",
-            "update-limits",
-            "network-connect",
-            "network-disconnect",
+        for (action, command) in [
+            ("pause", "pause"),
+            ("unpause", "unpause"),
+            ("rename", "rename"),
+            ("update-limits", "update"),
+            ("network-connect", "network connect"),
+            ("network-disconnect", "network disconnect"),
         ] {
             let message = error(&["apple", action, "web"]);
+            assert!(message.starts_with("unsupported:"), "{action}: {message}");
+            assert!(message.contains("Kiln Docker VM"), "{action}: {message}");
             assert!(
-                message.contains("only available with the Kiln Docker VM"),
+                message.contains(&format!("`container {command}`")),
                 "{action}: {message}"
             );
         }
+        for action in ["checkpoint-list", "checkpoint-enable", "checkpoint-create"] {
+            let message = error(&["apple", action, "web"]);
+            assert!(message.starts_with("unsupported:"), "{action}: {message}");
+            assert!(
+                message.contains("`container checkpoint`"),
+                "{action}: {message}"
+            );
+        }
+        let kubernetes = error(&["apple", "pods"]);
+        assert!(kubernetes.starts_with("unsupported:"), "{kubernetes}");
+        assert!(kubernetes.contains("Docker VM"), "{kubernetes}");
         // Commit is available on Apple Container too, but invalid arguments
         // still fail before any runtime call.
         assert!(error(&["apple", "commit", "web"]).contains("Expected"));
@@ -1666,6 +1715,58 @@ mod tests {
         assert!(error(&["docker", "registry-login", "ghcr.io", "bad user"]).contains("username"));
         assert!(error(&["apple", "registry-logout", "https://x"]).contains("Enter a registry host"));
         assert!(error(&["docker", "registry-logout"]).contains("Expected"));
+    }
+
+    #[test]
+    fn apple_missing_command_messages_name_the_cli_gap() {
+        let known = apple_missing_command_message(Some("1.8.0"), "Pausing containers", "pause");
+        assert!(known.starts_with("unsupported:"), "{known}");
+        assert!(
+            known.contains("Apple Container CLI 1.8.0 has no `container pause` command"),
+            "{known}"
+        );
+        assert!(known.contains("Use the Kiln Docker VM"), "{known}");
+        assert!(known.contains("update Apple Container"), "{known}");
+
+        let unknown = apple_missing_command_message(None, "Renaming containers", "rename");
+        assert!(
+            unknown.contains("The installed Apple Container CLI has no `container rename` command"),
+            "{unknown}"
+        );
+    }
+
+    #[test]
+    fn capabilities_action_is_structured_for_both_providers() {
+        let args = |list: &[&str]| list.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        for (provider, expected_runtime) in [("apple", "apple"), ("docker", "docker")] {
+            let outcome = run(&args(&[provider, "capabilities"])).unwrap();
+            let Outcome::Reply(reply) = outcome else {
+                panic!("capabilities should return one JSON reply");
+            };
+            assert_eq!(reply["capabilities"]["runtime"], expected_runtime);
+            let features = reply["capabilities"]["features"]
+                .as_object()
+                .expect("features object");
+            for key in [
+                "kubernetes",
+                "pause",
+                "unpause",
+                "rename",
+                "updateLimits",
+                "networkConnect",
+                "networkDisconnect",
+                "checkpoints",
+            ] {
+                assert!(features.contains_key(key), "{provider} missing {key}");
+            }
+            if provider == "apple" {
+                assert_eq!(features["pause"]["available"], false);
+                assert_eq!(features["kubernetes"]["available"], false);
+            } else {
+                assert_eq!(features["pause"]["available"], true);
+            }
+        }
+        assert!(run(&args(&["apple", "capabilities", "extra"])).is_err());
     }
 
     #[test]
@@ -1745,6 +1846,7 @@ mod tests {
             "{message}"
         );
         assert!(message.contains("`container commit`"), "{message}");
+        assert!(message.contains("Kiln Docker VM"), "{message}");
     }
 
     #[test]

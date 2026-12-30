@@ -64,6 +64,7 @@ struct CommandContext {
     let selectedContainerCount: Int
     let blockingSheetPresented: Bool
     let paletteVisible: Bool
+    let capabilities: RuntimeCapabilities
 
     func focusing(_ subject: CommandSubject?) -> CommandContext {
         CommandContext(
@@ -76,7 +77,8 @@ struct CommandContext {
             subject: subject,
             selectedContainerCount: selectedContainerCount,
             blockingSheetPresented: blockingSheetPresented,
-            paletteVisible: paletteVisible
+            paletteVisible: paletteVisible,
+            capabilities: capabilities
         )
     }
 }
@@ -97,6 +99,7 @@ enum UnavailableReason: Hashable {
     case containerNotPaused
     case containerAlreadyPaused
     case requiresDocker
+    case unsupported(String)
     case checkingForUpdates
     case noWorkspace
     case alreadyActive
@@ -117,6 +120,7 @@ enum UnavailableReason: Hashable {
         case .containerNotPaused: "Pause the container first."
         case .containerAlreadyPaused: "The container is already paused."
         case .requiresDocker: "Switch to the Kiln Docker VM."
+        case .unsupported(let reason): reason
         case .checkingForUpdates: "An update check is already running."
         case .noWorkspace: "The workspace window is not focused."
         case .alreadyActive: "Already active."
@@ -392,19 +396,36 @@ enum CommandCatalog {
         anyContainerReason(context).map(CommandAvailability.unavailable) ?? .available
     }
 
-    private static func dockerContainerReason(_ context: CommandContext) -> UnavailableReason? {
+    /// Feature gate backed by the engine's capabilities reply. On Apple
+    /// Container it returns the exact missing `container` subcommand (or the
+    /// Kubernetes Docker VM requirement) instead of a generic Docker-only hint.
+    private static func featureReason(
+        _ context: CommandContext,
+        _ feature: RuntimeFeature
+    ) -> UnavailableReason? {
         if context.busy { return .busy }
-        if context.runtime != .docker { return .requiresDocker }
-        return anyContainerReason(context)
+        if !context.capabilities.supports(feature, on: context.runtime) {
+            return .unsupported(
+                context.capabilities.unavailableReason(for: feature, on: context.runtime)
+                    ?? feature.fallbackReason
+            )
+        }
+        return nil
     }
 
-    private static func dockerContainer(_ context: CommandContext) -> CommandAvailability {
-        dockerContainerReason(context).map(CommandAvailability.unavailable) ?? .available
+    private static func featureContainer(
+        _ context: CommandContext,
+        _ feature: RuntimeFeature
+    ) -> CommandAvailability {
+        if let reason = featureReason(context, feature) { return .unavailable(reason) }
+        return anyContainerReason(context).map(CommandAvailability.unavailable) ?? .available
     }
 
-    private static func dockerNetwork(_ context: CommandContext) -> CommandAvailability {
-        if context.busy { return .unavailable(.busy) }
-        if context.runtime != .docker { return .unavailable(.requiresDocker) }
+    private static func featureNetwork(
+        _ context: CommandContext,
+        _ feature: RuntimeFeature
+    ) -> CommandAvailability {
+        if let reason = featureReason(context, feature) { return .unavailable(reason) }
         guard let subject = context.subject else { return .unavailable(.noSelection) }
         if subject.resource != .networks { return .unavailable(.notANetwork) }
         return .available
@@ -594,6 +615,10 @@ enum CommandCatalog {
             surfaces: [.menu, .palette, .library],
             availability: { context in
                 if context.busy { return .unavailable(.busy) }
+                if page.isKubernetes,
+                   let reason = featureReason(context, .kubernetes) {
+                    return .unavailable(reason)
+                }
                 if context.page == page { return .unavailable(.alreadyActive) }
                 return .available
             },
@@ -749,8 +774,9 @@ enum CommandCatalog {
             impact: .interrupts,
             surfaces: [.palette, .contextMenu],
             availability: { context in
-                if let reason = dockerContainerReason(context) { return .unavailable(reason) }
+                if let reason = featureReason(context, .pause) { return .unavailable(reason) }
                 guard let subject = context.subject else { return .unavailable(.noSelection) }
+                if subject.resource != .containers { return .unavailable(.notAContainer) }
                 if subject.paused { return .unavailable(.containerAlreadyPaused) }
                 if !subject.running { return .unavailable(.containerNotRunning) }
                 return .available
@@ -771,8 +797,9 @@ enum CommandCatalog {
             impact: .none,
             surfaces: [.palette, .contextMenu],
             availability: { context in
-                if let reason = dockerContainerReason(context) { return .unavailable(reason) }
+                if let reason = featureReason(context, .unpause) { return .unavailable(reason) }
                 guard let subject = context.subject else { return .unavailable(.noSelection) }
+                if subject.resource != .containers { return .unavailable(.notAContainer) }
                 if !subject.paused { return .unavailable(.containerNotPaused) }
                 return .available
             },
@@ -791,7 +818,7 @@ enum CommandCatalog {
             symbol: "pencil",
             impact: .none,
             surfaces: [.palette, .contextMenu],
-            availability: dockerContainer,
+            availability: { featureContainer($0, .rename) },
             action: { invocation, _ in
                 guard let subject = invocation.subject else { return .none }
                 return .openRenameSheet(subject.item)
@@ -807,7 +834,7 @@ enum CommandCatalog {
             symbol: "slider.horizontal.3",
             impact: .none,
             surfaces: [.palette, .contextMenu],
-            availability: dockerContainer,
+            availability: { featureContainer($0, .updateLimits) },
             action: { invocation, _ in
                 guard let subject = invocation.subject else { return .none }
                 return .openLimitsSheet(subject.item)
@@ -839,7 +866,7 @@ enum CommandCatalog {
             symbol: "link.badge.plus",
             impact: .none,
             surfaces: [.palette, .contextMenu],
-            availability: dockerNetwork,
+            availability: { featureNetwork($0, .networkConnect) },
             action: { invocation, _ in
                 guard let subject = invocation.subject else { return .none }
                 return .openNetworkAttach(subject.item, true)
@@ -855,7 +882,7 @@ enum CommandCatalog {
             symbol: "link.badge.minus",
             impact: .interrupts,
             surfaces: [.palette, .contextMenu],
-            availability: dockerNetwork,
+            availability: { featureNetwork($0, .networkDisconnect) },
             action: { invocation, _ in
                 guard let subject = invocation.subject else { return .none }
                 return .openNetworkAttach(subject.item, false)

@@ -2,8 +2,9 @@
 //!
 //! `yaml` only knows about syntax. This layer gives every key a meaning,
 //! rejects anything Kiln cannot honor, and validates names, ports and mount
-//! strings before a planner ever builds an argv. Unsupported keys are errors,
-//! never silent no-ops.
+//! strings before a planner ever builds an argv. Keys outside the supported
+//! subset are errors rather than silent no-ops; a few Compose compatibility
+//! keys are validated and intentionally ignored where noted below.
 
 use super::yaml::Node;
 use anyhow::{bail, ensure, Context, Result};
@@ -393,8 +394,7 @@ fn parse_build(node: &Node, path: &str) -> Result<BuildConfig> {
                         context = Some(scalar(value, &format!("{path}.context"))?.to_owned())
                     }
                     "dockerfile" => {
-                        dockerfile =
-                            Some(scalar(value, &format!("{path}.dockerfile"))?.to_owned())
+                        dockerfile = Some(scalar(value, &format!("{path}.dockerfile"))?.to_owned())
                     }
                     other => bail!("Unsupported build key: {path}.{other}"),
                 }

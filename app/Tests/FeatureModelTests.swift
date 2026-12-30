@@ -14,6 +14,7 @@ struct FeatureModelTests {
         containerDashboardParsesMetricsAndRuntimeDetails()
         containerBatchActionsValidateWholeSelection()
         containerOperationsAndPauseState()
+        try runtimeCapabilitiesExplainAppleCommandGaps()
         logFrameParserMatchesDecoderSemantics()
         print("Feature model tests passed")
     }
@@ -346,6 +347,53 @@ struct FeatureModelTests {
             check(!kind.message.isEmpty && !kind.buttonTitle.isEmpty,
                   "prune confirmation copy is present for \(kind.rawValue)")
         }
+    }
+
+    static func runtimeCapabilitiesExplainAppleCommandGaps() throws {
+        let reply = try JSONDecoder().decode(Reply.self, from: Data(#"""
+        {
+          "capabilities": {
+            "runtime": "apple",
+            "cliVersion": "1.8.0",
+            "features": {
+              "kubernetes": {
+                "available": false,
+                "reason": "Kubernetes (k3s) runs only in the Kiln Docker VM; Apple Container has no Kubernetes cluster runtime."
+              },
+              "pause": {
+                "available": false,
+                "reason": "Apple Container CLI 1.8.0 has no `container pause` command. Use the Kiln Docker VM."
+              },
+              "rename": {"available": false}
+            }
+          }
+        }
+        """#.utf8))
+        guard let capabilities = reply.capabilities else {
+            preconditionFailure("capabilities reply should decode")
+        }
+        check(capabilities.runtime == "apple", "runtime is preserved")
+        check(capabilities.cliVersion == "1.8.0", "installed CLI version is preserved")
+        check(!capabilities.supports(.pause, on: .apple),
+              "Apple CLI 1.8.0 has no pause command")
+        check(capabilities.supports(.pause, on: .docker),
+              "Docker keeps pause available")
+        check(capabilities.unavailableReason(for: .pause, on: .apple)?
+                .contains("`container pause`") == true,
+              "engine reason names the missing subcommand")
+        check(capabilities.unavailableReason(for: .rename, on: .apple)
+                == RuntimeFeature.rename.fallbackReason,
+              "an omitted capability falls back to the documented gap")
+        check(capabilities.unavailableReason(for: .updateLimits, on: .apple)?
+                .contains("`container update`") == true,
+              "unreported features still explain the missing update command")
+        check(capabilities.unavailableReason(for: .pause, on: .docker) == nil,
+              "Docker never reports unsupported features")
+        check(RuntimeCapabilities.unknown.supports(.kubernetes, on: .apple) == false,
+              "an older engine without capabilities still keeps Apple gaps gated")
+        check(RuntimeFeature.allCases.contains(.networkConnect)
+                && RuntimeFeature.allCases.contains(.networkDisconnect),
+              "network attach and detach are tracked separately")
     }
 
     static func logFrameParserMatchesDecoderSemantics() {

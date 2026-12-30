@@ -697,12 +697,16 @@ fn stop() -> Result<Value> {
     Ok(json!({ "output": format!("{raw}API: {tunnel}") }))
 }
 
-fn disable(args: &[String]) -> Result<Value> {
-    let delete_data = match args {
-        [] => false,
-        [flag] if flag == "--delete-data" => true,
+fn disable_arguments(args: &[String]) -> Result<bool> {
+    match args {
+        [] => Ok(false),
+        [flag] if flag == "--delete-data" => Ok(true),
         _ => bail!("invalid: expected no arguments or --delete-data"),
-    };
+    }
+}
+
+fn disable(args: &[String]) -> Result<Value> {
+    let delete_data = disable_arguments(args)?;
     let running = vm::is_running();
     ensure!(
         running || !delete_data,
@@ -1561,6 +1565,19 @@ mod tests {
             vec!["other".to_owned()],
         ] {
             assert!(namespace_args(&bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn disable_arguments_match_the_ui_contract() {
+        let no_args: Vec<String> = Vec::new();
+        assert!(!disable_arguments(&no_args).unwrap());
+        assert!(disable_arguments(&["--delete-data".to_owned()]).unwrap());
+        for bad in [
+            vec!["--yes".to_owned()],
+            vec!["--delete-data".to_owned(), "--yes".to_owned()],
+        ] {
+            assert!(disable_arguments(&bad).is_err(), "{bad:?}");
         }
     }
 

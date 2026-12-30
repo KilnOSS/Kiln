@@ -101,8 +101,9 @@ enum UpdateChecker {
         Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.0.0"
     }
 
-    /// One on-demand request. No timer, no polling and no call at launch; the
-    /// caller decides when to ask.
+    /// One request per call, with no timer and no polling. The caller decides
+    /// when to ask: the app may call this once at launch when automatic checks
+    /// are enabled, and Settings calls it on demand.
     static func check(currentVersion: String = currentVersion,
                       session: URLSession = .shared) async -> UpdateStatus {
         var request = URLRequest(url: releasesURL)

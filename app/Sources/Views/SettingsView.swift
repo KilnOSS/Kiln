@@ -360,7 +360,7 @@ struct SettingsView: View {
             switch updateState {
             case .idle:
                 Text("Not checked yet").font(.callout)
-                Text("Nothing is checked automatically; this asks GitHub only when you click.")
+                Text("This asks GitHub only when you click. With automatic checks enabled, Kiln also checks once at launch and never installs anything without asking.")
                     .font(.caption).foregroundStyle(.secondary)
             case .checking:
                 HStack(spacing: 6) {

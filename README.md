@@ -41,8 +41,8 @@ Kiln's engine does not depend on the host Docker CLI or change your active Docke
 - Resource-type-aware Inspect for containers, images, networks and volumes on both providers, including from the command palette and context menus.
 - Stop with Timeout (a chosen 0–300 second grace period) and Kill with a chosen signal (KILL, TERM, INT, HUP, QUIT, USR1, USR2, STOP or CONT) on both providers.
 - Image Tag and Image Push from the Images menu or command palette, with reference validation on both providers. Push and other long transfers use the long-running action timeout.
-- Docker VM container operations: pause/unpause, rename, live CPU/memory limit updates and commit to a new image; Apple Container reports a clear unsupported-runtime error for these.
-- Network connect/disconnect for Docker VM networks, and registry login/logout for both providers (passwords are sent to the engine on stdin, never argv or output).
+- Docker VM container operations: pause/unpause, rename and live CPU/memory limit updates. On Apple Container those row-menu actions are hidden, the ⌘K palette disables them with the missing `container` subcommand and installed CLI version, and engine calls return the same guidance plus the Docker VM option. Commit to image works on both runtimes (Apple Container needs CLI 1.6.0+).
+- Network connect/disconnect for Docker VM networks; Apple Container explains in the palette that its CLI lacks `container network connect` and `container network disconnect`. Registry login/logout works on both providers (passwords are sent to the engine on stdin, never argv or output).
 - One-click PostgreSQL, MySQL, MariaDB, MongoDB, Redis and Valkey containers on either runtime, with localhost-only ports and persistent named volumes.
 - Detached run with optional resource presets, TCP publication, networks, volumes and shared folders.
 - Safe removal with an explicit confirmation (keyboard delete included).
@@ -50,8 +50,8 @@ Kiln's engine does not depend on the host Docker CLI or change your active Docke
 - Per-resource-type storage pruning for stopped containers, unused images, unused networks and unused volumes on both providers, each behind its own destructive confirmation; Docker also offers a full unused-resource prune and a separate build-cache prune.
 - Opt-in Kiln Docker context creation for `docker --context kiln`, Compose and Buildx workflows; Kiln never switches your active context.
 - Optional `kiln.local` domains for published containers, with loopback HTTP/HTTPS links and a local certificate authority.
-- Docker checkpoint listing and creation for running containers, with restore into stopped containers.
-- Opt-in, Docker-only single-node Kubernetes (k3s), with Pods and Services inventories, logs, kubeconfig management and port forwarding.
+- Docker checkpoint listing and creation for running containers, with restore into stopped containers. Apple Container has no `container checkpoint` command and reports that gap in the palette and engine error.
+- Opt-in, Docker-only single-node Kubernetes (k3s), with Pods and Services inventories, logs, kubeconfig management and port forwarding. Apple Container has no Kubernetes cluster runtime and gates those pages and commands with an explicit Docker VM requirement.
 - Full Ubuntu ARM64 Linux machines on QEMU, including stopped-machine clone and portable import/export with refreshed guest/SSH identity.
 - Storage usage summary and image pulling.
 - A native menu-bar extra with on-demand status and quick actions, plus a Settings window (⌘,) for Docker VM CPU and memory.
@@ -77,7 +77,11 @@ The Swift UI is built for Apple Silicon. Only this configuration is tested today
 open .build/Kiln.app
 ```
 
-`build.sh` compiles the optimized Rust engine, builds the Swift app, bundles the helper, ad hoc signs both, and verifies the signature. The local build is not notarized.
+`build.sh` compiles the optimized Rust engine, builds the Swift app, bundles the helper, signs both with a Developer ID identity when one is installed (otherwise any available identity, then ad hoc), and verifies the signature. The local build is not notarized by default.
+
+To notarize locally, install a **Developer ID Application** certificate (requires a paid Apple Developer Program membership), store a `notarytool` profile with `xcrun notarytool store-credentials`, then run `KILN_NOTARY_PROFILE=<profile> ./build.sh` and `KILN_NOTARY_PROFILE=<profile> ./scripts/package.sh`. The app is notarized and stapled before the ZIP and DMG are built, and the DMG is notarized and stapled before checksums are written.
+
+Tagged GitHub releases (`v*`) become Developer ID signed, notarized and stapled automatically when the repository secrets `MACOS_CERTIFICATE_P12`, `MACOS_CERTIFICATE_PASSWORD`, `MACOS_KEYCHAIN_PASSWORD`, `MACOS_SIGN_IDENTITY`, `NOTARY_APPLE_ID`, `NOTARY_TEAM_ID` and `NOTARY_PASSWORD` are configured. Without them the workflow publishes an ad hoc or Apple Development build and says so in the release notes.
 
 ## Using Kiln
 
@@ -87,8 +91,8 @@ open .build/Kiln.app
   - a network, a named volume mounted at `/data`, and a shared folder at `/workspace` (read-only by default; enable **Read-write access** to make it a live read-write mount after confirming).
 - **Images:** pull by reference, then run from the row.
 - **Networks and Volumes:** use `+` to create named resources.
-- **Row menu:** streamed logs, inspection, interactive shell, live stats, restart, stop/start, pause/unpause, rename, live resource limits, commit to image, and checkpoints, plus removal. Pause/unpause, rename, live resource limits and checkpoints are Docker VM only; commit to image works on both runtimes (Apple Container needs CLI 1.6.0+).
-- **Networks:** on the Docker VM, connect or disconnect a container from a network's row menu or context menu without forcing the disconnect. Apple Container networks remain create/list/inspect/remove.
+- **Row menu:** streamed logs, inspection, interactive shell, live stats, restart, stop/start, pause/unpause, rename, live resource limits, commit to image, and checkpoints, plus removal. Pause/unpause, rename, live resource limits and checkpoints are Docker VM only and are hidden on Apple Container; commit to image works on both runtimes (Apple Container needs CLI 1.6.0+). The ⌘K palette keeps unavailable Apple actions visible with the exact reason, such as the installed CLI version lacking a `container pause` command.
+- **Networks:** on the Docker VM, connect or disconnect a container from a network's row menu or context menu without forcing the disconnect. Apple Container networks remain create/list/inspect/remove, and the palette explains the missing connect/disconnect subcommands.
 - **Registry credentials:** use **Kiln → Registry Login…** or **Registry Logout…** from the menu bar or ⌘K palette with either runtime. Login prompts for a registry, username and masked password; the password is streamed to the runtime on standard input and is never stored by Kiln.
 - **Container filesystem:** export a container's root filesystem from its row menu. On Docker, import a filesystem tar from the Containers toolbar to create an image; use **Load Image** on the Images page for OCI archives.
 - **Batch actions:** select multiple containers with ⌘-click or Shift-click, then start, stop, restart or remove them from the toolbar. Start/stop/restart require every selected container to be in the matching state.
@@ -122,6 +126,7 @@ Works directly on the Mac through Apple's runtime. Use the sidebar power menu to
 - **Storage Usage → Prune** supports per-type pruning, **Unused Resources…** (stopped containers, unused images, networks and anonymous volumes), and **Build Cache…** (deletes Apple's shared builder container; it is recreated on the next build).
 - **Runtime Actions → Clean Share Cache** removes Kiln's staged Compose share copies under `~/.kiln/shares` on both runtimes.
 - **Commit to Image…** appears in the container row menu. It requires Apple Container 1.6.0 or newer; older CLIs get an explicit upgrade error.
+- Kiln queries provider capabilities for the selected runtime. Apple Container CLI 1.8.0 has no `pause`, `unpause`, `rename`, `update`, `network connect`, `network disconnect` or `checkpoint` subcommands and no Kubernetes runtime, so those actions stay disabled in the palette with the installed CLI version and missing command named; engine calls return the same explanation and suggest the Docker VM or a newer Apple Container release.
 
 ### Kiln Docker VM (optional)
 
@@ -162,7 +167,7 @@ Both providers keep separate storage. Switching providers does not stop either o
 
 ### Kubernetes (Docker VM only)
 
-Kubernetes is opt-in and runs k3s inside the Kiln Docker VM; it does not start with the VM. The app can set up and start the cluster, manage its kubeconfig, browse Pods and Services, view pod logs, and forward service ports. It uses additional guest resources; Apple Container does not provide this feature.
+Kubernetes is opt-in and runs k3s inside the Kiln Docker VM; it does not start with the VM. The app can set up and start the cluster, manage its kubeconfig, browse Pods and Services, view pod logs, and forward service ports. It uses additional guest resources; Apple Container does not provide a Kubernetes runtime, so Kubernetes pages stay hidden and palette entries are disabled with that explanation.
 
 ## Architecture
 
@@ -195,9 +200,9 @@ kiln-engine (Rust)
 - No x86 emulation or multi-architecture image builds.
 - Checkpoints require Docker experimental support and CRIU in the guest.
 - Docker bind mounts are staged read-only by default; live read-write sharing is opt-in for a configured root.
-- Kubernetes, container pause/unpause, rename, live resource limits, network connect/disconnect and CRIU checkpoints are available only with the Docker VM; Apple Container does not expose those commands.
+- Kubernetes, container pause/unpause, rename, live resource limits, network connect/disconnect and CRIU checkpoints are available only with the Docker VM. Apple Container CLI 1.8.0 has no `pause`, `unpause`, `rename`, `update`, `network connect`, `network disconnect` or `checkpoint` subcommands and no k3s runtime; the app disables or hides those actions and names the missing command and CLI version in the palette and engine errors, suggesting the Docker VM or a newer Apple Container release.
 - Apple Container trim disk needs CLI 1.4.1+ and commit to image needs CLI 1.6.0+; older installed CLIs report the required version instead of falling back to Docker.
-- The app is ad hoc signed and not notarized.
+- Local builds and releases built without signing secrets are ad hoc or Apple Development signed and not notarized; notarized releases require a paid Apple Developer Program membership and the configured release secrets.
 
 ## Roadmap
 

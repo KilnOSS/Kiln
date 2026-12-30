@@ -33,6 +33,10 @@ struct Workspace: View {
     @State private var k8sStatuses: [String] = []
     @State private var refresh = UUID()
     @State private var snapshot: Reply?
+    /// Feature availability reported by the engine for the selected runtime.
+    /// Apple Container never exposes commands its CLI lacks; the palette uses
+    /// the reason to explain the gap instead of offering a failing action.
+    @State private var capabilities = RuntimeCapabilities.unknown
     /// Derived table rows. Rebuilt only when snapshot, query or sort changes, so
     /// unrelated state (busy, sheets, message) never re-filters or re-sorts.
     @State private var rows: [Row] = []
@@ -95,6 +99,7 @@ struct Workspace: View {
     @State private var machineDelete: Item?
     @State private var checkpointTarget: Item?
     @State private var confirmStop = false
+    @State private var confirmK8sDisable = false
     @State private var confirmDelete = false
     @State private var confirmBatchDelete = false
     @State private var removal: RemovalRequest?
@@ -279,6 +284,18 @@ struct Workspace: View {
         }
         .confirmationDialog(stopTitle, isPresented: $confirmStop, titleVisibility: .visible) {
             Button("Stop runtime", role: .destructive) { act("Stop", ["shutdown"]) }
+        }
+        .confirmationDialog(
+            "Uninstall Kubernetes?",
+            isPresented: $confirmK8sDisable,
+            titleVisibility: .visible
+        ) {
+            Button("Uninstall Kubernetes", role: .destructive) {
+                act("Kubernetes", ["k8s-disable"])
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Removes the k3s service, tunnels and Kiln's Kubernetes host state. The cluster datastore is kept.")
         }
         .confirmationDialog(
             removalTitle,
@@ -584,11 +601,22 @@ struct Workspace: View {
         .task(id: runtime.rawValue + resource.rawValue + refresh.uuidString) {
             await loadSection()
         }
+        .task(id: runtime.rawValue) {
+            await loadCapabilities()
+        }
         .onAppear {
             // Kubernetes pages are Docker-only; a restored selection must not
             // point at them when the Apple runtime is selected.
             if runtime == .apple && resource.isKubernetes { resource = .containers }
         }
+    }
+
+    private func loadCapabilities() async {
+        let provider = runtime
+        let reply = await Reply.request(provider, ["capabilities"])
+        guard !Task.isCancelled, runtime == provider,
+              reply.error == nil, let reported = reply.capabilities else { return }
+        capabilities = reported
     }
 
     private func loadSection() async {
@@ -709,7 +737,8 @@ struct Workspace: View {
                 || statsTarget != nil || logsTarget != nil || shellTarget != nil || debugShellTarget != nil
                 || guestShellShown
                 || logTarget != nil || kubeconfig != nil || forwardRequest != nil,
-            paletteVisible: showPalette
+            paletteVisible: showPalette,
+            capabilities: capabilities
         )
     }
 
@@ -824,7 +853,7 @@ struct Workspace: View {
                     busy: busy,
                     onStart: { act("Kubernetes", ["k8s-start"]) },
                     onEnable: { act("Kubernetes", ["k8s-enable"]) },
-                    onDisable: { act("Kubernetes", ["k8s-disable", "--yes"]) },
+                    onDisable: { confirmK8sDisable = true },
                     onKubeconfig: { fetchKubeconfig() }
                 )
                 K8sNamespaceBar(namespace: $k8sNamespace, statuses: k8sStatuses, status: $k8sStatusFilter)
@@ -1229,6 +1258,9 @@ struct Workspace: View {
         composeError = nil
         composeOutput = nil
         k8sStatus = nil
+        if capabilities.runtime != new.rawValue {
+            capabilities = .unknown
+        }
         if new == .apple && resource.isKubernetes {
             resource = .containers
         }

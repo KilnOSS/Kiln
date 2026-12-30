@@ -1,9 +1,12 @@
 use crate::{
-    engine::model::{human_bytes, publish, target},
-    providers::share,
+    engine::{
+        model::{human_bytes, publish, target},
+        output::checked,
+    },
+    providers::{command, share},
 };
 use anyhow::{bail, ensure, Context, Result};
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use std::path::Path;
 
 /// Build a local image with Apple's runtime. The platform is pinned to
@@ -246,6 +249,132 @@ pub(crate) fn disk_summary(items: &[Value]) -> String {
         })
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+/// Feature keys reported by the Apple provider's `capabilities` action. The
+/// UI matches these exact spellings to disable actions that Apple Container's
+/// CLI does not expose instead of letting them fail after the fact.
+const CAPABILITY_FEATURES: [&str; 8] = [
+    "kubernetes",
+    "pause",
+    "unpause",
+    "rename",
+    "updateLimits",
+    "networkConnect",
+    "networkDisconnect",
+    "checkpoints",
+];
+
+/// Parse the version out of `container --version`, which prints a line like
+/// `container CLI version 1.8.0 (build: release, commit: 762220b)`. Returns
+/// None for unexpected output so a UI hint never echoes arbitrary text.
+pub(crate) fn parse_cli_version(raw: &str) -> Option<String> {
+    let line = raw.lines().next()?.trim();
+    let mut tokens = line.split_whitespace();
+    while let Some(token) = tokens.next() {
+        if !token.eq_ignore_ascii_case("version") {
+            continue;
+        }
+        if let Some(candidate) = tokens.next() {
+            let candidate = candidate.trim_matches(|c: char| {
+                !(c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '+')
+            });
+            if !candidate.is_empty()
+                && candidate.len() <= 32
+                && candidate.chars().any(|c| c.is_ascii_digit())
+            {
+                return Some(candidate.to_owned());
+            }
+        }
+    }
+    None
+}
+
+/// Installed Apple Container CLI version, or None when the binary is missing
+/// or prints an unexpected format. Capability reporting stays usable without
+/// it; only the wording of the explanation becomes more general.
+pub(crate) fn cli_version() -> Option<String> {
+    let mut cmd = command(false, &["--version"]).ok()?;
+    checked(&mut cmd)
+        .ok()
+        .and_then(|raw| parse_cli_version(&raw))
+}
+
+fn cli_label(version: Option<&str>) -> String {
+    match version {
+        Some(version) => format!("Apple Container CLI {version}"),
+        None => "The installed Apple Container CLI".to_owned(),
+    }
+}
+
+/// Runtime feature availability. Every entry names the missing `container`
+/// subcommand so the UI can explain the gap accurately instead of only
+/// saying "Docker only".
+pub(crate) fn capabilities(docker: bool) -> Value {
+    capabilities_with_version(docker, if docker { None } else { cli_version() })
+}
+
+pub(crate) fn capabilities_with_version(docker: bool, version: Option<String>) -> Value {
+    let mut features = Map::new();
+    if docker {
+        for key in CAPABILITY_FEATURES {
+            features.insert(key.to_owned(), json!({"available": true}));
+        }
+        return json!({
+            "runtime": "docker",
+            "cliVersion": Value::Null,
+            "features": features,
+        });
+    }
+
+    let cli = cli_label(version.as_deref());
+    let missing = |command: &str, detail: &str| {
+        json!({
+            "available": false,
+            "reason": format!(
+                "{cli} has no `container {command}` command{detail}. Use the Kiln Docker VM."
+            ),
+        })
+    };
+    features.insert("kubernetes".to_owned(), json!({
+        "available": false,
+        "reason": "Kubernetes (k3s) runs only in the Kiln Docker VM; Apple Container has no Kubernetes cluster runtime.",
+    }));
+    features.insert("pause".to_owned(), missing("pause", ""));
+    features.insert("unpause".to_owned(), missing("unpause", ""));
+    features.insert("rename".to_owned(), missing("rename", ""));
+    features.insert(
+        "updateLimits".to_owned(),
+        missing("update", " for live CPU and memory limit changes"),
+    );
+    features.insert(
+        "networkConnect".to_owned(),
+        missing(
+            "network connect",
+            " for attaching a container; networks can only be chosen when a container is created",
+        ),
+    );
+    features.insert(
+        "networkDisconnect".to_owned(),
+        missing(
+            "network disconnect",
+            " for detaching a container; networks can only be chosen when a container is created",
+        ),
+    );
+    features.insert(
+        "checkpoints".to_owned(),
+        json!({
+            "available": false,
+            "reason": format!(
+                "{cli} has no `container checkpoint` commands and does not support CRIU checkpoint/restore. Use the Kiln Docker VM."
+            ),
+        }),
+    );
+    json!({
+        "runtime": "apple",
+        "cliVersion": version,
+        "features": features,
+    })
 }
 
 /// Maximum number of host folders one Apple container can bind-mount.
@@ -1023,6 +1152,70 @@ mod tests {
                 copy_paths(container, source, destination).is_err(),
                 "{container} {source} {destination} should be rejected"
             );
+        }
+    }
+
+    #[test]
+    fn cli_version_parses_apple_output_and_rejects_noise() {
+        assert_eq!(
+            parse_cli_version("container CLI version 1.8.0 (build: release, commit: 762220b)\n"),
+            Some("1.8.0".to_owned())
+        );
+        assert_eq!(
+            parse_cli_version("container CLI version 1.9.0-rc1"),
+            Some("1.9.0-rc1".to_owned())
+        );
+        assert_eq!(parse_cli_version(""), None);
+        assert_eq!(parse_cli_version("unknown output"), None);
+        assert_eq!(parse_cli_version("version not-a-number"), None);
+        assert_eq!(
+            parse_cli_version(&format!("version {}", "9".repeat(64))),
+            None
+        );
+    }
+
+    #[test]
+    fn capabilities_report_missing_apple_commands() {
+        let apple = capabilities_with_version(false, Some("1.8.0".to_owned()));
+        assert_eq!(apple["runtime"], "apple");
+        assert_eq!(apple["cliVersion"], "1.8.0");
+        for (key, command) in [
+            ("pause", "container pause"),
+            ("unpause", "container unpause"),
+            ("rename", "container rename"),
+            ("updateLimits", "container update"),
+            ("networkConnect", "container network connect"),
+            ("networkDisconnect", "container network disconnect"),
+            ("checkpoints", "container checkpoint"),
+        ] {
+            let feature = &apple["features"][key];
+            assert_eq!(feature["available"], false, "{key}");
+            let reason = feature["reason"].as_str().unwrap_or_default();
+            assert!(
+                reason.contains("Apple Container CLI 1.8.0"),
+                "{key}: {reason}"
+            );
+            assert!(reason.contains(command), "{key}: {reason}");
+            assert!(reason.contains("Kiln Docker VM"), "{key}: {reason}");
+        }
+        let kubernetes = &apple["features"]["kubernetes"];
+        assert_eq!(kubernetes["available"], false);
+        assert!(kubernetes["reason"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("Docker VM"));
+
+        let unknown = capabilities_with_version(false, None);
+        assert!(unknown["cliVersion"].is_null());
+        assert!(unknown["features"]["pause"]["reason"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("The installed Apple Container CLI"));
+
+        let docker = capabilities_with_version(true, None);
+        assert_eq!(docker["runtime"], "docker");
+        for key in CAPABILITY_FEATURES {
+            assert_eq!(docker["features"][key]["available"], true, "{key}");
         }
     }
 

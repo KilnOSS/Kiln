@@ -174,7 +174,7 @@ final class Payload {}
 
         // The tuned default lifetime serves warm entries, and an explicit
         // invalidate (Refresh, runtime switch or mutation) bypasses them.
-        precondition(Inventory.defaultLifetime == .seconds(20))
+        precondition(Inventory.defaultLifetime == .seconds(45))
         let tuned = Inventory()
         let tunedCalls = Counter()
         for _ in 0..<2 {
