@@ -1,5 +1,5 @@
-use super::*;
 use super::launch::MAX_SHARES;
+use super::*;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 #[test]

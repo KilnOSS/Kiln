@@ -214,4 +214,3 @@ pub(crate) fn docker_prefix() -> &'static str {
     }
     prefix
 }
-

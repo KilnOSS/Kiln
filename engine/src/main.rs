@@ -907,6 +907,5 @@ fn main() {
     }
 }
 
-
 #[cfg(test)]
 mod cli_tests;

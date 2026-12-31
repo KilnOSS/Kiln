@@ -357,4 +357,3 @@ pub(super) fn pod_logs(args: &[String]) -> Result<Value> {
     let output = checked(&mut kubectl(&argv)?).context("kubectl logs")?;
     Ok(json!({ "output": output }))
 }
-

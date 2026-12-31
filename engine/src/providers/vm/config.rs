@@ -103,7 +103,11 @@ pub(super) fn host_memory_mib() -> Option<u32> {
 /// the host RAM (the machine provider's cap), errors here with the actual
 /// numbers instead of thrashing the host or failing inside QEMU. The guest
 /// disk is untouched; editing `~/.kiln/vm.json` and retrying is the fix.
-pub(super) fn validate_resources(config: &VmConfig, cpus: u32, host_memory_mib: Option<u32>) -> Result<()> {
+pub(super) fn validate_resources(
+    config: &VmConfig,
+    cpus: u32,
+    host_memory_mib: Option<u32>,
+) -> Result<()> {
     ensure!(
         CPU_RANGE.contains(&config.cpus),
         "vm.json cpus {} is outside {}..={}",
@@ -366,4 +370,3 @@ pub(super) fn rw_share_args(share: &LiveShare) -> Result<Vec<String>> {
         ),
     ])
 }
-

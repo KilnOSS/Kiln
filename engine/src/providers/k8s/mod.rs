@@ -19,7 +19,6 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-
 mod cluster;
 mod forward;
 mod resources;
@@ -398,7 +397,6 @@ pub(super) fn namespace_args(args: &[String]) -> Result<Vec<String>> {
     }
 }
 
-
 // ---------------------------------------------------------------------------
 // Dispatcher
 // ---------------------------------------------------------------------------
@@ -419,4 +417,3 @@ pub(crate) fn run(action: &str, args: &[String]) -> Result<Value> {
         _ => bail!("Unsupported action"),
     }
 }
-

@@ -31,7 +31,10 @@ mod runtime;
 #[cfg(test)]
 mod tests;
 
-use actions::{create, delete, list, logs, machine_devices, set_passthrough, set_resources, ssh_config_action, start, stop, catalog};
+use actions::{
+    catalog, create, delete, list, logs, machine_devices, set_passthrough, set_resources,
+    ssh_config_action, start, stop,
+};
 use package::{clone_machine, export_machine, import_machine, list_snapshots, manage_snapshot};
 
 pub(super) const QEMU: &str = "/opt/homebrew/bin/qemu-system-aarch64";
@@ -394,7 +397,6 @@ pub(super) fn can_bind(port: u16) -> bool {
     TcpListener::bind(("127.0.0.1", port)).is_ok()
 }
 
-
 pub(crate) fn run(action: &str, args: &[String]) -> Result<Value> {
     match action {
         "list" => list(),
@@ -442,4 +444,3 @@ pub(crate) fn error_code(message: &str) -> &'static str {
     }
     super::error_code(message)
 }
-

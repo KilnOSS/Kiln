@@ -88,7 +88,11 @@ pub(crate) fn nonempty(value: &str) -> Option<String> {
     (!value.is_empty()).then(|| value.to_owned())
 }
 
-pub(crate) fn network_create_args(docker: bool, name: &str, options: &[String]) -> Result<Vec<String>> {
+pub(crate) fn network_create_args(
+    docker: bool,
+    name: &str,
+    options: &[String],
+) -> Result<Vec<String>> {
     let (ipv6, subnet) = match options {
         [] => (false, None),
         [flag] if flag == "--ipv6" => (true, None),
@@ -398,7 +402,11 @@ pub(crate) fn apple_help(subcommand: &str) -> Result<String> {
 /// names the missing `container` subcommand, the installed CLI version when
 /// it can be read, and both ways out: use the Docker VM or update Apple
 /// Container if a newer release adds the command.
-pub(crate) fn apple_missing_command_message(version: Option<&str>, feature: &str, command: &str) -> String {
+pub(crate) fn apple_missing_command_message(
+    version: Option<&str>,
+    feature: &str,
+    command: &str,
+) -> String {
     let cli = match version {
         Some(version) => format!("Apple Container CLI {version}"),
         None => "The installed Apple Container CLI".to_owned(),
@@ -433,4 +441,3 @@ pub(crate) fn running_ids(raw: &str) -> Result<Vec<String>> {
         })
         .collect()
 }
-

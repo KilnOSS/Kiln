@@ -1,9 +1,9 @@
 use super::{
     add_docker_host_gateway, apple_missing_command_message, checkpoint_name, container_name,
     dashboard_runtime_details, dashboard_stats, delete_target, image_reference,
-    network_create_args, parse_password, registry_login_args, registry_server,
-    registry_username, require_apple_subcommand, resource_limits, run, run_steps, running_ids,
-    runtime_running, Outcome, APPLE_PRUNE_STEPS, MAX_PASSWORD_BYTES,
+    network_create_args, parse_password, registry_login_args, registry_server, registry_username,
+    require_apple_subcommand, resource_limits, run, run_steps, running_ids, runtime_running,
+    Outcome, APPLE_PRUNE_STEPS, MAX_PASSWORD_BYTES,
 };
 
 #[test]
@@ -81,8 +81,7 @@ fn network_creation_rejects_invalid_ipv6_options() {
     assert!(network_create_args(false, "dev", &["--ipv6".to_owned()]).is_err());
     for subnet in ["192.0.2.0/24", "fd00::/129", "fd00::/zero", "not-cidr"] {
         assert!(
-            network_create_args(true, "dev", &["--ipv6".to_owned(), subnet.to_owned()])
-                .is_err(),
+            network_create_args(true, "dev", &["--ipv6".to_owned(), subnet.to_owned()]).is_err(),
             "accepted {subnet}"
         );
     }
@@ -192,9 +191,7 @@ fn inspect_kill_and_prune_validate_before_any_runtime_call() {
             .contains("Unsupported resource type"));
         assert!(error(&[provider, "inspect-resource", "image"])
             .contains("Expected a resource type and an id"));
-        assert!(
-            error(&[provider, "prune-resource", "pod"]).contains("Unsupported resource type")
-        );
+        assert!(error(&[provider, "prune-resource", "pod"]).contains("Unsupported resource type"));
         assert!(error(&[provider, "prune-resource"]).contains("Expected a resource type"));
         assert!(error(&[provider, "kill"]).contains("Expected a container name"));
         assert!(error(&[provider, "kill", "web", "SIGBOGUS"]).contains("Signal must be one of"));
@@ -398,8 +395,9 @@ fn container_operations_are_docker_only_and_validate_arguments() {
     assert!(error(&["docker", "commit", "web", "-bad"]).contains("Expected"));
     assert!(error(&["docker", "network-connect", "dev"]).contains("Expected"));
     assert!(error(&["docker", "network-connect", "-dev", "web"]).contains("Expected"));
-    assert!(error(&["apple", "registry-login", "https://x", "me"])
-        .contains("Enter a registry host"));
+    assert!(
+        error(&["apple", "registry-login", "https://x", "me"]).contains("Enter a registry host")
+    );
     assert!(error(&["docker", "registry-login", "ghcr.io", "bad user"]).contains("username"));
     assert!(error(&["apple", "registry-logout", "https://x"]).contains("Enter a registry host"));
     assert!(error(&["docker", "registry-logout"]).contains("Expected"));

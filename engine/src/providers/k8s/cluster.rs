@@ -1,6 +1,6 @@
-use super::*;
 use super::forward::{api_tunnel_pid, ensure_api_tunnel, stop_all_forwards, stop_api_tunnel};
 use super::resources::now_secs;
+use super::*;
 
 // ---------------------------------------------------------------------------
 // Kubeconfig: a strict extractor plus a fixed writer, never a YAML parser
@@ -373,4 +373,3 @@ pub(crate) fn stop_quietly() {
     let _ = stop_api_tunnel();
     let _ = stop_all_forwards();
 }
-

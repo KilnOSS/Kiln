@@ -443,4 +443,3 @@ pub(super) fn dir_size(path: &Path) -> u64 {
     }
     total
 }
-

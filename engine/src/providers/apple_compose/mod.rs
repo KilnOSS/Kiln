@@ -13,9 +13,9 @@ pub(crate) mod state;
 mod tests;
 pub(crate) mod yaml;
 
-use self::health::{health_cell, now_unix, wait_healthy, MAX_UP_HEALTH_WAIT};
 #[cfg(test)]
 use self::health::{age, blocked_dependents, blocked_sentence, probe_args, should_log, snippet};
+use self::health::{health_cell, now_unix, wait_healthy, MAX_UP_HEALTH_WAIT};
 use self::model::{Condition, HealthTest, Healthcheck};
 use crate::engine::output::checked;
 use crate::providers::vm;

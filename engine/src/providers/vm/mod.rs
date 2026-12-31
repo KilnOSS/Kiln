@@ -91,7 +91,6 @@ pub(crate) fn root() -> Result<PathBuf> {
 /// The master lives for the whole VM session (it exits when the guest does),
 /// so the ~50 ms handshake is paid once instead of after every idle pause.
 /// That is a transport cache, not a daemon: no Kiln process stays running.
-
 mod config;
 mod process;
 mod ssh;
@@ -231,7 +230,8 @@ pub(crate) fn start() -> Result<String> {
     let provisioned_now = !provisioned(&home);
     if provisioned_now {
         checked(
-            Command::new("/bin/bash").args(["-c", include_str!("../../../../runtime/provision.sh")]),
+            Command::new("/bin/bash")
+                .args(["-c", include_str!("../../../../runtime/provision.sh")]),
         )?;
     }
     for name in ["disk.qcow2", "ubuntu.img"] {
@@ -306,7 +306,6 @@ pub(crate) fn start() -> Result<String> {
     super::forward::restore(&home)?;
     Ok(message)
 }
-
 
 #[cfg(test)]
 mod tests;

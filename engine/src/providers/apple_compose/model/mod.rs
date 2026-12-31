@@ -10,7 +10,6 @@ mod fields;
 #[cfg(test)]
 mod tests;
 
-
 use self::fields::{depends_on, healthcheck, ports, volume_refs};
 use super::yaml::Node;
 use anyhow::{bail, ensure, Context, Result};

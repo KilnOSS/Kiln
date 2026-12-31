@@ -633,4 +633,3 @@ pub(super) fn used_ports(root: &Path) -> HashSet<u16> {
     }
     used
 }
-

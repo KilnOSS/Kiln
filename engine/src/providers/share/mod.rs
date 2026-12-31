@@ -395,6 +395,5 @@ pub(crate) fn split_docker_args(args: &[String]) -> (Vec<String>, Vec<String>) {
     (options, args[index..].to_vec())
 }
 
-
 #[cfg(test)]
 mod tests;

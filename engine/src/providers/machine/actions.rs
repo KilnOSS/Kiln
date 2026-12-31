@@ -1,5 +1,5 @@
-use super::*;
 use super::runtime::*;
+use super::*;
 
 pub(super) fn machine_item(dir: &Path, machine: &Machine, state: &str) -> Value {
     json!({
@@ -141,7 +141,6 @@ pub(super) fn create(args: &[String]) -> Result<Value> {
         "output": format!("Created {name} (Ubuntu {}) on SSH port {port}. It is stopped.", UBUNTU.version),
     }))
 }
-
 
 pub(super) fn machine_devices() -> Result<Value> {
     let mut serial = Vec::new();

@@ -1,8 +1,13 @@
-use super::*;
 use super::actions::machine_item;
 use super::runtime::*;
+use super::*;
 
-pub(super) fn cloned_config(source: &Machine, name: &str, ssh_port: u16, created_at: String) -> Machine {
+pub(super) fn cloned_config(
+    source: &Machine,
+    name: &str,
+    ssh_port: u16,
+    created_at: String,
+) -> Machine {
     Machine {
         name: name.to_owned(),
         ssh_port,
@@ -542,4 +547,3 @@ pub(super) fn manage_snapshot(args: &[String], operation: &str) -> Result<Value>
         _ => bail!("Unsupported snapshot operation"),
     }
 }
-

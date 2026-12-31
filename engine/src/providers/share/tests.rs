@@ -31,8 +31,7 @@ fn temp_home(label: &str) -> PathBuf {
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    let dir =
-        env::temp_dir().join(format!("kiln-share-{}-{label}-{nanos}", std::process::id()));
+    let dir = env::temp_dir().join(format!("kiln-share-{}-{label}-{nanos}", std::process::id()));
     fs::create_dir_all(&dir).unwrap();
     fs::canonicalize(&dir).unwrap()
 }
