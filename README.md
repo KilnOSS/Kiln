@@ -182,9 +182,9 @@ kiln-engine (Rust)
 
 ## Project layout
 
-- `app/Sources` - the SwiftUI app: `KilnApp.swift`, `Workspace.swift`, `Inventory.swift`, plus `Models/` and `Views/`.
+- `app/Sources` - the SwiftUI app: `KilnApp.swift`, `Workspace/`, `Inventory/`, `Models/` (including `Models/Command/`), and `Views/`.
 - `app/Tests` - standalone Swift tests for inventory, terminal and feature state models.
-- `engine/src` - the Rust engine, organised as modules rather than one file; provider-specific code lives under the `providers/` module (Apple and Docker). The module tree is still being split up, so treat it as a set of modules, not fixed file names.
+- `engine/src` - the Rust engine: `main.rs`, `cli_helpers.rs`, `cli_tests.rs`, `context.rs`, `engine/`, and `providers/` (`apple/`, `apple_compose/`, `devcontainer/`, `k8s/`, `machine/`, `share/`, `vm/`, and sibling helpers).
 - `runtime/` - `provision.sh`, the Docker guest provisioning script embedded into the engine at build time.
 - `build.sh` - compiles the optimized Rust engine and Swift app, bundles the helper, ad hoc signs both and verifies the signature.
 

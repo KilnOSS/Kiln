@@ -2,7 +2,7 @@ mod launch;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use launch::{launch, MAX_SHARES};
+pub(crate) use launch::launch;
 
 use crate::{
     engine::{

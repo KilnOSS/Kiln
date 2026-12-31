@@ -3,13 +3,11 @@ use anyhow::{bail, ensure, Context, Result};
 use std::{
     env, fs,
     fs::{File, OpenOptions},
-    io::Write as _,
     ops::RangeInclusive,
-    os::unix::{ffi::OsStrExt, fs::OpenOptionsExt},
+    os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
-    thread,
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    process::Command,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 /// Guest resources written to `~/.kiln/vm.json`. Anything outside these
@@ -98,7 +96,7 @@ mod config;
 mod process;
 mod ssh;
 
-pub(crate) use config::{configured_resources, configured_rw_shares, rw_share_root};
+pub(crate) use config::{configured_resources, configured_rw_shares};
 pub(crate) use process::{parse_pid, process_exists};
 pub(crate) use ssh::{docker_prefix, ssh, ssh_options, ssh_tty};
 

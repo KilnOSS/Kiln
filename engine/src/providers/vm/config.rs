@@ -1,8 +1,8 @@
 use super::{
-    home, root, LiveShare, VmConfig, CPU_RANGE, DEFAULT_CPUS, DEFAULT_MEMORY_MIB, IO_THREAD,
+    root, LiveShare, VmConfig, CPU_RANGE, DEFAULT_CPUS, DEFAULT_MEMORY_MIB, IO_THREAD,
     MAX_RW_SHARES, MEMORY_RANGE, NETDEV, SSH_PORT,
 };
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{ensure, Context, Result};
 use std::{
     fs,
     ops::RangeInclusive,

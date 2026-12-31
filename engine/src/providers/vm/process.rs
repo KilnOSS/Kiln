@@ -1,10 +1,10 @@
 use super::{
-    ssh::{probe_ready, ready, CONTROL_DIR},
+    ssh::{probe_ready, CONTROL_DIR},
     BOOT_LOG_TAIL_CHARS, BOOT_LOG_TAIL_LINES, BOOT_POLL,
 };
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{bail, Context, Result};
 use std::{
-    fs::{self, File, OpenOptions},
+    fs::{self, OpenOptions},
     io::Write as _,
     os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},

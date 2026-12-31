@@ -10,7 +10,6 @@ mod fields;
 #[cfg(test)]
 mod tests;
 
-pub use fields::{parse_port, parse_volume};
 
 use self::fields::{depends_on, healthcheck, ports, volume_refs};
 use super::yaml::Node;

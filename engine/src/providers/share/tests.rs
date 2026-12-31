@@ -1,4 +1,4 @@
-use super::stage::{already_staged, dir_size, path_tag, stage_id, stage_into, temp_dir};
+use super::stage::{already_staged, path_tag, stage_id};
 use super::*;
 #[test]
 fn docker_options_precede_the_image() {
@@ -20,7 +20,6 @@ fn docker_options_precede_the_image() {
     assert_eq!(split_docker_args(&labelled).0, ["--label=a=b"]);
 }
 
-use super::*;
 use std::{
     env,
     os::unix::fs::MetadataExt,

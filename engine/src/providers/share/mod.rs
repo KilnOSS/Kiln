@@ -8,15 +8,8 @@
 use super::vm;
 use anyhow::{bail, ensure, Context, Result};
 use std::{
-    fs::{self, File, OpenOptions},
-    io::{Read, Write},
-    os::unix::{
-        ffi::OsStrExt,
-        fs::{OpenOptionsExt, PermissionsExt},
-    },
+    fs::{self},
     path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
-    time::{SystemTime, UNIX_EPOCH},
 };
 
 /// Directory under `~/.kiln` that QEMU exports. Fixed, never user-controlled.

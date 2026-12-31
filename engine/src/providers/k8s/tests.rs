@@ -3,7 +3,6 @@ use super::cluster::*;
 use super::forward::*;
 use super::resources::*;
 
-    use super::*;
 
     #[test]
     fn pins_are_well_formed() {

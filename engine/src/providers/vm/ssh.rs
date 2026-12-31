@@ -1,5 +1,5 @@
-use super::{is_running, restrict, root, temp_file, SSH_PORT};
-use anyhow::{bail, ensure, Context, Result};
+use super::{is_running, restrict, root, SSH_PORT};
+use anyhow::{Context, Result};
 use std::{
     fs,
     path::{Path, PathBuf},

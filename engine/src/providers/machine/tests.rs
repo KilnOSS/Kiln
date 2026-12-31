@@ -3,7 +3,6 @@ use super::actions::*;
 use super::package::*;
 use super::runtime::*;
 
-    use super::*;
 
     fn sample() -> Machine {
         Machine {
