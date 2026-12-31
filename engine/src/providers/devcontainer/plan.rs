@@ -71,8 +71,8 @@ fn resolve_mount(spec: MountSpec, home: &Path) -> Result<ResolvedMount> {
                 .to_str()
                 .context("A devcontainer mount path is not valid UTF-8")?;
             ensure!(
-                !host_text.contains(':'),
-                "Mount host paths containing ':' are not supported: {host_text}"
+                !host_text.contains([':', ',', '\n', '\r', '\0']),
+                "Mount host paths containing ':', ',', or control characters are not supported: {host_text}"
             );
             let canonical = share::validate_source(host_text, home)?;
             if !spec.read_only {

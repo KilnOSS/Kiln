@@ -51,15 +51,14 @@ pub(super) fn register_docker_ports(plan: &Plan, root: &Path) -> Result<()> {
     if plan.ports.is_empty() {
         return Ok(());
     }
-    let mut ledger = forward::load(root);
+    let original_ledger = forward::load(root);
+    let mut ledger = original_ledger.clone();
     let mut added: Vec<u16> = Vec::new();
-    let rollback = |added: &[u16], ledger: &[forward::Forward]| {
+    let rollback = |added: &[u16]| {
         for host in added {
             let _ = forward::remove_forward(*host);
         }
-        let mut ledger = ledger.to_vec();
-        ledger.retain(|entry| entry.container != plan.container);
-        let _ = forward::save(root, &ledger);
+        let _ = forward::save(root, &original_ledger);
     };
     for (host, guest) in &plan.ports {
         let step = (|| -> Result<()> {
@@ -70,7 +69,7 @@ pub(super) fn register_docker_ports(plan: &Plan, root: &Path) -> Result<()> {
             Ok(())
         })();
         if let Err(error) = step {
-            rollback(&added, &ledger);
+            rollback(&added);
             return Err(error);
         }
         added.push(*host);
@@ -82,7 +81,7 @@ pub(super) fn register_docker_ports(plan: &Plan, root: &Path) -> Result<()> {
         });
     }
     if let Err(error) = forward::save(root, &ledger) {
-        rollback(&added, &ledger);
+        rollback(&added);
         return Err(error);
     }
     Ok(())

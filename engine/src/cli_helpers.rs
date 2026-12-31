@@ -143,7 +143,7 @@ pub(crate) fn delete_target(args: &[String]) -> Result<(&str, &str)> {
 pub(crate) fn human_bytes(bytes: u64) -> String {
     const KIB: f64 = 1024.0;
     let value = bytes as f64;
-    for (unit, threshold) in [("KiB", KIB), ("MiB", KIB * KIB), ("GiB", KIB * KIB * KIB)] {
+    for (unit, threshold) in [("GiB", KIB * KIB * KIB), ("MiB", KIB * KIB), ("KiB", KIB)] {
         if value >= threshold {
             return format!("{:.1} {unit}", value / threshold);
         }

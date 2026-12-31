@@ -231,6 +231,12 @@ struct FeatureModelTests {
         )
         check(details.health == "healthy" && details.restartCount == 2,
               "runtime inspection details parse nested Docker fields")
+
+        let fallbackDetails = ContainerRuntimeDetails.parse(
+            #"{"State":{"Health":{"Status":null}},"state":{"health":{"status":"unhealthy"}},"RestartCount":null,"restartCount":4}"#
+        )
+        check(fallbackDetails.health == "unhealthy" && fallbackDetails.restartCount == 4,
+              "runtime inspection details skip explicit nulls when checking fallback paths")
     }
 
     static func containerOperationsAndPauseState() {

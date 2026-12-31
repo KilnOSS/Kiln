@@ -224,7 +224,7 @@ struct DevContainersSheet: View {
             }
             if let mounts = plan.devcontainerMounts, !mounts.isEmpty {
                 planRowLabel("Mounts")
-                ForEach(mounts, id: \.target) { mount in
+                ForEach(Array(mounts.enumerated()), id: \.offset) { _, mount in
                     let access = (mount.readOnly ?? false) ? "read-only" : "read-write"
                     let kind = mount.kind.map { "\($0), " } ?? ""
                     planRow(mount.target, "\(mount.source) (\(kind)\(access))")
@@ -406,7 +406,8 @@ struct DevContainersSheet: View {
             }
             plan = reply.items?.first
             output = reply.output ?? ""
-            createdContainer = plan?.devcontainerContainer ?? plan?.key
+            let name = plan?.devcontainerContainer ?? plan?.key
+            createdContainer = (name?.isEmpty == false) ? name : nil
             onUpFinished(selectedProvider)
             AccessibilityNotification.Announcement(
                 createdContainer.map { "Dev Container \($0) created on \(selectedProvider.title)" }

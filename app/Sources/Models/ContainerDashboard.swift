@@ -73,7 +73,7 @@ struct ContainerRuntimeDetails: Equatable, Sendable {
                 }
                 current = next
             }
-            if found { return current }
+            if found, !(current is NSNull) { return current }
         }
         return nil
     }

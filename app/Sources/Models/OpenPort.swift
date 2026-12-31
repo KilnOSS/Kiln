@@ -23,7 +23,7 @@ enum OpenPortScanner {
     static func scan() throws -> [OpenPort] {
         let tcp = try run(arguments: ["-iTCP", "-sTCP:LISTEN"])
         let udp = try run(arguments: ["-iUDP"])
-        return parse(tcp + udp)
+        return parse(tcp + "\n" + udp)
     }
 
     static func parse(_ output: String) -> [OpenPort] {

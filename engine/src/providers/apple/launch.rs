@@ -114,6 +114,10 @@ fn resolve_share(host: &str, target: &str, access: ShareAccess, home: &Path) -> 
         .to_str()
         .context("The shared folder path is not valid UTF-8")?
         .to_owned();
+    ensure!(
+        !host.contains([',', '\n', '\r', '\0']),
+        "Shared folder paths containing ',' or control characters are not supported"
+    );
     Ok(Share {
         host,
         target: target.to_owned(),
