@@ -39,13 +39,16 @@ jobs:
           workspaces: engine
 
       - name: Import Developer ID certificate
-        if: ${{ secrets.MACOS_CERTIFICATE_P12 != '' }}
         env:
           CERTIFICATE_P12: ${{ secrets.MACOS_CERTIFICATE_P12 }}
           CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
           KEYCHAIN_PASSWORD: ${{ secrets.MACOS_KEYCHAIN_PASSWORD }}
         run: |
           set -euo pipefail
+          if [ -z "$CERTIFICATE_P12" ]; then
+            echo "No MACOS_CERTIFICATE_P12 secret configured; skipping certificate import."
+            exit 0
+          fi
           keychain="$RUNNER_TEMP/kiln-signing.keychain-db"
           password="${KEYCHAIN_PASSWORD:-$(openssl rand -base64 32)}"
           printf '%s' "$CERTIFICATE_P12" | base64 --decode > "$RUNNER_TEMP/cert.p12"
@@ -60,12 +63,15 @@ jobs:
           security find-identity -v -p codesigning "$keychain"
 
       - name: Store notary credentials
-        if: ${{ secrets.NOTARY_APPLE_ID != '' }}
         env:
           NOTARY_APPLE_ID: ${{ secrets.NOTARY_APPLE_ID }}
           NOTARY_TEAM_ID: ${{ secrets.NOTARY_TEAM_ID }}
           NOTARY_PASSWORD: ${{ secrets.NOTARY_PASSWORD }}
         run: |
+          if [ -z "$NOTARY_APPLE_ID" ]; then
+            echo "No NOTARY_APPLE_ID secret configured; skipping notary credentials."
+            exit 0
+          fi
           xcrun notarytool store-credentials kiln-notary \
             --apple-id "$NOTARY_APPLE_ID" \
             --team-id "$NOTARY_TEAM_ID" \
