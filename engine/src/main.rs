@@ -9,9 +9,9 @@ use crate::providers::apple::{
     stats_line, stop_time,
 };
 use crate::providers::{
-    apple_compose, build, checkpoint, command, command_mounted, compose, ensure_context, forward,
-    inspect_command, k8s, kill_command, machine, prune_command, push_quoted, remove_command, share,
-    socket, vm,
+    apple_compose, build, checkpoint, command, command_mounted, compose, devcontainer,
+    ensure_context, forward, inspect_command, k8s, kill_command, machine, prune_command,
+    push_quoted, remove_command, share, socket, vm,
 };
 use anyhow::{bail, ensure, Context, Result};
 use serde_json::{json, Value};
@@ -467,6 +467,11 @@ fn run(args: &[String]) -> Result<Outcome> {
     // runtime picker, so they dispatch before the Apple/Docker boolean.
     if provider == "machine" {
         return machine::run(action, rest).map(Outcome::Reply);
+    }
+    // Dev Containers name their provider explicitly (Apple by default) and
+    // report it back; there is no fallback between runtimes.
+    if provider == "devcontainer" {
+        return devcontainer::run(action, rest).map(Outcome::Reply);
     }
     let d = match provider.as_str() {
         "docker" => true,
@@ -1276,6 +1281,9 @@ fn run(args: &[String]) -> Result<Outcome> {
                 vm::docker_prefix()
             ));
             return Ok(Outcome::Session(crate::engine::pty::run_command(&mut cmd)?));
+        }
+        "devcontainer-up" | "devcontainer-config" => {
+            return devcontainer::run_for(d, action, rest).map(Outcome::Reply);
         }
         "compose" if d => {
             let file = rest.first().context("Select a Compose file")?;

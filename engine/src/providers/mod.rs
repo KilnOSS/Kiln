@@ -8,6 +8,7 @@ pub(crate) mod apple_compose;
 pub(crate) mod build;
 pub(crate) mod checkpoint;
 pub(crate) mod compose;
+pub(crate) mod devcontainer;
 pub(crate) mod forward;
 pub(crate) mod k8s;
 pub(crate) mod machine;
