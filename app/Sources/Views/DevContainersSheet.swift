@@ -173,7 +173,7 @@ struct DevContainersSheet: View {
         }
         .formStyle(.grouped)
         .padding(4)
-        .frame(width: 560, height: 680)
+        .frame(minWidth: 540, idealWidth: 620, maxWidth: 720, minHeight: 400, idealHeight: 500, maxHeight: 620)
         .onChange(of: provider) {
             // A plan previewed for one provider must not be presented — or
             // started — as the other runtime's plan.
