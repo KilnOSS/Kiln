@@ -27,7 +27,7 @@ export RUSTFLAGS="${RUSTFLAGS:-} -C force-unwind-tables=no"
 (cd engine && cargo build --locked --release -j 2)
 echo "Engine after:  $(stat -f%z "$engine_bin") bytes (target $target)"
 cp "$engine_bin" "$bin/kiln-engine"
-swiftc -O -parse-as-library -target "$target" app/Sources/*.swift app/Sources/Models/*.swift app/Sources/Views/*.swift -o "$bin/Kiln"
+swiftc -O -parse-as-library -target "$target" app/Sources/*.swift app/Sources/Workspace/*.swift app/Sources/Inventory/*.swift app/Sources/Models/*.swift app/Sources/Models/Command/*.swift app/Sources/Views/*.swift -o "$bin/Kiln"
 # Prefer a Developer ID identity (needed for notarization), then any real
 # identity, and fall back to ad hoc on CI or a fresh Mac.
 identities="$(security find-identity -v -p codesigning 2>/dev/null | sed -n 's/^ *[0-9]*) [0-9A-F]* "\(.*\)"/\1/p')"

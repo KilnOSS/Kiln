@@ -52,7 +52,7 @@ jobs:
 
       - name: Test Swift inventory
         run: |
-          swiftc -O -parse-as-library app/Sources/Inventory.swift app/Tests/InventoryTests.swift -o .build/inventory-tests
+          swiftc -O -parse-as-library app/Sources/Inventory/*.swift app/Tests/InventoryTests.swift -o .build/inventory-tests
           .build/inventory-tests
 
       - name: Test Swift terminal models
@@ -62,7 +62,7 @@ jobs:
 
       - name: Test Swift feature models
         run: |
-          swiftc -O -parse-as-library app/Sources/Inventory.swift app/Sources/Models/Checkpoint.swift app/Sources/Models/Command.swift app/Sources/Models/ContainerBatch.swift app/Sources/Models/ContainerDashboard.swift app/Sources/Models/ContainerOperations.swift app/Sources/Models/DockerVMSettings.swift app/Sources/Models/EngineStream.swift app/Sources/Models/K8s.swift app/Sources/Models/OpenPort.swift app/Sources/Models/PTYProtocol.swift app/Sources/Models/Row.swift app/Tests/FeatureModelTests.swift -o .build/feature-model-tests
+          swiftc -O -parse-as-library app/Sources/Inventory/*.swift app/Sources/Models/Checkpoint.swift app/Sources/Models/Command/*.swift app/Sources/Models/ContainerBatch.swift app/Sources/Models/ContainerDashboard.swift app/Sources/Models/ContainerOperations.swift app/Sources/Models/DockerVMSettings.swift app/Sources/Models/EngineStream.swift app/Sources/Models/K8s.swift app/Sources/Models/OpenPort.swift app/Sources/Models/PTYProtocol.swift app/Sources/Models/Row.swift app/Tests/FeatureModelTests.swift -o .build/feature-model-tests
           .build/feature-model-tests
 
       - name: Package app
