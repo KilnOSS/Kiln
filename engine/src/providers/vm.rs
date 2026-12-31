@@ -18,7 +18,14 @@ const CPU_RANGE: RangeInclusive<u32> = 1..=8;
 const MEMORY_RANGE: RangeInclusive<u32> = 1024..=8192;
 const DEFAULT_CPUS: u32 = 2;
 const DEFAULT_MEMORY_MIB: u32 = 2048;
-pub(crate) const MAX_RW_SHARES: usize = 8;
+/// Cap on live read-write 9p roots. Every root is a separate single-function
+/// `virtio-9p-pci` Integrated Endpoint on the `virt` machine's single `pcie.0`
+/// root bus (see `rw_share_args` and `start`), which supports 32 slots. The
+/// boot command already spends 6 of them (balloon, 2x blk, net, rng, read-only
+/// 9p), so 16 rw roots (22 endpoints) leave headroom for the host bridge and
+/// any QEMU defaults, while 32 rw roots (38 endpoints) would not fit without
+/// root-port or multifunction placement that this setup does not use.
+pub(crate) const MAX_RW_SHARES: usize = 16;
 
 /// Bounds for the post-launch wait in [`start`]: long enough for a normal
 /// boot to reach SSH/Docker, short enough that a QEMU that died (or hung
@@ -1250,14 +1257,32 @@ mod tests {
             std::slice::from_ref(&project)
         )
         .is_err());
-        assert!(rw_share_roots(
-            &home,
-            None,
-            &(0..=MAX_RW_SHARES)
-                .map(|index| home.join(format!("root-{index}")))
-                .collect::<Vec<_>>()
-        )
-        .is_err());
+        // Boundary at the cap: exactly MAX_RW_SHARES real, non-overlapping
+        // roots validate, and one more is refused by the count check (which
+        // runs before any root is canonicalized) with the cap named.
+        let cap_roots: Vec<PathBuf> = (0..MAX_RW_SHARES)
+            .map(|index| home.join(format!("cap-root-{index}")))
+            .collect();
+        for root in &cap_roots {
+            std::fs::create_dir_all(root).unwrap();
+        }
+        assert_eq!(
+            rw_share_roots(&home, None, &cap_roots).unwrap().len(),
+            MAX_RW_SHARES
+        );
+        let extra = home.join("cap-root-extra");
+        std::fs::create_dir_all(&extra).unwrap();
+        let mut too_many_roots = cap_roots.clone();
+        too_many_roots.push(extra);
+        let error = rw_share_roots(&home, None, &too_many_roots)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains(&format!(
+                "At most {MAX_RW_SHARES} live read-write folders can be configured"
+            )),
+            "{error}"
+        );
         let _ = std::fs::remove_dir_all(&home);
     }
 

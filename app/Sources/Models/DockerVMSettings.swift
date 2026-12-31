@@ -1,7 +1,7 @@
 import Foundation
 
 struct DockerVMSettings: Equatable {
-    static let maxShareRoots = 8
+    static let maxShareRoots = 16
 
     var cpus: Int
     var memoryMiB: Int
