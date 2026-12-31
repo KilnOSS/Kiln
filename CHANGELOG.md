@@ -7,6 +7,34 @@ pre-release (`0.x`). The project is hosted at
 [github.com/KilnOSS/Kiln](https://github.com/KilnOSS/Kiln), which currently
 publishes pre-release developer builds only.
 
+## [Unreleased]
+
+### Added
+
+- Dev Containers engine support: `kiln-engine devcontainer up|config <path> [apple|docker]`
+  (also `apple|docker devcontainer-up|devcontainer-config`). Discovers
+  `.devcontainer/devcontainer.json` or `.devcontainer.json`, builds/pulls via the
+  existing provider machinery with the workspace mounted at `workspaceFolder`,
+  publishes `forwardPorts` loopback-only, and runs `postCreateCommand` in the
+  container. Apple Container is the default; Docker is used only when named.
+  No app UI yet.
+- Docker VM recovery hardening: running/unreachable/stopped state classification,
+  stale runtime cleanup that never touches the guest disk, a start lock
+  (`~/.kiln/vm-start.lock`), a bounded 30 s boot wait that surfaces the `boot.log`
+  tail, SSH stderr in readiness probes, and host-capacity validation at boot
+  (CPUs ≤ physical cores, RAM ≤ half of host RAM) before provisioning.
+
+### Changed
+
+- Staged file shares hash source bytes before copying: an unchanged tree reuses
+  the already-staged copy with no recopy, while any content or layout change
+  still publishes a new staged copy.
+- Engine output polling starts at a 1 ms slice (doubling to 200 ms), so
+  short-lived provider commands are noticed sooner.
+- Benchmark harnesses: Swift benchmarks interleave ABBA rounds
+  (`KILN_SWIFT_BENCH_ROUNDS`, default 5); the shell benchmark requires a live
+  OrbStack server identity and caches Apple fixture lookups.
+
 ## [0.2.0] - 2026-12-29
 
 Apple Container cleanup parity, commit to image, live read-write folder shares, and the move to KilnOSS/Kiln.

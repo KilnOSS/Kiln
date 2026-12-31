@@ -206,7 +206,7 @@ kiln-engine (Rust)
 
 ## Roadmap
 
-Short term: broaden live file sharing, improve VM recovery and resource controls, and continue Dev Containers and opt-in remote hosts. Git-to-environment and Finder integration remain future work.
+Short term: broaden live file sharing beyond configured read-write roots, add the Dev Containers UI (the engine `devcontainer up/config` actions are implemented), and opt-in remote hosts. VM recovery and resource controls are improved: boot now validates CPU/RAM against host capacity, serializes starts, cleans only stale runtime files, and surfaces the boot log tail on failure. Staged shares are content-hash probed, so re-staging an unchanged bind no longer recopies the tree. Git-to-environment and Finder integration remain future work.
 
 ### Windows (future)
 
