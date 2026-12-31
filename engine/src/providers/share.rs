@@ -193,6 +193,26 @@ fn copy_file(from: &Path, to: &Path, digest: &mut Digest, buffer: &mut Vec<u8>) 
     Ok(())
 }
 
+/// Feed one file's bytes into `digest` without writing them anywhere. This is
+/// the read half of [`copy_file`], for when only the digest is needed.
+fn digest_file(from: &Path, digest: &mut Digest, buffer: &mut Vec<u8>) -> Result<()> {
+    let mut reader =
+        File::open(from).with_context(|| format!("Could not open {}", from.display()))?;
+    if buffer.is_empty() {
+        buffer.resize(1024 * 1024, 0);
+    }
+    loop {
+        let read = reader
+            .read(buffer)
+            .with_context(|| format!("Could not read {}", from.display()))?;
+        if read == 0 {
+            break;
+        }
+        digest.write(&buffer[..read]);
+    }
+    Ok(())
+}
+
 /// Recursively stage `from` into `to`, never following a link out of `root`.
 ///
 /// `fs::symlink_metadata` means a link is inspected as a link, not as its
@@ -257,6 +277,108 @@ fn copy_tree(
     Ok(())
 }
 
+/// Hash a source tree without copying it, tagging entries exactly as
+/// [`copy_tree`] does, and applying the same link-escape refusals. This must
+/// stay in lockstep with `copy_tree`: if the two walks ever disagree, the
+/// probe in [`already_staged`] only misses (and the copy below still runs),
+/// but the layout-change tests pin the cases that must not false-hit.
+fn digest_tree(
+    from: &Path,
+    root: &Path,
+    relative: &Path,
+    digest: &mut Digest,
+    buffer: &mut Vec<u8>,
+) -> Result<()> {
+    let mut entries = fs::read_dir(from)
+        .with_context(|| format!("Could not read {}", from.display()))?
+        .collect::<std::io::Result<Vec<_>>>()
+        .with_context(|| format!("Could not read {}", from.display()))?;
+    entries.sort_by_key(|entry| entry.file_name());
+    for entry in entries {
+        let name = entry.file_name();
+        let path = entry.path();
+        let rel = relative.join(&name);
+        let metadata = fs::symlink_metadata(&path)?;
+        let kind = metadata.file_type();
+        if kind.is_symlink() {
+            let target = fs::read_link(&path)?;
+            let resolved = if target.is_absolute() {
+                target.clone()
+            } else {
+                path.parent().unwrap_or(from).join(&target)
+            };
+            let resolved = fs::canonicalize(&resolved).with_context(|| {
+                format!("Shared folder contains a dangling link: {}", path.display())
+            })?;
+            ensure!(
+                resolved.starts_with(root),
+                "Shared folder contains a link that escapes it: {}",
+                path.display()
+            );
+            tag(digest, b'l', &rel);
+            digest.write(target.as_os_str().as_bytes());
+            digest.write(&[0]);
+        } else if kind.is_dir() {
+            tag(digest, b'd', &rel);
+            digest_tree(&path, root, &rel, digest, buffer)?;
+        } else if kind.is_file() {
+            tag(digest, b'f', &rel);
+            digest.write(&metadata.len().to_le_bytes());
+            digest_file(&path, digest, buffer)?;
+        } else {
+            bail!("Unsupported file type in shared folder: {}", path.display());
+        }
+    }
+    Ok(())
+}
+
+/// The digest prefix both staging passes start from: the canonical source
+/// path, then whether it is a tree or a single file.
+fn root_digest(canonical: &Path, is_dir: bool) -> Digest {
+    let mut digest = Digest::new();
+    digest.write(canonical.as_os_str().as_bytes());
+    digest.write(&[0]);
+    digest.write(if is_dir { b"dir" } else { b"file" });
+    digest
+}
+
+/// Digest the source bytes themselves, with no writes. Hashing the bytes —
+/// rather than trusting size or mtime metadata — keeps the guarantee
+/// [`copy_file`] documents: a same-size edit with its mtime restored still
+/// produces a new id.
+fn source_digest(canonical: &Path) -> Result<u64> {
+    let is_dir = canonical.is_dir();
+    let mut digest = root_digest(canonical, is_dir);
+    if is_dir {
+        let mut buffer = Vec::new();
+        digest_tree(
+            canonical,
+            canonical,
+            Path::new(""),
+            &mut digest,
+            &mut buffer,
+        )?;
+    } else {
+        let mut buffer = Vec::new();
+        digest_file(canonical, &mut digest, &mut buffer)?;
+    }
+    Ok(digest.finish())
+}
+
+/// The already-published staged path holding exactly the current source
+/// bytes, if one exists. Re-staging an unchanged tree is the common case —
+/// every `docker run` with the same bind mount — and used to copy the whole
+/// tree into a temp directory only to discard it on noticing the dedup hit.
+/// Probing by digest first turns that into a read-only hash pass: the copy
+/// (and its writes) only happen when this returns `None`, at the cost of one
+/// extra read pass on a genuinely new or changed tree. A hit is safe for the
+/// same reason a reused published tree always was: the id names the exact
+/// bytes just hashed, and published trees are never rewritten.
+fn already_staged(canonical: &Path, root: &Path) -> Result<Option<PathBuf>> {
+    let dest = root.join(stage_id(canonical, source_digest(canonical)?));
+    Ok(fs::symlink_metadata(&dest).is_ok().then_some(dest))
+}
+
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// A private scratch directory beside the final path. It lives on the same
@@ -288,8 +410,9 @@ fn temp_dir(root: &Path) -> Result<PathBuf> {
 ///
 /// The copy is built in a temporary directory and published only when it is
 /// complete. A published path is never rewritten: if an identical content is
-/// staged again the existing tree is reused untouched. That immutability is
-/// what makes guest-side caching safe.
+/// staged again the existing tree is reused untouched — detected by hashing
+/// the source first, so an unchanged tree is not copied at all. That
+/// immutability is what makes guest-side caching safe.
 pub(crate) fn stage_in(source: &str, home: &Path) -> Result<PathBuf> {
     let canonical = validate_source(source, home)?;
     let root = shares_root(home);
@@ -303,11 +426,17 @@ pub(crate) fn stage_in(source: &str, home: &Path) -> Result<PathBuf> {
 }
 
 fn stage_into(canonical: &Path, root: &Path, temp: &Path) -> Result<PathBuf> {
-    let mut digest = Digest::new();
-    digest.write(canonical.as_os_str().as_bytes());
-    digest.write(&[0]);
+    // Unchanged since it was last staged: the published tree already holds
+    // exactly these bytes, so reuse it instead of copying the whole tree
+    // into `temp` only to discard it. On a probe miss the copy below runs
+    // as before and publishes under the digest of the bytes it actually
+    // wrote, so a source changed between probe and copy is still staged
+    // correctly rather than under the probed id.
+    if let Some(dest) = already_staged(canonical, root)? {
+        return Ok(dest);
+    }
     let is_dir = canonical.is_dir();
-    digest.write(if is_dir { b"dir" } else { b"file" });
+    let mut digest = root_digest(canonical, is_dir);
     if is_dir {
         copy_tree(canonical, temp, canonical, Path::new(""), &mut digest)?;
     } else {
@@ -1084,6 +1213,114 @@ mod tests {
         assert_ne!(second, first);
         assert_eq!(fs::read(second.join("data.bin")).unwrap(), b"BBBB");
         assert_eq!(fs::read(first.join("data.bin")).unwrap(), b"AAAA");
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn unchanged_restage_hits_probe_and_leaves_tree_untouched() {
+        let home = temp_home("probe-hit");
+        let source = home.join("project");
+        fs::create_dir_all(source.join("sub")).unwrap();
+        fs::write(source.join("hello.txt"), "hello\n").unwrap();
+        fs::write(source.join("sub/run.sh"), "#!/bin/sh\n").unwrap();
+        let canonical = fs::canonicalize(&source).unwrap();
+        let root = shares_root(&home);
+
+        // Nothing published yet: the probe misses and the copy runs.
+        assert_eq!(already_staged(&canonical, &root).unwrap(), None);
+        let staged = stage_in(source.to_str().unwrap(), &home).unwrap();
+        let dir_meta = fs::metadata(&staged).unwrap();
+        let file_meta = fs::metadata(staged.join("hello.txt")).unwrap();
+
+        // The probe now names the published tree, so re-staging returns it
+        // without rewriting a byte of it (same inode and mtime).
+        assert_eq!(
+            already_staged(&canonical, &root).unwrap(),
+            Some(staged.clone())
+        );
+        assert_eq!(stage_in(source.to_str().unwrap(), &home).unwrap(), staged);
+        assert_eq!(fs::metadata(&staged).unwrap().ino(), dir_meta.ino());
+        let restaged_file = fs::metadata(staged.join("hello.txt")).unwrap();
+        assert_eq!(restaged_file.ino(), file_meta.ino());
+        assert_eq!(
+            (restaged_file.mtime(), restaged_file.mtime_nsec()),
+            (file_meta.mtime(), file_meta.mtime_nsec())
+        );
+
+        // A single file probes the same way.
+        let file = home.join("one.txt");
+        fs::write(&file, "one").unwrap();
+        let staged_file = stage_in(file.to_str().unwrap(), &home).unwrap();
+        let file_canonical = fs::canonicalize(&file).unwrap();
+        assert_eq!(
+            already_staged(&file_canonical, &root).unwrap(),
+            Some(staged_file)
+        );
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn restaging_detects_layout_changes() {
+        let home = temp_home("probe-layout");
+        let source = home.join("project");
+        fs::create_dir_all(&source).unwrap();
+        fs::write(source.join("a.txt"), "a").unwrap();
+        let canonical = fs::canonicalize(&source).unwrap();
+        let root = shares_root(&home);
+        let first = stage_in(source.to_str().unwrap(), &home).unwrap();
+        assert_eq!(
+            already_staged(&canonical, &root).unwrap(),
+            Some(first.clone())
+        );
+
+        // Added entry.
+        fs::write(source.join("b.txt"), "b").unwrap();
+        assert_eq!(already_staged(&canonical, &root).unwrap(), None);
+        let second = stage_in(source.to_str().unwrap(), &home).unwrap();
+        assert_ne!(second, first);
+        assert_eq!(fs::read_to_string(second.join("b.txt")).unwrap(), "b");
+
+        // Renamed entry, same bytes.
+        fs::rename(source.join("b.txt"), source.join("c.txt")).unwrap();
+        let third = stage_in(source.to_str().unwrap(), &home).unwrap();
+        assert_ne!(third, second);
+        assert!(third.join("c.txt").exists());
+        assert!(!third.join("b.txt").exists());
+
+        // A file replaced by a directory of the same name.
+        fs::remove_file(source.join("c.txt")).unwrap();
+        fs::create_dir(source.join("c.txt")).unwrap();
+        fs::write(source.join("c.txt/inner"), "inner").unwrap();
+        let fourth = stage_in(source.to_str().unwrap(), &home).unwrap();
+        assert_ne!(fourth, third);
+        assert!(fourth.join("c.txt").is_dir());
+
+        // A retargeted internal link.
+        std::os::unix::fs::symlink("a.txt", source.join("link")).unwrap();
+        let fifth = stage_in(source.to_str().unwrap(), &home).unwrap();
+        fs::remove_file(source.join("link")).unwrap();
+        std::os::unix::fs::symlink("c.txt/inner", source.join("link")).unwrap();
+        let sixth = stage_in(source.to_str().unwrap(), &home).unwrap();
+        assert_ne!(sixth, fifth);
+        assert_eq!(already_staged(&canonical, &root).unwrap(), Some(sixth));
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn restaging_still_rejects_escaping_links() {
+        let home = temp_home("probe-escape");
+        let source = home.join("project");
+        let outside = home.join("outside");
+        fs::create_dir_all(&source).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("marker"), "secret").unwrap();
+        fs::write(source.join("inside.txt"), "inside").unwrap();
+        assert!(stage_in(source.to_str().unwrap(), &home).is_ok());
+
+        // The fast path must not hand back the cached tree once the source
+        // grows a link out of it.
+        std::os::unix::fs::symlink(outside.join("marker"), source.join("escape")).unwrap();
+        assert!(stage_in(source.to_str().unwrap(), &home).is_err());
         let _ = fs::remove_dir_all(&home);
     }
 }
