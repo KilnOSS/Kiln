@@ -7,7 +7,7 @@ pre-release (`0.x`). The project is hosted at
 [github.com/KilnOSS/Kiln](https://github.com/KilnOSS/Kiln), which currently
 publishes pre-release developer builds only.
 
-## [Unreleased]
+## [0.2.4] - 2026-12-31
 
 ### Added
 
@@ -17,7 +17,8 @@ publishes pre-release developer builds only.
   existing provider machinery with the workspace mounted at `workspaceFolder`,
   publishes `forwardPorts` loopback-only, and runs `postCreateCommand` in the
   container. Apple Container is the default; Docker is used only when named.
-  No app UI yet.
+  The Containers toolbar's **Dev Container…** sheet previews the plan
+  (including warnings) and brings the workspace up.
 - Docker VM recovery hardening: running/unreachable/stopped state classification,
   stale runtime cleanup that never touches the guest disk, a start lock
   (`~/.kiln/vm-start.lock`), a bounded 30 s boot wait that surfaces the `boot.log`
@@ -31,6 +32,9 @@ publishes pre-release developer builds only.
   still publishes a new staged copy.
 - Engine output polling starts at a 1 ms slice (doubling to 200 ms), so
   short-lived provider commands are noticed sooner.
+- Live read-write share cap raised from 8 to 16 configured roots (bounded by the
+  Docker VM's QEMU PCIe root-bus device slots). The separate Apple Container
+  per-launch `--share` limit remains 8.
 - Benchmark harnesses: Swift benchmarks interleave ABBA rounds
   (`KILN_SWIFT_BENCH_ROUNDS`, default 5); the shell benchmark requires a live
   OrbStack server identity and caches Apple fixture lookups.
