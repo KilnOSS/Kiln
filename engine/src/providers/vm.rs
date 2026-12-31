@@ -3,11 +3,13 @@ use anyhow::{bail, ensure, Context, Result};
 use std::{
     env, fs,
     fs::{File, OpenOptions},
+    io::Write as _,
     ops::RangeInclusive,
     os::unix::{ffi::OsStrExt, fs::OpenOptionsExt},
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    time::{SystemTime, UNIX_EPOCH},
+    thread,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 /// Guest resources written to `~/.kiln/vm.json`. Anything outside these
@@ -17,6 +19,18 @@ const MEMORY_RANGE: RangeInclusive<u32> = 1024..=8192;
 const DEFAULT_CPUS: u32 = 2;
 const DEFAULT_MEMORY_MIB: u32 = 2048;
 pub(crate) const MAX_RW_SHARES: usize = 8;
+
+/// Bounds for the post-launch wait in [`start`]: long enough for a normal
+/// boot to reach SSH/Docker, short enough that a QEMU that died (or hung
+/// before QMP answered) is reported instead of a false "starting" success.
+/// A guest still provisioning after this window is reported as
+/// still-starting with the last SSH error, never as an error.
+const BOOT_WAIT: Duration = Duration::from_secs(30);
+const BOOT_POLL: Duration = Duration::from_millis(500);
+/// `boot.log` lines surfaced when a boot fails. Enough for a kernel panic
+/// tail, bounded so the error stays readable.
+const BOOT_LOG_TAIL_LINES: usize = 12;
+const BOOT_LOG_TAIL_CHARS: usize = 2048;
 
 /// The slirp netdev is addressed by name from the QMP monitor, so it needs an
 /// explicit id instead of the `-nic` shorthand.
@@ -168,18 +182,53 @@ fn probe_args() -> Vec<String> {
     args
 }
 
-/// True only when SSH to the guest succeeds right now. Any failure (refused,
-/// timed out, host key not yet known) simply means "not ready".
-fn ready(home: &Path) -> bool {
+/// One readiness probe outcome. `error` carries the last line SSH actually
+/// printed so a still-starting or failed boot can say *why* (connection
+/// refused by slirp, a wedged `docker info`, …) instead of a bare boolean.
+struct Probe {
+    ready: bool,
+    error: String,
+}
+
+/// The last non-empty line of `text`, capped so one chatty line cannot flood
+/// an error message. Empty input reports that no error output was produced.
+fn last_error_line(text: &str) -> String {
+    match text.lines().rfind(|line| !line.trim().is_empty()) {
+        Some(line) => line.trim().chars().take(200).collect(),
+        None => "no error output".to_owned(),
+    }
+}
+
+/// Probe guest readiness once, keeping SSH's own error for the caller. The
+/// probe itself stays bounded (connect timeout plus `timeout 5`), so its
+/// output stays small.
+fn probe_ready(home: &Path) -> Probe {
     let _ = control_dir(home);
-    Command::new("/usr/bin/ssh")
+    match Command::new("/usr/bin/ssh")
         .current_dir(home)
         .args(probe_args())
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|status| status.success())
+        .output()
+    {
+        Ok(output) if output.status.success() => Probe {
+            ready: true,
+            error: String::new(),
+        },
+        Ok(output) => Probe {
+            ready: false,
+            error: last_error_line(&String::from_utf8_lossy(&output.stderr)),
+        },
+        Err(error) => Probe {
+            ready: false,
+            error: format!("could not run ssh: {error}"),
+        },
+    }
+}
+
+/// True only when SSH to the guest succeeds right now. Any failure (refused,
+/// timed out, host key not yet known) simply means "not ready".
+fn ready(home: &Path) -> bool {
+    probe_ready(home).ready
 }
 
 /// Recorded result of the one-time probe for whether the default user can run
@@ -346,6 +395,73 @@ fn load_config(home: &Path) -> VmConfig {
     fs::read_to_string(home.join("vm.json"))
         .map(|raw| parse_config(&raw))
         .unwrap_or_default()
+}
+
+fn sysctl_u64(key: &str) -> Option<u64> {
+    let output = Command::new("/usr/sbin/sysctl")
+        .args(["-n", key])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    String::from_utf8_lossy(&output.stdout).trim().parse().ok()
+}
+
+/// Physical CPU count on this Mac, mirroring the machine provider's probe.
+fn host_cpus() -> u32 {
+    sysctl_u64("hw.physicalcpu")
+        .or_else(|| sysctl_u64("hw.ncpu"))
+        .and_then(|value| u32::try_from(value).ok())
+        .filter(|value| *value > 0)
+        .or_else(|| thread::available_parallelism().ok().map(|n| n.get() as u32))
+        .unwrap_or(1)
+}
+
+/// Total RAM in MiB, or `None` when the host probe fails. Unknown capacity
+/// must not invent a cap that refuses a valid configuration.
+fn host_memory_mib() -> Option<u32> {
+    sysctl_u64("hw.memsize")
+        .map(|bytes| bytes / 1_048_576)
+        .and_then(|mib| u32::try_from(mib).ok())
+        .filter(|mib| *mib > 0)
+}
+
+/// Refuse a configuration this host cannot satisfy, before QEMU is launched
+/// against it. `vm.json` is written by the Settings UI and by hand, so boot
+/// is the fail-closed gate: a VM sized past the physical CPUs, or past half
+/// the host RAM (the machine provider's cap), errors here with the actual
+/// numbers instead of thrashing the host or failing inside QEMU. The guest
+/// disk is untouched; editing `~/.kiln/vm.json` and retrying is the fix.
+fn validate_resources(config: &VmConfig, cpus: u32, host_memory_mib: Option<u32>) -> Result<()> {
+    ensure!(
+        CPU_RANGE.contains(&config.cpus),
+        "vm.json cpus {} is outside {}..={}",
+        config.cpus,
+        CPU_RANGE.start(),
+        CPU_RANGE.end()
+    );
+    ensure!(
+        MEMORY_RANGE.contains(&config.memory_mib),
+        "vm.json memoryMiB {} is outside {}..={}",
+        config.memory_mib,
+        MEMORY_RANGE.start(),
+        MEMORY_RANGE.end()
+    );
+    ensure!(
+        config.cpus <= cpus,
+        "vm.json requests {} CPUs but this Mac has {cpus}; lower cpus in ~/.kiln/vm.json",
+        config.cpus
+    );
+    if let Some(host_mib) = host_memory_mib {
+        let cap = host_mib / 2;
+        ensure!(
+            config.memory_mib <= cap,
+            "vm.json requests {} MiB but this Mac has {host_mib} MiB (cap {cap} MiB, half of host RAM); lower memoryMiB in ~/.kiln/vm.json",
+            config.memory_mib
+        );
+    }
+    Ok(())
 }
 
 /// The validated read-write roots for the current boot. `home_dir` is the
@@ -603,18 +719,249 @@ pub(crate) fn process_exists(pid: u32) -> bool {
     result == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
 }
 
-fn alive(pidfile: &Path) -> bool {
-    fs::read_to_string(pidfile)
+/// The pid recorded in `vm.pid`, when the file parses.
+fn pid_of(home: &Path) -> Option<u32> {
+    fs::read_to_string(home.join("vm.pid"))
         .ok()
         .as_deref()
         .and_then(parse_pid)
-        .is_some_and(|pid| pid_alive(pid, process_exists))
+}
+
+/// What a boot attempt is looking at. The distinction matters: a live pid
+/// without QMP is a hung or unreachable QEMU that still owns the guest disk,
+/// so starting a second one would only fail on the disk and SSH locks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VmState {
+    /// Pid alive and QMP answering.
+    Running,
+    /// Pid alive but QMP silent: QEMU is up (or hung) and must not be
+    /// duplicated or have its pid file deleted underneath it.
+    Unreachable,
+    /// No live pid: any pid/QMP/SSH-control files are stale leftovers.
+    Stopped,
+}
+
+fn classify_state(pid_alive: bool, qmp: bool) -> VmState {
+    if pid_alive && qmp {
+        VmState::Running
+    } else if pid_alive {
+        VmState::Unreachable
+    } else {
+        VmState::Stopped
+    }
+}
+
+fn vm_state(home: &Path) -> (VmState, Option<u32>) {
+    let pid = pid_of(home);
+    let qmp = std::os::unix::net::UnixStream::connect(home.join("qmp.sock")).is_ok();
+    (
+        classify_state(pid.is_some_and(|pid| pid_alive(pid, process_exists)), qmp),
+        pid,
+    )
 }
 
 /// The VM counts as running only when QMP answers and its pid is alive.
 fn running(home: &Path) -> bool {
-    std::os::unix::net::UnixStream::connect(home.join("qmp.sock")).is_ok()
-        && alive(&home.join("vm.pid"))
+    vm_state(home).0 == VmState::Running
+}
+
+/// Whether `pid`'s command line names our QEMU. Pid reuse after a crash can
+/// leave a dead VM's pid file pointing at an unrelated live process; only a
+/// successful `ps` that does *not* name QEMU proves that, so any failure to
+/// ask (or an empty answer) stays conservative and keeps the pid trusted.
+fn process_looks_like_qemu(pid: u32) -> bool {
+    match Command::new("/bin/ps")
+        .args(["-p", &pid.to_string(), "-o", "command="])
+        .output()
+    {
+        Ok(output) if output.status.success() && !output.stdout.is_empty() => {
+            String::from_utf8_lossy(&output.stdout).contains("qemu-system-aarch64")
+        }
+        _ => true,
+    }
+}
+
+/// Remove runtime leftovers of a dead VM: the QMP socket, the pid file and
+/// stale SSH control sockets. The guest disk, `boot.log`, `vm.json` and
+/// keys are user data or diagnostics and are never touched here; recovery
+/// is restarting QEMU against the same disk. SSH control files are removed
+/// best-effort (a stuck entry must not block a restart), the pid/QMP pair
+/// is not, because booting over a live-looking pid file would corrupt the
+/// next start's view. Callers must only call this when no QEMU pid is live.
+fn cleanup_stale_runtime(home: &Path) -> Result<()> {
+    for stale in ["qmp.sock", "vm.pid"] {
+        let path = home.join(stale);
+        fs::remove_file(&path)
+            .or_else(|e| {
+                if e.kind() == std::io::ErrorKind::NotFound {
+                    Ok(())
+                } else {
+                    Err(e)
+                }
+            })
+            .with_context(|| format!("Could not remove stale {}", path.display()))?;
+    }
+    if let Ok(entries) = fs::read_dir(home.join(CONTROL_DIR)) {
+        for entry in entries.flatten() {
+            let is_dir = entry.file_type().is_ok_and(|kind| kind.is_dir());
+            if !is_dir {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A dead lock holder is stale; a missing or malformed holder is not (the
+/// creator may be between `create_new` and writing its pid), so it fails
+/// closed instead of racing a second start.
+fn lock_holder_is_stale(holder: Option<u32>, exists: impl Fn(u32) -> bool) -> bool {
+    holder.is_some_and(|pid| pid > 0 && !exists(pid))
+}
+
+/// Serializes VM starts under `~/.kiln/vm-start.lock`. Two engine processes
+/// racing a boot would otherwise both pass the running check and launch
+/// QEMU twice against one disk. A holder whose process is gone is stale and
+/// replaced (bounded to two attempts); a live holder fails fast. Dropping
+/// removes the file only while it still names this process.
+struct StartLock {
+    path: PathBuf,
+    pid: u32,
+}
+
+impl StartLock {
+    fn acquire(home: &Path) -> Result<Self> {
+        let path = home.join("vm-start.lock");
+        let pid = std::process::id();
+        for attempt in 0..2 {
+            match OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&path)
+            {
+                Ok(mut file) => {
+                    let _ = writeln!(file, "{pid}");
+                    return Ok(Self { path, pid });
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    let holder = fs::read_to_string(&path)
+                        .ok()
+                        .as_deref()
+                        .and_then(parse_pid);
+                    if lock_holder_is_stale(holder, process_exists) && attempt == 0 {
+                        let _ = fs::remove_file(&path);
+                        continue;
+                    }
+                    bail!(
+                        "Another VM start is already in progress (lock {}); wait for it to finish or remove the lock if its process is gone",
+                        path.display()
+                    );
+                }
+                Err(error) => {
+                    return Err(error)
+                        .with_context(|| format!("Could not create {}", path.display()));
+                }
+            }
+        }
+        bail!("Another VM start is already in progress");
+    }
+}
+
+impl Drop for StartLock {
+    fn drop(&mut self) {
+        let holder = fs::read_to_string(&self.path)
+            .ok()
+            .as_deref()
+            .and_then(parse_pid);
+        if holder == Some(self.pid) {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+/// The last `max_lines` lines of `log`, bounded in total size. Pure so the
+/// tail shaping can be tested without a boot.
+fn tail_lines(log: &str, max_lines: usize) -> String {
+    let lines: Vec<&str> = log.lines().collect();
+    let start = lines.len().saturating_sub(max_lines);
+    let tail = lines[start..].join("\n");
+    let char_count = tail.chars().count();
+    if char_count > BOOT_LOG_TAIL_CHARS {
+        tail.chars()
+            .skip(char_count - BOOT_LOG_TAIL_CHARS)
+            .collect()
+    } else {
+        tail
+    }
+}
+
+/// The tail of `~/.kiln/boot.log` for error messages, or why there is none.
+fn boot_log_tail(home: &Path) -> String {
+    match fs::read(home.join("boot.log")) {
+        Ok(bytes) => {
+            let tail = tail_lines(&String::from_utf8_lossy(&bytes), BOOT_LOG_TAIL_LINES);
+            if tail.trim().is_empty() {
+                "(boot.log is empty)".to_owned()
+            } else {
+                tail
+            }
+        }
+        Err(_) => "(no boot.log)".to_owned(),
+    }
+}
+
+/// Bounded post-launch wait. Polls until the guest answers SSH/Docker, the
+/// QEMU pid dies, QMP never comes up, or `wait` elapses. Death and a silent
+/// QMP are errors carrying the `boot.log` tail (the guest disk is left
+/// untouched, so a fixed retry boots the same disk); a live guest that is
+/// merely still starting is a success message naming the last SSH error.
+fn await_boot(home: &Path, wait: Duration) -> Result<String> {
+    let started = Instant::now();
+    let deadline = started + wait;
+    let mut saw_pid = false;
+    let mut qmp_seen = false;
+    let mut last_error = "SSH not probed yet".to_owned();
+    loop {
+        let pid = pid_of(home);
+        let pid_label = pid.map_or_else(|| "none".to_owned(), |pid| pid.to_string());
+        let pid_alive_now = pid.is_some_and(|pid| pid_alive(pid, process_exists));
+        if !pid_alive_now {
+            // The daemonized QEMU writes its pid file before the launcher
+            // returns, so a brief initial absence is a write race; anything
+            // later, or after we saw the pid, is the process dying.
+            if saw_pid || started.elapsed() > Duration::from_secs(5) {
+                bail!(
+                    "QEMU exited during boot (pid {pid_label} is gone); the guest disk was not modified. Last boot.log lines:\n{}",
+                    boot_log_tail(home)
+                );
+            }
+        } else {
+            saw_pid = true;
+            if running(home) {
+                qmp_seen = true;
+                let probe = probe_ready(home);
+                if probe.ready {
+                    return Ok("VM is running and ready".to_owned());
+                }
+                last_error = probe.error;
+            }
+        }
+        if Instant::now() >= deadline {
+            if !qmp_seen {
+                bail!(
+                    "QEMU (pid {pid_label}) is alive but its QMP monitor did not answer within {}s; the guest may be hung. The guest disk was not modified. Last boot.log lines:\n{}",
+                    wait.as_secs(),
+                    boot_log_tail(home)
+                );
+            }
+            return Ok(format!(
+                "VM is running but still starting; refresh shortly. Last SSH/Docker error: {last_error} (boot log: {})",
+                home.join("boot.log").display()
+            ));
+        }
+        thread::sleep(BOOT_POLL);
+    }
 }
 
 /// Whether the Docker guest is up right now. Forward bookkeeping uses this to
@@ -658,27 +1005,39 @@ pub(crate) fn start() -> Result<String> {
     restrict(&shares, 0o700)?;
     let bin = PathBuf::from("/opt/homebrew/bin/qemu-system-aarch64");
     ensure!(bin.exists(), "Install QEMU with Homebrew for Docker mode");
-    if running(&home) {
-        // The VM survived an engine restart: drop ledger rows whose container
-        // no longer exists before reporting the existing instance. A successful
-        // reconcile already proved Docker answers, so the extra SSH probe is
-        // only needed when the guest did not respond.
-        let answered = super::forward::reconcile(&home)?;
-        return Ok(running_message(answered || ready(&home)).into());
+    // Held for the whole start (including first-boot provisioning) so two
+    // engine processes cannot race a second QEMU onto the same disk.
+    let _start_lock = StartLock::acquire(&home)?;
+    match vm_state(&home) {
+        (VmState::Running, _) => {
+            // The VM survived an engine restart: drop ledger rows whose container
+            // no longer exists before reporting the existing instance. A successful
+            // reconcile already proved Docker answers, so the extra SSH probe is
+            // only needed when the guest did not respond.
+            let answered = super::forward::reconcile(&home)?;
+            return Ok(running_message(answered || ready(&home)).into());
+        }
+        (VmState::Unreachable, pid) => {
+            let pid = pid.context("QEMU pid vanished while its state was read")?;
+            if process_looks_like_qemu(pid) {
+                // A live QEMU owns disk.qcow2 and the SSH forward. Deleting
+                // its pid file and booting a second one would fail on those
+                // locks, so surface the hung state instead of retrying blind.
+                bail!(
+                    "The Docker VM process (pid {pid}) is alive but its QMP monitor is not answering, so it may be hung. Last boot.log lines:\n{}\nStop the VM (or wait for it to respond) before starting it again; its guest disk was not modified.",
+                    boot_log_tail(&home)
+                );
+            }
+            // The pid was reused by an unrelated process after QEMU died:
+            // the pid file is stale, and only the leftover files go.
+            cleanup_stale_runtime(&home)?;
+        }
+        (VmState::Stopped, _) => cleanup_stale_runtime(&home)?,
     }
-    for stale in ["qmp.sock", "vm.pid"] {
-        let path = home.join(stale);
-        fs::remove_file(&path)
-            .or_else(|e| {
-                if e.kind() == std::io::ErrorKind::NotFound {
-                    Ok(())
-                } else {
-                    Err(e)
-                }
-            })
-            .with_context(|| format!("Could not remove stale {}", path.display()))?;
-    }
-    if !provisioned(&home) {
+    let config = load_config(&home);
+    validate_resources(&config, host_cpus(), host_memory_mib())?;
+    let provisioned_now = !provisioned(&home);
+    if provisioned_now {
         checked(
             Command::new("/bin/bash").args(["-c", include_str!("../../../runtime/provision.sh")]),
         )?;
@@ -691,7 +1050,6 @@ pub(crate) fn start() -> Result<String> {
             home.display()
         );
     }
-    let config = load_config(&home);
     // The read-write export is a boot device: a configured root that no longer
     // validates is an error, not a silently missing mount.
     let rw_roots = rw_share_roots(&user_home, config.share_rw.as_deref(), &config.share_rws)?;
@@ -744,10 +1102,17 @@ pub(crate) fn start() -> Result<String> {
     for name in ["boot.log", "vm.pid"] {
         restrict(&home.join(name), 0o600)?;
     }
+    // `-daemonize` only proves the launcher returned, not that QEMU stayed
+    // up: wait (bounded) for the pid/QMP/SSH picture before claiming success,
+    // so an immediate exit surfaces its boot.log tail instead.
+    let mut message = await_boot(&home, BOOT_WAIT)?;
+    if provisioned_now && message.contains("still starting") {
+        message.push_str(" First boot installs Docker and Compose; this can take a few minutes.");
+    }
     // A fresh QEMU knows only the SSH forward, so replay the ledger onto the
     // new netdev now. Entries that can no longer bind are dropped.
     super::forward::restore(&home)?;
-    Ok("Starting Linux. First boot installs Docker and Compose. Refresh in a few minutes.".into())
+    Ok(message)
 }
 
 #[cfg(test)]
@@ -1130,5 +1495,147 @@ mod tests {
             b"ssh: connect to host 127.0.0.1 port 55229: Connection refused"
         ));
         assert!(!permission_denied(b""));
+    }
+
+    #[test]
+    fn vm_state_distinguishes_hung_qemu_from_stopped() {
+        assert_eq!(classify_state(true, true), VmState::Running);
+        // Live pid without QMP is unreachable, never a licence to boot a
+        // second QEMU over the same disk.
+        assert_eq!(classify_state(true, false), VmState::Unreachable);
+        assert_eq!(classify_state(false, true), VmState::Stopped);
+        assert_eq!(classify_state(false, false), VmState::Stopped);
+    }
+
+    #[test]
+    fn stale_cleanup_removes_only_runtime_leftovers() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let home = std::env::temp_dir().join(format!(
+            "kiln-vm-stale-test-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let ssh_dir = home.join("ssh");
+        std::fs::create_dir_all(ssh_dir.join("keep-dir")).unwrap();
+        for name in [
+            "disk.qcow2",
+            "boot.log",
+            "vm.json",
+            "qmp.sock",
+            "vm.pid",
+            "id_ed25519",
+        ] {
+            std::fs::write(home.join(name), b"x").unwrap();
+        }
+        std::fs::write(ssh_dir.join("control-sock"), b"x").unwrap();
+        std::fs::write(ssh_dir.join("keep-dir/nested"), b"x").unwrap();
+
+        cleanup_stale_runtime(&home).unwrap();
+
+        for gone in ["qmp.sock", "vm.pid"] {
+            assert!(!home.join(gone).exists(), "{gone} should be removed");
+        }
+        assert!(!ssh_dir.join("control-sock").exists());
+        // Guest disk, boot log, config, keys and unrelated files survive:
+        // recovery must never delete user data to make a restart work.
+        for kept in ["disk.qcow2", "boot.log", "vm.json", "id_ed25519"] {
+            assert!(home.join(kept).exists(), "{kept} must survive cleanup");
+        }
+        assert!(ssh_dir.join("keep-dir/nested").exists());
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn resources_are_validated_against_host_capacity() {
+        let config = |cpus, memory_mib| VmConfig {
+            cpus,
+            memory_mib,
+            share_rw: None,
+            share_rws: Vec::new(),
+        };
+        // Within both the fixed ranges and the host cap (half of 16 GiB).
+        assert!(validate_resources(&config(8, 8192), 8, Some(16384)).is_ok());
+        assert!(validate_resources(&config(4, 4096), 8, Some(16384)).is_ok());
+        // Unknown host RAM imposes no invented cap.
+        assert!(validate_resources(&config(8, 8192), 8, None).is_ok());
+        // Past the physical CPUs or past half the host RAM refuses, naming
+        // the host numbers, instead of booting into a thrashing QEMU.
+        let cpu_error = validate_resources(&config(8, 2048), 4, Some(16384)).unwrap_err();
+        assert!(
+            format!("{cpu_error:#}").contains("this Mac has 4"),
+            "{cpu_error:#}"
+        );
+        let mem_error = validate_resources(&config(2, 8192), 8, Some(8192)).unwrap_err();
+        let mem_message = format!("{mem_error:#}");
+        assert!(mem_message.contains("8192 MiB"), "{mem_message}");
+        assert!(mem_message.contains("cap 4096 MiB"), "{mem_message}");
+        // Configs outside the absolute ranges refuse even on a huge host.
+        assert!(validate_resources(&config(0, 2048), 16, Some(65536)).is_err());
+        assert!(validate_resources(&config(2, 512), 16, Some(65536)).is_err());
+    }
+
+    #[test]
+    fn boot_tail_and_error_lines_are_bounded() {
+        let log = (0..20)
+            .map(|index| format!("line {index}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(tail_lines(&log, 3), "line 17\nline 18\nline 19");
+        assert_eq!(tail_lines("", 3), "");
+        let long_line = "x".repeat(5000);
+        assert_eq!(
+            tail_lines(&long_line, 12).chars().count(),
+            BOOT_LOG_TAIL_CHARS
+        );
+        assert_eq!(last_error_line("first\n  \n last error \n\n"), "last error");
+        assert_eq!(last_error_line(""), "no error output");
+        assert_eq!(last_error_line(&"y".repeat(500)).chars().count(), 200);
+    }
+
+    #[test]
+    fn lock_holder_staleness_fails_closed() {
+        assert!(lock_holder_is_stale(Some(7), |_| false));
+        assert!(!lock_holder_is_stale(Some(7), |_| true));
+        assert!(!lock_holder_is_stale(None, |_| false));
+        assert!(!lock_holder_is_stale(Some(0), |_| false));
+    }
+
+    #[test]
+    fn start_lock_replaces_dead_holder_and_releases_on_drop() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let home = std::env::temp_dir().join(format!(
+            "kiln-vm-lock-test-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&home).unwrap();
+        let lock_path = home.join("vm-start.lock");
+
+        // A live holder (this test process) blocks a second start.
+        std::fs::write(&lock_path, format!("{}\n", std::process::id())).unwrap();
+        assert!(StartLock::acquire(&home).is_err());
+        assert!(lock_path.exists());
+        let _ = std::fs::remove_file(&lock_path);
+
+        // A dead holder is stale and replaced; dropping releases the lock.
+        let mut child = Command::new("/usr/bin/true").spawn().unwrap();
+        let dead_pid = child.id();
+        child.wait().unwrap();
+        std::fs::write(&lock_path, format!("{dead_pid}\n")).unwrap();
+        {
+            let _lock = StartLock::acquire(&home).unwrap();
+            assert!(lock_path.exists());
+        }
+        assert!(!lock_path.exists());
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn own_process_is_not_mistaken_for_qemu() {
+        // The pid-reuse guard must be able to say "not QEMU" for a process
+        // that plainly is not, or a reused pid would block recovery forever.
+        assert!(!process_looks_like_qemu(std::process::id()));
     }
 }
