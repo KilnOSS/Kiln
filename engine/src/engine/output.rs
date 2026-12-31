@@ -244,7 +244,7 @@ fn collect(
     // Short slice right after any activity so a just-exited child is noticed
     // promptly; back off while nothing happens so a long quiet command does
     // not wake dozens of times a second.
-    let mut slice = Duration::from_millis(5);
+    let mut slice = Duration::from_millis(1);
     let status = loop {
         if let Some(status) = child.try_wait()? {
             break status;
@@ -290,7 +290,7 @@ fn collect(
             }
         }
         slice = if ready > 0 {
-            Duration::from_millis(5)
+            Duration::from_millis(1)
         } else {
             (slice * 2).min(Duration::from_millis(200))
         };

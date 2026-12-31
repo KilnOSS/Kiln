@@ -207,7 +207,7 @@ echo
 
 echo "== Runtimes (read-only version queries) =="
 echo "Apple container CLI: $("$CONTAINER" --version 2>&1 | head -1 || true)"
-echo "Apple apiserver:     $("$CONTAINER" system status 2>/dev/null | awk '/apiserver.version/ {print $2, $3, $4}' || true)"
+echo "Apple apiserver:     $("$CONTAINER" system status 2>/dev/null | awk '/^(apiserver|server)\.version[[:space:]]/ {print $2; exit}' || true)"
 echo "Docker client:       $("$DOCKER" --version 2>&1 | head -1 || true)"
 echo "Docker server:       $("$DOCKER" version --format '{{.Server.Version}} ({{.Server.Os}}/{{.Server.Arch}})' 2>/dev/null || echo 'engine not reachable')"
 echo "OrbStack app:        $(orb version 2>/dev/null | head -1 || echo unknown)"
@@ -560,7 +560,19 @@ def docker_vm_identity():
 
 
 local_ctx, local_name, local_os, local_ver, local_err = local_docker_identity()
-orbstack_ok = "orbstack" in (local_ctx + " " + local_name + " " + local_os).lower()
+# A context *named* orbstack whose server does not answer proves nothing about
+# the daemon behind it. Require an actual server identity, mirroring the Kiln
+# VM check below, instead of labelling an unreachable daemon "VERIFIED" and
+# then recording ten guaranteed failures against it.
+orbstack_ok = ("orbstack" in (local_ctx + " " + local_name + " " + local_os).lower()
+               and bool(local_name) and bool(local_ver))
+if orbstack_ok:
+    orb_reason = ""
+elif "orbstack" in local_ctx.lower():
+    orb_reason = ("active context is OrbStack but its server identity is "
+                  "unreadable (daemon unreachable); not labelled OrbStack")
+else:
+    orb_reason = "active Docker context is not OrbStack"
 docker_ok, docker_reason = docker_vm_identity()
 
 print("== Docker context verification (before any Docker measurement) ==")
@@ -571,14 +583,16 @@ if local_err:
 if orbstack_ok:
     print("  -> OrbStack baseline: VERIFIED (active context is OrbStack)")
 else:
-    print("  -> OrbStack baseline: REFUSED - the active Docker context is not "
-          "OrbStack, so it will not be labelled OrbStack")
+    print(f"  -> OrbStack baseline: REFUSED - {orb_reason}; "
+          "it will not be labelled OrbStack")
 print(f"  Kiln VM docker:       {'VERIFIED' if docker_ok else 'REFUSED'} - {docker_reason}")
 print()
 
 # --- Fixtures ------------------------------------------------------------
 _docker_names = None
+_apple_names = None
 _docker_images = {}
+_apple_images = {}
 
 
 def register(runtime, name):
@@ -586,16 +600,28 @@ def register(runtime, name):
         fh.write(f"{runtime} {name}\n")
     if runtime == "docker" and _docker_names is not None:
         _docker_names.add(name)
+    if runtime == "apple" and _apple_names is not None:
+        _apple_names.add(name)
 
 
 def apple_container_names():
-    try:
-        result = subprocess.run(
-            [CONTAINER, "ls", "-a", "--format", "json"],
-            capture_output=True, text=True, timeout=30)
-        return {item["configuration"]["id"] for item in json.loads(result.stdout)}
-    except Exception:
-        return set()
+    # Cached like docker_container_names: new_name() runs this for every
+    # fixture, and an uncached `container ls` (~20 ms, far more under load)
+    # per name was pure untimed harness overhead at n=30+. The fixture prefix
+    # embeds this run's pid, so names generated after the first snapshot are
+    # the only ones that can collide with later ones, and register() adds
+    # each of those to the cache.
+    global _apple_names
+    if _apple_names is None:
+        try:
+            result = subprocess.run(
+                [CONTAINER, "ls", "-a", "--format", "json"],
+                capture_output=True, text=True, timeout=30)
+            _apple_names = {item["configuration"]["id"]
+                            for item in json.loads(result.stdout)}
+        except Exception:
+            _apple_names = set()
+    return _apple_names
 
 
 def docker_container_names():
@@ -626,12 +652,16 @@ def new_name():
 
 
 def has_image(ref):
-    try:
-        return subprocess.run(
-            [CONTAINER, "image", "inspect", ref], stdout=DEVNULL,
-            stderr=DEVNULL, timeout=30).returncode == 0
-    except Exception:
-        return False
+    # Cached like docker_has_image: the cold-start, HTTP-ready and bind-mount
+    # sections each probe the same refs, and each probe is a CLI spawn.
+    if ref not in _apple_images:
+        try:
+            _apple_images[ref] = subprocess.run(
+                [CONTAINER, "image", "inspect", ref], stdout=DEVNULL,
+                stderr=DEVNULL, timeout=30).returncode == 0
+        except Exception:
+            _apple_images[ref] = False
+    return _apple_images[ref]
 
 
 def docker_has_image(ref):
@@ -694,7 +724,7 @@ def list_apple():
 
 
 add_case("docker ps -a (OrbStack, read-only)", list_docker, enabled=orbstack_ok,
-         reason="" if orbstack_ok else "active Docker context is not OrbStack",
+         reason=orb_reason,
          key="orb_list")
 add_case("container ls -a --format json (Apple)", list_apple, key="apple_list",
          pair="engine_vs_cli")
