@@ -9,6 +9,7 @@ struct WorkspaceToolbar: View {
     let onUsage: () -> Void
     let onRefresh: () -> Void
     let onCompose: () -> Void
+    let onDevContainer: () -> Void
     let onQuickDatabase: () -> Void
     let onNew: () -> Void
     let onMachineImport: () -> Void
@@ -87,6 +88,12 @@ struct WorkspaceToolbar: View {
                 Button("Compose", systemImage: "square.stack.3d.up") { onCompose() }
                     .disabled(busy || !hasSnapshot)
                     .help(runtime == .docker ? "Run a Compose file in the Docker VM" : "Run a Compose project with Apple Container")
+                if resource == .containers {
+                    Button("Dev Container…", systemImage: "chevron.left.forwardslash.chevron.right") { onDevContainer() }
+                        .disabled(busy || !hasSnapshot)
+                        .help("Preview or start a Dev Container workspace (Apple Container by default)")
+                        .accessibilityHint("Opens the Dev Container sheet; Docker VM is used only if chosen there")
+                }
             } else {
                 Button("Import", systemImage: "square.and.arrow.down") { onMachineImport() }
                     .disabled(busy)

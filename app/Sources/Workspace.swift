@@ -80,6 +80,7 @@ struct Workspace: View {
     @State private var ipv6Enabled = false
     @State private var ipv6Subnet = ""
     @State private var showCompose = false
+    @State private var showDevContainer = false
     /// Machines have their own create form; the run sheet never opens for them.
     @State var showMachineCreate = false
     @State var machineName = ""
@@ -277,6 +278,7 @@ struct Workspace: View {
                         onUsage: { act("Running containers", ["usage"]) },
                         onRefresh: { reload() },
                         onCompose: { pickCompose() },
+                        onDevContainer: { showDevContainer = true },
                         onQuickDatabase: { showQuickDatabase = true },
                         onNew: { newItem() },
                         onMachineImport: { pickMachinePackage() },
@@ -409,6 +411,16 @@ struct Workspace: View {
             QuickDatabaseSheet(runtime: runtime, isPresented: $showQuickDatabase) {
                 preset, name, hostPort, password in
                 startQuickDatabase(preset, name: name, hostPort: hostPort, password: password)
+            }
+        }
+        .sheet(isPresented: $showDevContainer) {
+            DevContainersSheet { provider in
+                // A devcontainer may start on the provider chosen in the
+                // sheet, which need not be the sidebar runtime.
+                inventory.invalidate(provider)
+                if runtime == provider {
+                    refresh = UUID()
+                }
             }
         }
         .sheet(isPresented: $showCompose) {
@@ -771,7 +783,7 @@ struct Workspace: View {
             subject: commandSubject,
             selectedContainerCount: resource == .containers ? selectedContainerRows.count : 0,
             blockingSheetPresented: showResult || showRun || showQuickDatabase || showCreate
-                || showCompose || showUpdate || showStorage || showMachineCreate
+                || showCompose || showDevContainer || showUpdate || showStorage || showMachineCreate
                 || machineLogs != nil || machineCloneTarget != nil || machineDelete != nil
                 || machineImportTarget != nil || machinePassthroughTarget != nil
                 || containerImportTarget != nil
