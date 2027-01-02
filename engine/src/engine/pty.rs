@@ -464,7 +464,7 @@ fn relay(pid: libc::pid_t, primary: &Fd, signal: &SignalPipe) -> i32 {
     // chunks instead of a fresh String per read, and the poll entries are a
     // fixed stack slice (stdin, PTY, signal pipe) rebuilt in place.
     let mut frame_buffer: Vec<u8> = Vec::with_capacity(READ_CHUNK.div_ceil(3) * 4 + 10);
-    let mut fds = std::array::from_fn(|_| libc::pollfd {
+    let mut fds: [libc::pollfd; 3] = std::array::from_fn(|_| libc::pollfd {
         fd: -1,
         events: 0,
         revents: 0,
