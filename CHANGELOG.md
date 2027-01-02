@@ -9,6 +9,32 @@ publishes pre-release developer builds only.
 
 ## [Unreleased]
 
+## [0.2.6] - 2027-01-02
+
+### Added
+
+- Local domains upgrades:
+  - Per-port subdomain routing (`<port>.<container>.<base>`) and multi-port DNS registration in `DomainsProxy`.
+  - Custom base domain support wired through `DomainHost`, `ProxyServer`, DNS responses, certificate `CN`/`SAN`, `/etc/resolver/<base>`, and **Settings → Local Domains**.
+  - Per-port clickable and copyable HTTP/HTTPS preview links in Settings.
+  - Configurable HTTPS port and automatic port-less preview URLs when using HTTP `80` / HTTPS `443`.
+- New GitHub workflows: `cargo audit` security checks (`security.yml`), stale issue/PR management (`stale.yml`), PR auto-labeler (`labeler.yml`), first-time contributor welcome (`welcome.yml`), and changelog-driven release notes in `release.yml`.
+
+### Changed
+
+- Performance improvements across the Rust engine and Swift app:
+  - Read-only and control Docker Compose verbs (`ps`, `logs`, `stop`, `top`, `images`, `port`, `pull`) skip the full project walk, gzip tar, and SSH upload.
+  - Dev Container Docker port forwards are batched over a single QMP session.
+  - Bind-mount staging probes the cache before creating a temp directory.
+  - `docker build` streams `selection.entries` directly through `BufWriter` without allocating the full `nul_list()` in RAM.
+  - `Workspace` no longer observes `DomainsProxy.shared` directly, and `domainNames` writes are guarded on `!=`.
+  - `PTYSession` batches `onOutput` callbacks once per read chunk; `LogSheet` drops `withAnimation` on 30 Hz tail auto-scroll; `TerminalView` uses `bounds.fill()` and `dirtyRect` row culling; `PodLogSheet` caches filtered log output in `@State`.
+
+### Fixed
+
+- Fixed Rust engine formatting (`cargo fmt`), clippy warnings, and failing unit tests.
+- Updated `openCompose` availability test in `FeatureModelTests.swift` for Apple Container Compose support.
+
 ## [0.2.5] - 2027-01-02
 
 ### Added
