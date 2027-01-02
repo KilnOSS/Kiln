@@ -25,6 +25,8 @@ struct SettingsView: View {
     @State private var confirmUninstallDomains = false
     @AppStorage("kiln.domainsProxy.enabled") private var domainsProxyEnabled = false
     @AppStorage("kiln.domainsProxy.port") private var domainsProxyPort = Int(DomainsProxy.defaultPort)
+    @AppStorage("kiln.domainsProxy.baseDomain") private var domainsBaseDomain = DomainHost.defaultBase
+    @AppStorage("kiln.domainsProxy.httpsPort") private var domainsHTTPSPort = Int(DomainsProxy.httpsPort)
     @AppStorage("kiln.dockerSocket.autoStart") private var dockerSocketAutoStart = false
     @AppStorage("kiln.updates.autoCheck") private var autoCheckUpdates = true
     @ObservedObject private var domainsProxy = DomainsProxy.shared
@@ -180,6 +182,19 @@ struct SettingsView: View {
                     .accessibilityLabel("Local domains proxy")
                     .accessibilityHint("Listens on loopback and routes container.kiln.local names to published container ports")
                 HStack {
+                    TextField("Base domain", text: $domainsBaseDomain)
+                        .frame(width: 160)
+                        .disabled(domainsProxyEnabled)
+                        .accessibilityLabel("Local domains base domain")
+                    TextField("HTTPS port", value: $domainsHTTPSPort, format: .number)
+                        .frame(width: 80)
+                        .disabled(domainsProxyEnabled)
+                        .accessibilityLabel("Local domains HTTPS port")
+                    Spacer()
+                }
+                Text("Set HTTP port to 80 and HTTPS port to 443 for port-less URLs.")
+                    .font(.caption2).foregroundStyle(.secondary)
+                HStack {
                     TextField("Port", value: $domainsProxyPort, format: .number)
                         .frame(width: 80)
                         .disabled(domainsProxyEnabled)
@@ -239,38 +254,48 @@ struct SettingsView: View {
                     .font(.caption).foregroundStyle(.secondary)
 
                 ForEach(domainsProxy.domainNames.filter {
-                    DomainHost.parse($0.lowercased() + ".kiln.local") != nil
+                    DomainHost.parse($0.lowercased() + "." + (DomainHost.normalizeBase(domainsBaseDomain) ?? DomainHost.defaultBase),
+                                     base: DomainHost.normalizeBase(domainsBaseDomain) ?? DomainHost.defaultBase) != nil
                 }.prefix(20), id: \.self) { name in
+                    let activeBase = DomainHost.normalizeBase(domainsBaseDomain) ?? DomainHost.defaultBase
                     let label = name.lowercased()
+                    let ports = domainsProxy.ports(for: label)
+                    let httpsListenPort = UInt16(min(max(domainsHTTPSPort, 1), Int(UInt16.max)))
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("\(label).kiln.local")
+                        Text("\(label).\(activeBase)")
                             .font(.caption.monospaced())
                             .accessibilityLabel("Domain for container \(name)")
-                        HStack(spacing: 6) {
-                            let httpURL = "http://\(label).kiln.local:\(proxyPort)"
-                            if case .running = domainsProxy.status, let url = URL(string: httpURL) {
-                                Link(httpURL, destination: url)
-                                    .font(.caption2.monospaced())
-                            } else {
-                                Text(httpURL)
-                                    .font(.caption2.monospaced())
-                                    .textSelection(.enabled)
+                        ForEach(ports.count > 1 ? ports.map { Optional($0) } : [nil], id: \.self) { port in
+                            HStack(spacing: 6) {
+                                let httpURL = DomainsProxy.previewURL(
+                                    for: label, port: port, scheme: "http", listenPort: proxyPort, base: activeBase
+                                )
+                                if case .running = domainsProxy.status, let url = URL(string: httpURL) {
+                                    Link(httpURL, destination: url)
+                                        .font(.caption2.monospaced())
+                                } else {
+                                    Text(httpURL)
+                                        .font(.caption2.monospaced())
+                                        .textSelection(.enabled)
+                                }
+                                Button("Copy") { copyToPasteboard(httpURL) }
+                                    .accessibilityLabel("Copy HTTP URL for \(label)")
+                                let httpsURL = DomainsProxy.previewURL(
+                                    for: label, port: port, scheme: "https", listenPort: httpsListenPort, base: activeBase
+                                )
+                                if case .running = domainsProxy.httpsStatus, let url = URL(string: httpsURL) {
+                                    Link(httpsURL, destination: url)
+                                        .font(.caption2.monospaced())
+                                } else {
+                                    Text(httpsURL)
+                                        .font(.caption2.monospaced())
+                                        .textSelection(.enabled)
+                                }
+                                Button("Copy") { copyToPasteboard(httpsURL) }
+                                    .accessibilityLabel("Copy HTTPS URL for \(label)")
                             }
-                            Button("Copy") { copyToPasteboard(httpURL) }
-                                .accessibilityLabel("Copy HTTP URL for \(label)")
-                            let httpsURL = "https://\(label).kiln.local:\(DomainsProxy.httpsPort)"
-                            if case .running = domainsProxy.httpsStatus, let url = URL(string: httpsURL) {
-                                Link(httpsURL, destination: url)
-                                    .font(.caption2.monospaced())
-                            } else {
-                                Text(httpsURL)
-                                    .font(.caption2.monospaced())
-                                    .textSelection(.enabled)
-                            }
-                            Button("Copy") { copyToPasteboard(httpsURL) }
-                                .accessibilityLabel("Copy HTTPS URL for \(label)")
+                            .buttonStyle(.borderless)
                         }
-                        .buttonStyle(.borderless)
                     }
                 }
 

@@ -1,12 +1,28 @@
 import Foundation
 
 struct DomainHost: Equatable, Sendable {
-    static let base = "kiln.local"
+    static let defaultBase = "kiln.local"
+    static let base = defaultBase
 
     let label: String
     let port: UInt16?
 
-    static func parse(_ raw: String) -> DomainHost? {
+    static func normalizeBase(_ raw: String) -> String? {
+        var cleaned = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if cleaned.hasPrefix(".") { cleaned.removeFirst() }
+        if cleaned.hasSuffix(".") { cleaned.removeLast() }
+        guard !cleaned.isEmpty, cleaned.utf8.count <= 180,
+              cleaned.utf8.allSatisfy({ $0 < 0x80 }),
+              cleaned.first != ".", cleaned.last != ".",
+              !cleaned.contains(".."),
+              cleaned.allSatisfy({
+                  $0.isLowercase || $0.isNumber || $0 == "-" || $0 == "."
+              })
+        else { return nil }
+        return cleaned
+    }
+
+    static func parse(_ raw: String, base: String = DomainHost.defaultBase) -> DomainHost? {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, trimmed.utf8.count <= 253,
               trimmed.utf8.allSatisfy({ $0 < 0x80 })

@@ -57,6 +57,29 @@ final class DomainsProxy: ObservableObject {
     @Published private(set) var dnsStatus: DNSStatus = .stopped
     /// Names the proxy can currently route, for copyable URLs in Settings.
     @Published private(set) var domainNames: [String] = []
+    /// Custom base domain suffix (defaults to `kiln.local`).
+    @Published var baseDomain: String = DomainHost.defaultBase
+    private var currentHosts: [String: [UInt16]] = [:]
+
+    func ports(for name: String) -> [UInt16] {
+        currentHosts[name.lowercased()] ?? []
+    }
+
+    /// Builds a preview URL for a container (and optional specific published port),
+    /// automatically omitting `:80` for HTTP and `:443` for HTTPS.
+    nonisolated static func previewURL(
+        for name: String,
+        port: UInt16? = nil,
+        scheme: String,
+        listenPort: UInt16,
+        base: String = DomainHost.defaultBase
+    ) -> String {
+        let hostPrefix = port.map { "\($0).\(name.lowercased())" } ?? name.lowercased()
+        let isDefaultPort = (scheme == "http" && listenPort == 80)
+            || (scheme == "https" && listenPort == 443)
+        let suffix = isDefaultPort ? "" : ":\(listenPort)"
+        return "\(scheme)://\(hostPrefix).\(base)\(suffix)"
+    }
 
     private var server: ProxyServer?
     private var httpsServer: ProxyServer?
@@ -70,6 +93,7 @@ final class DomainsProxy: ObservableObject {
     func update(containers: [Item]) {
         self.containers = containers
         let hosts = Self.hostMap(containers)
+        currentHosts = hosts
         server?.updateHosts(hosts)
         httpsServer?.updateHosts(hosts)
         domainNames = hosts.keys.sorted()
