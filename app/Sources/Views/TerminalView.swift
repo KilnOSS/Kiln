@@ -130,10 +130,11 @@ final class TerminalSurface: NSView {
 
     override func draw(_ dirtyRect: NSRect) {
         NSColor.textBackgroundColor.setFill()
-        NSBezierPath(rect: bounds).fill()
+        bounds.fill()
         for (index, row) in snapshot.rows.enumerated() {
             let y = CGFloat(index) * cellHeight
-            if y >= bounds.height { break }
+            if y >= bounds.height || y >= dirtyRect.maxY { break }
+            if y + cellHeight <= dirtyRect.minY { continue }
             draw(row: row, at: y)
         }
         drawCursor()

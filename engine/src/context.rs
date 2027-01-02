@@ -248,6 +248,7 @@ pub(crate) struct Selection {
 impl Selection {
     /// NUL-separated list for `tar --null -T`, which is safe for any file name
     /// except one containing a NUL (impossible on Unix).
+    #[cfg(test)]
     pub(crate) fn nul_list(&self) -> Vec<u8> {
         // Size the buffer exactly once instead of copying it through
         // geometric reallocations.
