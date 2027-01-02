@@ -8,6 +8,7 @@
 use super::vm;
 use anyhow::{bail, ensure, Context, Result};
 use std::{
+    collections::HashMap,
     fs::{self},
     path::{Path, PathBuf},
 };
@@ -167,14 +168,43 @@ pub(crate) fn ensure_mounted(mounts: Mounts) -> Result<()> {
         .with_context(|| "Restart the Kiln Docker VM to enable shared folders")
 }
 
+/// State shared by every mount rewritten in one Docker invocation. The live
+/// roots were re-read from `vm.json` (and every root re-canonicalized) for
+/// each bind mount, and a source mounted twice was re-hashed and re-staged
+/// from scratch; both answers are pure functions of the invocation (the
+/// config, and staging's own immutable content addressing), so resolving
+/// each once and reusing the snapshot cannot change a rewrite. A failed
+/// live-root load caches as empty, exactly the fall-through-to-staging the
+/// per-mount `.ok()?` produced.
+#[derive(Default)]
+struct RewriteCache {
+    live_roots: Option<Vec<vm::LiveShare>>,
+    staged: HashMap<String, PathBuf>,
+}
+
+impl RewriteCache {
+    fn live_roots(&mut self, home: &Path) -> &[vm::LiveShare] {
+        self.live_roots
+            .get_or_insert_with(|| vm::configured_rw_shares(home).unwrap_or_default())
+    }
+
+    fn stage(&mut self, source: &str, home: &Path) -> Result<PathBuf> {
+        if let Some(staged) = self.staged.get(source) {
+            return Ok(staged.clone());
+        }
+        let staged = stage_in(source, home)?;
+        self.staged.insert(source.to_owned(), staged.clone());
+        Ok(staged)
+    }
+}
+
 /// Map a host path to the live read-write guest path when it lives under the
 /// configured read-write root. The path is canonicalized first, so a link that
 /// resolves into the root is treated as inside it, and one that resolves out
 /// is not.
-fn live_guest_path(source: &str, home: &Path) -> Option<String> {
+fn live_guest_path(source: &str, roots: &[vm::LiveShare]) -> Option<String> {
     let canonical = fs::canonicalize(source).ok()?;
-    let roots = vm::configured_rw_shares(home).ok()?;
-    for share in &roots {
+    for share in roots {
         let Ok(relative) = canonical.strip_prefix(&share.root) else {
             continue;
         };
@@ -195,6 +225,15 @@ fn live_guest_path(source: &str, home: &Path) -> Option<String> {
 /// host path under the live read-write root maps to it, anything else is
 /// staged read-only and replaced with its guest path.
 fn rewrite_volume(value: &str, home: &Path, mounts: &mut Mounts) -> Result<String> {
+    rewrite_volume_cached(value, home, mounts, &mut RewriteCache::default())
+}
+
+fn rewrite_volume_cached(
+    value: &str,
+    home: &Path,
+    mounts: &mut Mounts,
+    cache: &mut RewriteCache,
+) -> Result<String> {
     let mut parts = value.splitn(3, ':');
     let source = parts.next().unwrap_or("");
     let Some(container) = parts.next() else {
@@ -212,7 +251,7 @@ fn rewrite_volume(value: &str, home: &Path, mounts: &mut Mounts) -> Result<Strin
         let live = if read_only {
             None
         } else {
-            live_guest_path(source, home)
+            live_guest_path(source, cache.live_roots(home))
         };
         let guest = match live {
             Some(guest) => {
@@ -220,7 +259,7 @@ fn rewrite_volume(value: &str, home: &Path, mounts: &mut Mounts) -> Result<Strin
                 guest
             }
             None => {
-                let staged = stage_in(source, home)?;
+                let staged = cache.stage(source, home)?;
                 mounts.read_only = true;
                 guest_path(&staged, home)?
             }
@@ -242,6 +281,15 @@ fn rewrite_volume(value: &str, home: &Path, mounts: &mut Mounts) -> Result<Strin
 /// Rewrite one `--mount` value. Only `type=bind` carries a host path; volume
 /// and tmpfs mounts are left exactly as given.
 fn rewrite_mount(value: &str, home: &Path, mounts: &mut Mounts) -> Result<String> {
+    rewrite_mount_cached(value, home, mounts, &mut RewriteCache::default())
+}
+
+fn rewrite_mount_cached(
+    value: &str,
+    home: &Path,
+    mounts: &mut Mounts,
+    cache: &mut RewriteCache,
+) -> Result<String> {
     let fields: Vec<&str> = value.split(',').collect();
     let kind = fields.iter().find_map(|field| field.strip_prefix("type="));
     if kind != Some("bind") {
@@ -259,7 +307,7 @@ fn rewrite_mount(value: &str, home: &Path, mounts: &mut Mounts) -> Result<String
             let live = if read_only {
                 None
             } else {
-                live_guest_path(source, home)
+                live_guest_path(source, cache.live_roots(home))
             };
             let guest = match live {
                 Some(guest) => {
@@ -267,7 +315,7 @@ fn rewrite_mount(value: &str, home: &Path, mounts: &mut Mounts) -> Result<String
                     guest
                 }
                 None => {
-                    let staged = stage_in(source, home)?;
+                    let staged = cache.stage(source, home)?;
                     mounts.read_only = true;
                     guest_path(&staged, home)?
                 }
@@ -286,30 +334,31 @@ fn rewrite_mount(value: &str, home: &Path, mounts: &mut Mounts) -> Result<String
 pub(crate) fn rewrite_args(args: &[String], home: &Path) -> Result<(Vec<String>, Mounts)> {
     let mut out = Vec::with_capacity(args.len());
     let mut mounts = Mounts::default();
+    let mut cache = RewriteCache::default();
     let mut index = 0;
     while index < args.len() {
         let arg = &args[index];
         match arg.as_str() {
             "-v" | "--volume" => {
                 let value = args.get(index + 1).context("Missing volume value")?;
-                let rewritten = rewrite_volume(value, home, &mut mounts)?;
+                let rewritten = rewrite_volume_cached(value, home, &mut mounts, &mut cache)?;
                 out.push(arg.clone());
                 out.push(rewritten);
                 index += 2;
             }
             "--mount" => {
                 let value = args.get(index + 1).context("Missing mount value")?;
-                let rewritten = rewrite_mount(value, home, &mut mounts)?;
+                let rewritten = rewrite_mount_cached(value, home, &mut mounts, &mut cache)?;
                 out.push(arg.clone());
                 out.push(rewritten);
                 index += 2;
             }
             other => {
                 if let Some(value) = other.strip_prefix("--volume=") {
-                    let rewritten = rewrite_volume(value, home, &mut mounts)?;
+                    let rewritten = rewrite_volume_cached(value, home, &mut mounts, &mut cache)?;
                     out.push(format!("--volume={rewritten}"));
                 } else if let Some(value) = other.strip_prefix("--mount=") {
-                    let rewritten = rewrite_mount(value, home, &mut mounts)?;
+                    let rewritten = rewrite_mount_cached(value, home, &mut mounts, &mut cache)?;
                     out.push(format!("--mount={rewritten}"));
                 } else {
                     out.push(other.to_owned());

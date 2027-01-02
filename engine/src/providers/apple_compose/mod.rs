@@ -23,6 +23,7 @@ use anyhow::{bail, ensure, Context, Result};
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
+    fmt::Write as _,
     fs,
     path::{Path, PathBuf},
     time::{Duration, Instant},
@@ -115,10 +116,10 @@ fn is_missing(error: &anyhow::Error) -> bool {
 }
 
 fn is_not_running(error: &anyhow::Error) -> bool {
-    let message = format!("{error:#}").to_ascii_lowercase();
-    message.contains("not running")
-        || message.contains("already stopped")
-        || message.contains("is stopped")
+    let message = format!("{error:#}");
+    super::apple::contains_ascii_ci(&message, "not running")
+        || super::apple::contains_ascii_ci(&message, "already stopped")
+        || super::apple::contains_ascii_ci(&message, "is stopped")
 }
 
 pub fn run(file: &str, project: &str, verb: &str, extra: &[String]) -> Result<String> {
@@ -319,12 +320,17 @@ fn up(plan: &plan::Plan, home: &Path) -> Result<String> {
         .map(|dependency| dependency.service.as_str())
         .collect();
     let project_deadline = Instant::now() + Duration::from_secs(MAX_UP_HEALTH_WAIT);
+    // Name -> position in `current.containers`, maintained as containers are
+    // appended below, so each service lookup is O(log n) instead of two
+    // linear scans (`any` plus `position`) over the containers so far.
+    let mut container_index: BTreeMap<String, usize> = current
+        .containers
+        .iter()
+        .enumerate()
+        .map(|(index, container)| (container.name.clone(), index))
+        .collect();
     for service in &plan.services {
-        if !current
-            .containers
-            .iter()
-            .any(|container| container.name == service.name)
-        {
+        if !container_index.contains_key(service.name.as_str()) {
             let output = runtime("create", &service.create)?;
             let id = output
                 .lines()
@@ -341,13 +347,12 @@ fn up(plan: &plan::Plan, home: &Path) -> Result<String> {
                 stop_grace: service.stop_grace,
                 health: None,
             });
+            container_index.insert(service.name.clone(), current.containers.len() - 1);
             state::save(home, &current)?;
             lines.push(format!("create {}", service.name));
         }
-        let index = current
-            .containers
-            .iter()
-            .position(|container| container.name == service.name)
+        let index = *container_index
+            .get(service.name.as_str())
             .context("A created container disappeared from state")?;
         if current.containers[index].status != "running" {
             runtime("start", &plan.start(service))?;
@@ -396,10 +401,9 @@ fn inspect_status(raw: &str) -> Option<String> {
 /// Map every container name the runtime knows to its state from one listing.
 /// `ls --format json` reports the name as the top-level `id` (with the same
 /// value under `configuration.id`) and the state under `status.state`.
-fn listed_states(raw: &str) -> Option<Vec<(String, String)>> {
-    let value: Value = serde_json::from_str(raw).ok()?;
+fn listed_states<'a>(value: &'a Value) -> Option<BTreeMap<&'a str, &'a str>> {
     let items = value.as_array()?;
-    let mut states = Vec::with_capacity(items.len());
+    let mut states = BTreeMap::new();
     for item in items {
         let name = item
             .get("id")
@@ -407,7 +411,9 @@ fn listed_states(raw: &str) -> Option<Vec<(String, String)>> {
             .or_else(|| item.pointer("/configuration/id").and_then(Value::as_str));
         let state = item.pointer("/status/state").and_then(Value::as_str);
         if let (Some(name), Some(state)) = (name, state) {
-            states.push((name.to_owned(), state.to_owned()));
+            // First listing entry per name wins, matching the old linear
+            // `find` over the returned Vec.
+            states.entry(name).or_insert(state);
         }
     }
     Some(states)
@@ -423,7 +429,7 @@ fn ps(project: &str, home: &Path) -> Result<String> {
     // One listing answers every container's state; a per-container `inspect`
     // would spawn one CLI process per service. If the listing shape is
     // unexpected, fall back to inspect below.
-    let listed = runtime(
+    let listing = runtime(
         "ls",
         &[
             "ls".to_owned(),
@@ -433,34 +439,39 @@ fn ps(project: &str, home: &Path) -> Result<String> {
         ],
     )
     .ok()
-    .and_then(|raw| listed_states(&raw));
+    .and_then(|raw| serde_json::from_str::<Value>(&raw).ok());
+    let listed = listing.as_ref().and_then(listed_states);
     let now = now_unix();
-    let mut lines = vec!["SERVICE\tCONTAINER\tSTATUS\tHEALTH".to_owned()];
+    // Build the table in one String (the old Vec<String> + join allocated a
+    // String per row and then copied them all again into the joined text).
+    let mut out = String::from("SERVICE\tCONTAINER\tSTATUS\tHEALTH");
     let mut any_health = false;
     for container in &current.containers {
-        let status = match &listed {
+        let status: std::borrow::Cow<'_, str> = match &listed {
             Some(states) => states
-                .iter()
-                .find(|(name, _)| *name == container.name)
-                .map(|(_, state)| state.clone())
-                .unwrap_or_else(|| "missing".to_owned()),
+                .get(container.name.as_str())
+                .map(|state| std::borrow::Cow::Borrowed(*state))
+                .unwrap_or_else(|| std::borrow::Cow::Borrowed("missing")),
             None => match runtime("inspect", &["inspect".to_owned(), container.name.clone()]) {
-                Ok(raw) => inspect_status(&raw).unwrap_or_else(|| container.status.clone()),
-                Err(error) if is_missing(&error) => "missing".to_owned(),
+                Ok(raw) => std::borrow::Cow::Owned(
+                    inspect_status(&raw).unwrap_or_else(|| container.status.clone()),
+                ),
+                Err(error) if is_missing(&error) => std::borrow::Cow::Borrowed("missing"),
                 Err(error) => return Err(error),
             },
         };
         let health = health_cell(&status, container.health.as_ref(), now);
         any_health |= health != "-";
-        lines.push(format!(
-            "{}\t{}\t{}\t{}",
+        let _ = write!(
+            out,
+            "\n{}\t{}\t{}\t{}",
             container.service, container.name, status, health
-        ));
+        );
     }
     if any_health {
-        lines.push("# health is from the last up and is not re-checked by ps".to_owned());
+        out.push_str("\n# health is from the last up and is not re-checked by ps");
     }
-    Ok(lines.join("\n"))
+    Ok(out)
 }
 
 fn stop_containers(current: &mut state::State) -> Result<Vec<String>> {

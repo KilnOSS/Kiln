@@ -84,16 +84,28 @@ struct LogSheet: View {
             .map(\.text)
             .filter { $0.range(of: term, options: .caseInsensitive) != nil }
             .joined(separator: "\n")
+        // Lines may have been cleared between the button being enabled
+        // and the click; never offer an empty file.
+        guard !snapshot.isEmpty else {
+            exportError = "There are no lines to export."
+            return
+        }
+        let text = snapshot.hasSuffix("\n") ? snapshot : snapshot + "\n"
         let panel = NSSavePanel()
         panel.title = term.isEmpty ? "Export Logs" : "Export Matching Lines"
         panel.prompt = "Export"
         panel.allowedContentTypes = [.plainText]
-        let name = item.name.replacingOccurrences(of: "/", with: "-")
-            .replacingOccurrences(of: ":", with: "-")
+        // Item names are engine-supplied: keep them a single path component
+        // (no separators or control characters) and bounded in length.
+        let invalid = CharacterSet(charactersIn: "/:\\").union(.controlCharacters)
+        var name = String(item.name.components(separatedBy: invalid)
+            .joined(separator: "-").prefix(128))
+        while name.first == "." { name.removeFirst() }
+        if name.isEmpty { name = "kiln" }
         panel.nameFieldStringValue = name + (term.isEmpty ? "-logs.txt" : "-matches.txt")
         guard panel.runModal() == .OK, let url = panel.url else { return }
         do {
-            try snapshot.write(to: url, atomically: true, encoding: .utf8)
+            try text.write(to: url, atomically: true, encoding: .utf8)
         } catch {
             exportError = error.localizedDescription
         }
@@ -125,6 +137,9 @@ struct LogSheet: View {
                 }
                 .frame(minWidth: 120, maxWidth: 240)
                 .onSubmit { stream.nextMatch() }
+                // Esc while searching leaves the field; it must not fall
+                // through to the footer's Cancel and kill the stream.
+                .onExitCommand { searchFocused = false }
                 .focused($searchFocused)
                 .accessibilityLabel("Search logs")
                 .accessibilityValue(

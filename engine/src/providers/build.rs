@@ -17,7 +17,7 @@ use anyhow::{bail, ensure, Context, Result};
 use std::{
     ffi::OsString,
     fs::{self, File},
-    io::Write,
+    io::{BufRead, BufReader, Write},
     path::{Path, PathBuf},
     process::Command,
 };
@@ -92,69 +92,56 @@ pub(crate) fn dockerfile_in_context(
 /// it is resolved by the builder, which Kiln already pins to arm64.
 pub(crate) fn check_platform(text: &str) -> Result<()> {
     for line in text.lines() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        let mut words = line.split_whitespace();
-        if !words
-            .next()
-            .is_some_and(|word| word.eq_ignore_ascii_case("from"))
-        {
-            continue;
-        }
-        for word in words {
-            let Some(value) = word.strip_prefix("--platform=") else {
-                continue;
-            };
-            let value = value.trim_matches(|c| c == '"' || c == '\'');
-            ensure!(
-                value.starts_with('$')
-                    || matches!(
-                        value,
-                        "linux/arm64" | "linux/arm64/v8" | "arm64" | "arm64/v8"
-                    ),
-                "Unsupported platform {value}: Kiln builds only linux/arm64 and never uses Rosetta"
-            );
-        }
+        check_platform_line(line)?;
     }
     Ok(())
 }
 
-/// Sum regular files under `root`, skipping `.git` and `.kiln`, and stop as
-/// soon as `limit` is crossed so a huge tree is never walked in full.
-pub(crate) fn context_size(root: &Path, limit: u64) -> Result<u64> {
-    let mut total = 0u64;
-    let mut pending = vec![root.to_path_buf()];
-    while let Some(dir) = pending.pop() {
-        let entries =
-            fs::read_dir(&dir).with_context(|| format!("Could not read {}", dir.display()))?;
-        for entry in entries {
-            let entry = entry?;
-            let name = entry.file_name();
-            if name == ".git" || name == ".kiln" {
-                continue;
-            }
-            let path = entry.path();
-            let metadata = fs::symlink_metadata(&path)?;
-            if metadata.file_type().is_symlink() {
-                // The link itself carries no payload; tar stores its target.
-                continue;
-            }
-            if metadata.is_dir() {
-                pending.push(path);
-            } else if metadata.is_file() {
-                total = total.saturating_add(metadata.len());
-                if total > limit {
-                    bail!(
-                        "The build context is larger than {} GiB; remove files or add ignore rules",
-                        limit / (1024 * 1024 * 1024)
-                    );
-                }
-            }
-        }
+fn check_platform_line(line: &str) -> Result<()> {
+    let line = line.trim();
+    if line.is_empty() || line.starts_with('#') {
+        return Ok(());
     }
-    Ok(total)
+    let mut words = line.split_whitespace();
+    if !words
+        .next()
+        .is_some_and(|word| word.eq_ignore_ascii_case("from"))
+    {
+        return Ok(());
+    }
+    for word in words {
+        let Some(value) = word.strip_prefix("--platform=") else {
+            continue;
+        };
+        let value = value.trim_matches(|c| c == '"' || c == '\'');
+        ensure!(
+            value.starts_with('$')
+                || matches!(
+                    value,
+                    "linux/arm64" | "linux/arm64/v8" | "arm64" | "arm64/v8"
+                ),
+            "Unsupported platform {value}: Kiln builds only linux/arm64 and never uses Rosetta"
+        );
+    }
+    Ok(())
+}
+
+/// Stream a Dockerfile through [`check_platform_line`] line by line, so a
+/// pathological multi-gigabyte Dockerfile is never loaded whole just to look
+/// for `FROM`. A file that cannot be opened (including a missing default
+/// Dockerfile) is left to the daemon to report, as before; scanning stops at
+/// the first unreadable line.
+fn check_platform_file(path: &Path) -> Result<()> {
+    let Ok(file) = File::open(path) else {
+        return Ok(());
+    };
+    for line in BufReader::new(file).lines() {
+        let Ok(line) = line else {
+            break;
+        };
+        check_platform_line(&line)?;
+    }
+    Ok(())
 }
 
 /// Archive arguments for the context. The file list is NUL-separated and
@@ -212,15 +199,20 @@ pub(crate) fn run(tag: &str, context: &str, dockerfile: Option<&str>) -> Result<
     // Only the Dockerfile that will actually be used is scanned. A missing
     // default Dockerfile is left to the daemon to report.
     let file = dockerfile.as_deref().unwrap_or("Dockerfile");
-    if let Ok(text) = fs::read_to_string(context.join(file)) {
-        check_platform(&text)?;
-    }
+    // Streamed line by line, so a huge Dockerfile is not loaded whole.
+    check_platform_file(&context.join(file))?;
     ensure!(vm::is_running(), "Start the Docker VM first");
 
-    context_size(&context, MAX_CONTEXT_BYTES)?;
     // Apply .dockerignore here: the daemon does not apply it to a tar on stdin.
+    // The selection walk also counts the raw context size and fails at the
+    // cap, so the tree is walked only once.
     let ignore = context::Ignore::load(&context)?;
-    let selection = context::select(&context, dockerfile.as_deref().map(Path::new), &ignore)?;
+    let selection = context::select_capped(
+        &context,
+        dockerfile.as_deref().map(Path::new),
+        &ignore,
+        Some(MAX_CONTEXT_BYTES),
+    )?;
     let (list, mut handle) = vm::temp_file(&home, "build-list")?;
     handle
         .write_all(&selection.nul_list())
@@ -422,22 +414,34 @@ mod tests {
     }
 
     #[test]
-    fn context_size_skips_git_and_stops_at_the_cap() {
-        let dir = temp_dir("size");
-        fs::write(dir.join("a.txt"), vec![b'x'; 10]).unwrap();
-        fs::create_dir_all(dir.join("nested")).unwrap();
-        fs::write(dir.join("nested/b.txt"), vec![b'y'; 20]).unwrap();
-        assert_eq!(context_size(&dir, 100).unwrap(), 30);
+    fn dockerfile_platform_is_checked_by_streaming_the_file() {
+        let dir = temp_dir("platform-file");
+        // A missing default Dockerfile is left to the daemon to report.
+        assert!(check_platform_file(&dir.join("Dockerfile")).is_ok());
 
-        fs::create_dir_all(dir.join(".git/objects")).unwrap();
-        fs::write(dir.join(".git/objects/pack"), vec![b'z'; 1000]).unwrap();
-        fs::create_dir_all(dir.join(".kiln")).unwrap();
-        fs::write(dir.join(".kiln/disk"), vec![b'k'; 1000]).unwrap();
-        assert_eq!(context_size(&dir, 100).unwrap(), 30);
+        fs::write(
+            dir.join("Dockerfile"),
+            "FROM --platform=linux/arm64 alpine\n",
+        )
+        .unwrap();
+        assert!(check_platform_file(&dir.join("Dockerfile")).is_ok());
 
-        fs::write(dir.join("big.bin"), vec![b'b'; 101]).unwrap();
-        let error = context_size(&dir, 100).unwrap_err();
-        assert!(format!("{error:#}").contains("larger than"));
+        fs::write(
+            dir.join("Dockerfile"),
+            "FROM alpine\nFROM --platform=linux/amd64 x\n",
+        )
+        .unwrap();
+        let error = check_platform_file(&dir.join("Dockerfile")).unwrap_err();
+        assert!(format!("{error:#}").contains("linux/arm64"), "{error:#}");
+
+        // Scanning stops at the first unreadable line, matching the former
+        // whole-file read that simply skipped an undecodable file.
+        fs::write(
+            dir.join("Dockerfile"),
+            b"\xff\xfe\nFROM --platform=linux/amd64 x\n",
+        )
+        .unwrap();
+        assert!(check_platform_file(&dir.join("Dockerfile")).is_ok());
         let _ = fs::remove_dir_all(&dir);
     }
 

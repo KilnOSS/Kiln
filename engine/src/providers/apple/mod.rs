@@ -143,9 +143,23 @@ pub(crate) fn stats_line(raw: &str) -> Result<String> {
 /// only case where retrying with the table format can succeed. A missing
 /// container, a timeout or a reply we could not parse must not trigger a
 /// second sample.
+/// ASCII case-insensitive substring test with no lowercased copy of the
+/// haystack. Equivalent to searching a `to_ascii_lowercase()` copy because
+/// the needles are ASCII and only ASCII bytes are folded.
+pub(crate) fn contains_ascii_ci(haystack: &str, needle: &str) -> bool {
+    let haystack = haystack.as_bytes();
+    let needle = needle.as_bytes();
+    if needle.is_empty() {
+        return true;
+    }
+    needle.len() <= haystack.len()
+        && haystack
+            .windows(needle.len())
+            .any(|window| window.eq_ignore_ascii_case(needle))
+}
+
 pub(crate) fn rejects_json_format(message: &str) -> bool {
-    let m = message.to_ascii_lowercase();
-    m.contains("format")
+    contains_ascii_ci(message, "format")
         && [
             "unknown",
             "unsupported",
@@ -154,7 +168,7 @@ pub(crate) fn rejects_json_format(message: &str) -> bool {
             "invalid",
         ]
         .iter()
-        .any(|word| m.contains(word))
+        .any(|word| contains_ascii_ci(message, word))
 }
 
 /// Validate one side of a copy. Values are passed as separate arguments, but
@@ -219,7 +233,7 @@ pub(crate) fn copy_paths(
 pub(crate) fn disk_rows(raw: &str) -> Result<Vec<Value>> {
     let data: Value = serde_json::from_str(raw).context("Unexpected runtime format")?;
     let object = data.as_object().context("Unexpected runtime format")?;
-    let mut rows = Vec::new();
+    let mut rows = Vec::with_capacity(3);
     for (key, label) in [
         ("images", "Images"),
         ("containers", "Containers"),
@@ -229,15 +243,17 @@ pub(crate) fn disk_rows(raw: &str) -> Result<Vec<Value>> {
             continue;
         };
         let n = |field: &str| value.get(field).and_then(Value::as_u64).unwrap_or(0);
+        let size = n("sizeInBytes");
+        let reclaimable = n("reclaimable");
         rows.push(json!({
             "key": key,
             "name": label,
             "total": n("total"),
             "active": n("active"),
-            "size": n("sizeInBytes"),
-            "reclaimable": n("reclaimable"),
-            "sizeText": human_bytes(n("sizeInBytes")),
-            "reclaimableText": human_bytes(n("reclaimable")),
+            "size": size,
+            "reclaimable": reclaimable,
+            "sizeText": human_bytes(size),
+            "reclaimableText": human_bytes(reclaimable),
         }));
     }
     ensure!(!rows.is_empty(), "Unexpected runtime format");
@@ -245,20 +261,23 @@ pub(crate) fn disk_rows(raw: &str) -> Result<Vec<Value>> {
 }
 
 pub(crate) fn disk_summary(items: &[Value]) -> String {
-    items
-        .iter()
-        .map(|row| {
-            let name = row["name"].as_str().unwrap_or("");
-            let size = row["size"].as_u64().unwrap_or(0);
-            let reclaimable = row["reclaimable"].as_u64().unwrap_or(0);
-            format!(
-                "{name}: {} used · {} reclaimable",
-                human_bytes(size),
-                human_bytes(reclaimable)
-            )
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    for (index, row) in items.iter().enumerate() {
+        if index > 0 {
+            out.push('\n');
+        }
+        let name = row["name"].as_str().unwrap_or("");
+        let size = row["size"].as_u64().unwrap_or(0);
+        let reclaimable = row["reclaimable"].as_u64().unwrap_or(0);
+        let _ = write!(
+            out,
+            "{name}: {} used · {} reclaimable",
+            human_bytes(size),
+            human_bytes(reclaimable)
+        );
+    }
+    out
 }
 
 /// Feature keys reported by the Apple provider's `capabilities` action. The

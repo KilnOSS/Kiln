@@ -428,10 +428,13 @@ pub(super) fn machine_disk_paths(name: &str) -> Result<(PathBuf, PathBuf, PathBu
     Ok((root, dir, disk))
 }
 
-pub(super) fn validate_snapshot_disk(dir: &Path, disk: &Path) -> Result<()> {
+/// Validates the disk and returns the one `qemu-img info` output it already
+/// fetched, so snapshot listing does not run the same probe a second time.
+pub(super) fn validate_snapshot_disk(dir: &Path, disk: &Path) -> Result<String> {
     let machine = read_machine(dir)?;
     let image = verified_cached_image(&machine)?;
-    let (backing, virtual_size) = disk_info(disk)?;
+    let raw = disk_info_raw(disk)?;
+    let (backing, virtual_size) = disk_info_from_raw(&raw)?;
     ensure!(
         backing.as_deref().map(Path::new) == Some(image.as_path()),
         "The machine disk is not backed by its pinned base image"
@@ -440,7 +443,7 @@ pub(super) fn validate_snapshot_disk(dir: &Path, disk: &Path) -> Result<()> {
         virtual_size == u64::from(machine.disk_gib) * 1024 * 1024 * 1024,
         "The machine disk size does not match machine.json"
     );
-    Ok(())
+    Ok(raw)
 }
 
 pub(super) fn list_snapshots(args: &[String]) -> Result<Value> {
@@ -452,12 +455,7 @@ pub(super) fn list_snapshots(args: &[String]) -> Result<Value> {
         machine_state(&dir) == "stopped",
         "Stop the machine before managing disk snapshots"
     );
-    validate_snapshot_disk(&dir, &disk)?;
-    let raw = checked(
-        Command::new(QEMU_IMG)
-            .args(["info", "--output=json"])
-            .arg(&disk),
-    )?;
+    let raw = validate_snapshot_disk(&dir, &disk)?;
     let snapshots = snapshot_names(&raw)?;
     let items = snapshots
         .iter()
@@ -491,12 +489,7 @@ pub(super) fn manage_snapshot(args: &[String], operation: &str) -> Result<Value>
         machine_state(&dir) == "stopped",
         "Stop the machine before managing disk snapshots"
     );
-    validate_snapshot_disk(&dir, &disk)?;
-    let raw = checked(
-        Command::new(QEMU_IMG)
-            .args(["info", "--output=json"])
-            .arg(&disk),
-    )?;
+    let raw = validate_snapshot_disk(&dir, &disk)?;
     let snapshots = snapshot_names(&raw)?;
     match operation {
         "create" => {

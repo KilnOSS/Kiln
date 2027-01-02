@@ -67,7 +67,48 @@ pub(super) fn load_config(home: &Path) -> VmConfig {
         .unwrap_or_default()
 }
 
+/// Interpret a raw sysctl value: the CPU counts are 4-byte ints and
+/// `hw.memsize` an 8-byte int on macOS. Negative or other widths are not
+/// a usable capacity, matching the old text parse of the command output.
+pub(super) fn parse_sysctl_value(bytes: &[u8]) -> Option<u64> {
+    match bytes {
+        [b0, b1, b2, b3] => i32::from_ne_bytes([*b0, *b1, *b2, *b3]).try_into().ok(),
+        [b0, b1, b2, b3, b4, b5, b6, b7] => {
+            i64::from_ne_bytes([*b0, *b1, *b2, *b3, *b4, *b5, *b6, *b7])
+                .try_into()
+                .ok()
+        }
+        _ => None,
+    }
+}
+
+/// In-process `sysctlbyname`: asking the kernel directly avoids forking
+/// `/usr/sbin/sysctl` on every VM start.
+fn sysctlbyname_u64(key: &str) -> Option<u64> {
+    let name = std::ffi::CString::new(key).ok()?;
+    let mut buf = [0u8; 8];
+    let mut len = buf.len();
+    // SAFETY: `name` is NUL-terminated for the call, `buf`/`len` describe a
+    // valid writable out-buffer, and no new value is supplied.
+    let result = unsafe {
+        libc::sysctlbyname(
+            name.as_ptr(),
+            buf.as_mut_ptr().cast(),
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if result != 0 || len > buf.len() {
+        return None;
+    }
+    parse_sysctl_value(&buf[..len])
+}
+
 pub(super) fn sysctl_u64(key: &str) -> Option<u64> {
+    if let Some(value) = sysctlbyname_u64(key) {
+        return Some(value);
+    }
     let output = Command::new("/usr/sbin/sysctl")
         .args(["-n", key])
         .output()
@@ -248,14 +289,24 @@ pub(super) fn share_args(shares: &Path) -> Result<Vec<String>> {
 /// The optional read-write export. Only a real directory that is not `$HOME`,
 /// one of its ancestors, or `~/.kiln` itself is accepted: the guest gets write
 /// access, so the root must be a deliberate project tree.
+/// The canonical home, resolved once per validation batch: `$HOME` itself
+/// may be a symlink (on macOS /var is one), so comparisons need the real
+/// home, but canonicalizing it again for every configured root is wasted
+/// path resolution.
+fn canonical_home(home_dir: &Path) -> PathBuf {
+    fs::canonicalize(home_dir).unwrap_or_else(|_| home_dir.to_path_buf())
+}
+
 pub(crate) fn rw_share_root(home_dir: &Path, configured: &Path) -> Result<PathBuf> {
+    rw_share_root_at(&canonical_home(home_dir), configured)
+}
+
+/// [`rw_share_root`] against an already-canonical home.
+fn rw_share_root_at(home_dir: &Path, configured: &Path) -> Result<PathBuf> {
     ensure!(
         configured.is_absolute(),
         "The read-write share path must be absolute"
     );
-    // $HOME itself may be a symlink (on macOS /var is one), so compare
-    // canonical forms or an ancestor check would miss the real home.
-    let home_dir = &fs::canonicalize(home_dir).unwrap_or_else(|_| home_dir.to_path_buf());
     let canonical = fs::canonicalize(configured).with_context(|| {
         format!(
             "The read-write share {} does not exist",
@@ -267,7 +318,7 @@ pub(crate) fn rw_share_root(home_dir: &Path, configured: &Path) -> Result<PathBu
         "The read-write share must be a directory"
     );
     ensure!(
-        canonical.as_path() != home_dir.as_path(),
+        canonical.as_path() != home_dir,
         "Refusing to share the home directory read-write"
     );
     ensure!(
@@ -300,9 +351,10 @@ pub(super) fn rw_share_roots(
         configured_count <= MAX_RW_SHARES,
         "At most {MAX_RW_SHARES} live read-write folders can be configured"
     );
+    let home_dir = canonical_home(home_dir);
     let mut roots: Vec<LiveShare> = Vec::with_capacity(configured_count);
     if let Some(path) = primary {
-        let root = rw_share_root(home_dir, path)?;
+        let root = rw_share_root_at(&home_dir, path)?;
         ensure!(
             roots
                 .iter()
@@ -319,7 +371,7 @@ pub(super) fn rw_share_roots(
         });
     }
     for path in additional {
-        let root = rw_share_root(home_dir, path)?;
+        let root = rw_share_root_at(&home_dir, path)?;
         ensure!(
             roots
                 .iter()
@@ -329,18 +381,19 @@ pub(super) fn rw_share_roots(
             root.display()
         );
         let id = share_identity(&root);
+        let tag = format!("kiln-rw-{id}");
+        let fsdev_id = format!("kilnrw{id}");
         ensure!(
-            roots.iter().all(|existing| {
-                existing.tag != format!("kiln-rw-{id}")
-                    && existing.fsdev_id != format!("kilnrw{id}")
-            }),
+            roots
+                .iter()
+                .all(|existing| existing.tag != tag && existing.fsdev_id != fsdev_id),
             "Live read-write folders have colliding identities"
         );
         roots.push(LiveShare {
             root,
             guest_root: format!("{}-{id}", crate::providers::share::RW_GUEST_ROOT),
-            tag: format!("kiln-rw-{id}"),
-            fsdev_id: format!("kilnrw{id}"),
+            tag,
+            fsdev_id,
         });
     }
     Ok(roots)

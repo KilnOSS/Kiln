@@ -161,13 +161,18 @@ final class LogStream: ObservableObject {
                 droppedFrames += count
             }
         }
-        if status == .streaming || status == .connecting {
-            status = .ended
+        // `cancel()` may already have cleared both refs (and a restart may
+        // have replaced them); only the still-current consume may clear
+        // its own registrations, or it would orphan the replacement.
+        if stream === engine {
+            if status == .streaming || status == .connecting {
+                status = .ended
+            }
+            publish(force: true)
+            stream = nil
+            task = nil
         }
-        publish(force: true)
         engine.cancel()
-        stream = nil
-        task = nil
     }
 
     /// Publish immediately when 33 ms have passed, otherwise schedule one

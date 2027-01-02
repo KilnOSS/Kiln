@@ -298,7 +298,10 @@ pub(super) fn ensure_running() -> Result<()> {
 }
 
 pub(super) fn remote_script(action: &str, args: &[&str]) -> String {
-    let mut remote = String::from("sudo -n bash -s -- ");
+    let mut remote = String::with_capacity(
+        21 + action.len() + args.iter().map(|arg| arg.len() + 3).sum::<usize>(),
+    );
+    remote.push_str("sudo -n bash -s -- ");
     push_quoted(&mut remote, action);
     for arg in args {
         remote.push(' ');
@@ -319,7 +322,9 @@ pub(super) fn run_script(action: &str, args: &[&str]) -> Result<String> {
 }
 
 pub(super) fn remote_kubectl(args: &[&str]) -> String {
-    let mut remote = String::from("sudo -n k3s kubectl");
+    let mut remote =
+        String::with_capacity(19 + args.iter().map(|arg| arg.len() + 3).sum::<usize>());
+    remote.push_str("sudo -n k3s kubectl");
     for arg in args {
         remote.push(' ');
         push_quoted(&mut remote, arg);

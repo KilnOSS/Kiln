@@ -9,12 +9,17 @@
 //! resolve against real files.
 
 use super::{forward, push_quoted, share, vm};
-use crate::engine::output::{checked, checked_tail};
+use crate::{
+    context,
+    engine::output::{checked, checked_tail},
+};
 use anyhow::{bail, ensure, Context, Result};
 use std::{
-    collections::BTreeSet,
+    borrow::Cow,
+    collections::{BTreeSet, HashMap},
+    ffi::OsString,
     fs::{self, File},
-    io::Write,
+    io::{BufWriter, Write},
     path::{Path, PathBuf},
     process::Command,
 };
@@ -217,19 +222,31 @@ fn without_comment(value: &str) -> &str {
 }
 
 /// Stage one absolute host path and return the guest path Docker sees.
-fn stage_source(source: &str, home: &Path) -> Result<String> {
-    let staged = share::stage_in(source, home)?;
-    share::guest_path(&staged, home)
+/// `staged` caches by source string: a project that mounts one host tree at
+/// several targets copies and hashes it once, not once per mount.
+fn stage_source(source: &str, home: &Path, staged: &mut HashMap<String, String>) -> Result<String> {
+    if let Some(guest) = staged.get(source) {
+        return Ok(guest.clone());
+    }
+    let staged_path = share::stage_in(source, home)?;
+    let guest = share::guest_path(&staged_path, home)?;
+    staged.insert(source.to_owned(), guest.clone());
+    Ok(guest)
 }
 
 /// Rewrite one short- or long-syntax mount entry (the text after `- `).
-fn rewrite_item(rest: &str, home: &Path, shared: &mut bool) -> Result<Option<String>> {
+fn rewrite_item(
+    rest: &str,
+    home: &Path,
+    shared: &mut bool,
+    staged: &mut HashMap<String, String>,
+) -> Result<Option<String>> {
     let (inner, quote) = unquote(rest);
     let quote = quote.map(String::from).unwrap_or_default();
     // Short syntax: `source:target[:options]`.
     if inner.starts_with('/') {
         if let Some((source, tail)) = inner.split_once(':') {
-            let guest = stage_source(source, home)?;
+            let guest = stage_source(source, home, staged)?;
             *shared = true;
             return Ok(Some(format!("{quote}{guest}:{tail}{quote}")));
         }
@@ -245,7 +262,7 @@ fn rewrite_item(rest: &str, home: &Path, shared: &mut bool) -> Result<Option<Str
                 without_comment(value)
             };
             if value.starts_with('/') {
-                let guest = stage_source(value, home)?;
+                let guest = stage_source(value, home, staged)?;
                 *shared = true;
                 let quote = quote.map(String::from).unwrap_or_default();
                 return Ok(Some(format!("{}: {quote}{guest}{quote}", key.trim())));
@@ -264,29 +281,39 @@ fn rewrite_mounts(yaml: &str, home: &Path) -> Result<(String, bool)> {
     let mut out = String::with_capacity(yaml.len());
     let mut shared = false;
     let mut volumes: Option<usize> = None;
-    let lines: Vec<&str> = yaml.split('\n').collect();
-    for (index, line) in lines.iter().enumerate() {
-        out.push_str(&rewrite_line(line, home, &mut volumes, &mut shared)?);
-        if index + 1 < lines.len() {
+    let mut staged: HashMap<String, String> = HashMap::new();
+    // Streamed with a peekable split instead of collecting every line: the
+    // peek only answers "is there another line", for the separator.
+    let mut lines = yaml.split('\n').peekable();
+    while let Some(line) = lines.next() {
+        out.push_str(&rewrite_line(
+            line,
+            home,
+            &mut volumes,
+            &mut shared,
+            &mut staged,
+        )?);
+        if lines.peek().is_some() {
             out.push('\n');
         }
     }
     Ok((out, shared))
 }
 
-fn rewrite_line(
-    line: &str,
+fn rewrite_line<'a>(
+    line: &'a str,
     home: &Path,
     volumes: &mut Option<usize>,
     shared: &mut bool,
-) -> Result<String> {
+    staged: &mut HashMap<String, String>,
+) -> Result<Cow<'a, str>> {
     let (text, ending) = match line.strip_suffix('\r') {
         Some(text) => (text, "\r"),
         None => (line, ""),
     };
     let trimmed = text.trim_start();
     if trimmed.is_empty() || trimmed.starts_with('#') {
-        return Ok(line.to_owned());
+        return Ok(Cow::Borrowed(line));
     }
     let indent = text.len() - trimmed.len();
     let item = trimmed.starts_with("- ");
@@ -299,17 +326,17 @@ fn rewrite_line(
     let entry = trimmed.trim_end();
     if entry == "volumes:" || entry.starts_with("volumes: #") {
         *volumes = Some(indent);
-        return Ok(line.to_owned());
+        return Ok(Cow::Borrowed(line));
     }
     if !volumes.is_some_and(|level| indent > level || (indent == level && item)) {
-        return Ok(line.to_owned());
+        return Ok(Cow::Borrowed(line));
     }
     let prefix = &text[..indent];
     if let Some(rest) = trimmed.strip_prefix("- ") {
-        if let Some(rewritten) = rewrite_item(rest, home, shared)? {
-            return Ok(format!("{prefix}- {rewritten}{ending}"));
+        if let Some(rewritten) = rewrite_item(rest, home, shared, staged)? {
+            return Ok(Cow::Owned(format!("{prefix}- {rewritten}{ending}")));
         }
-        return Ok(line.to_owned());
+        return Ok(Cow::Borrowed(line));
     }
     // Long syntax on its own line: `source: /host/path`.
     if let Some((key, value)) = trimmed.split_once(':') {
@@ -321,53 +348,26 @@ fn rewrite_line(
                 without_comment(value)
             };
             if value.starts_with('/') {
-                let guest = stage_source(value, home)?;
+                let guest = stage_source(value, home, staged)?;
                 *shared = true;
                 let quote = quote.map(String::from).unwrap_or_default();
-                return Ok(format!(
+                return Ok(Cow::Owned(format!(
                     "{prefix}{}: {quote}{guest}{quote}{ending}",
                     key.trim()
-                ));
+                )));
             }
         }
     }
-    Ok(line.to_owned())
+    Ok(Cow::Borrowed(line))
 }
 
-/// Sum regular files under `root`, skipping `.git`, and stop as soon as the
-/// limit is exceeded so a huge tree is never walked in full.
-fn directory_size(root: &Path, limit: u64) -> Result<u64> {
-    let mut total = 0u64;
-    let mut pending = vec![root.to_path_buf()];
-    while let Some(dir) = pending.pop() {
-        let entries =
-            fs::read_dir(&dir).with_context(|| format!("Could not read {}", dir.display()))?;
-        for entry in entries {
-            let entry = entry?;
-            if entry.file_name() == ".git" {
-                continue;
-            }
-            let path = entry.path();
-            let metadata = fs::symlink_metadata(&path)?;
-            if metadata.file_type().is_symlink() {
-                // The link itself carries no payload; tar stores its target.
-                continue;
-            }
-            if metadata.is_dir() {
-                pending.push(path);
-            } else if metadata.is_file() {
-                total = total.saturating_add(metadata.len());
-                if total > limit {
-                    bail!(
-                        "The Compose project is larger than {} GiB; \
-                         remove large files before staging it",
-                        limit / (1024 * 1024 * 1024)
-                    );
-                }
-            }
-        }
+/// Removes a staged file on every exit path, including errors and panics.
+struct TempFile(PathBuf);
+
+impl Drop for TempFile {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
     }
-    Ok(total)
 }
 
 /// A unique owner-only tar under `~/.kiln/tmp`.
@@ -375,22 +375,42 @@ fn temp_tar(home: &Path) -> Result<PathBuf> {
     Ok(vm::temp_file(home, "compose")?.0)
 }
 
-/// Archive `dir` into `dest`, excluding every `.git` directory. The archive is
+/// Write the selected entries as a NUL-separated list for `tar -T`, streamed
+/// through the caller's writer instead of building one whole `Vec<u8>` (and
+/// its copy through reallocations) for a large project.
+fn write_selection<W: Write>(out: &mut W, entries: &[PathBuf]) -> Result<()> {
+    for entry in entries {
+        out.write_all(entry.as_os_str().as_encoded_bytes())
+            .context("Could not write the Compose project list")?;
+        out.write_all(&[0])
+            .context("Could not write the Compose project list")?;
+    }
+    Ok(())
+}
+
+/// Archive arguments for the project. The file list is the selection made by
+/// [`context::select_project`], already without `.git`, and `--no-recursion`
+/// keeps every listed entry exactly once: tar neither walks the tree a
+/// second time nor pattern-matches `--exclude` against every path.
+fn tar_args(dir: &Path, dest: &Path, list: &Path) -> Vec<OsString> {
+    vec![
+        "--null".into(),
+        "--no-recursion".into(),
+        "-czf".into(),
+        dest.as_os_str().to_owned(),
+        "--no-xattrs".into(),
+        "-C".into(),
+        dir.as_os_str().to_owned(),
+        "-T".into(),
+        list.as_os_str().to_owned(),
+    ]
+}
+
+/// Archive `dir` into `dest` from the pre-selected `list`. The archive is
 /// created by the caller with `0600`, and tar only truncates it in place.
-fn tar_project(dir: &Path, dest: &Path) -> Result<()> {
+fn tar_project(dir: &Path, dest: &Path, list: &Path) -> Result<()> {
     let mut cmd = Command::new("/usr/bin/tar");
-    cmd.arg("-czf")
-        .arg(dest)
-        .args([
-            "--no-xattrs",
-            "--exclude=.git",
-            "--exclude=./.git",
-            "--exclude=*/.git",
-            "--exclude=./*/.git",
-        ])
-        .arg("-C")
-        .arg(dir)
-        .arg(".");
+    cmd.args(tar_args(dir, dest, list));
     checked(&mut cmd).with_context(|| "Could not archive the Compose project")?;
     Ok(())
 }
@@ -652,9 +672,23 @@ pub(crate) fn run(file: &str, project: &str, verb: &str, args: &[String]) -> Res
         None
     };
 
-    directory_size(&dir, MAX_PROJECT_BYTES)?;
+    // One walk both enforces the size cap and collects the entries the tar
+    // will carry, so neither the walk nor tar's own recursion runs twice.
+    let selection = context::select_project(&dir, MAX_PROJECT_BYTES)?;
     let tar = temp_tar(&home)?;
-    let result = tar_project(&dir, &tar).and_then(|()| {
+    let _tar_cleanup = TempFile(tar.clone());
+    let (list, mut handle) = vm::temp_file(&home, "compose-list")?;
+    let _list_cleanup = TempFile(list.clone());
+    {
+        let mut writer = BufWriter::new(&mut handle);
+        write_selection(&mut writer, &selection.entries)?;
+        writer
+            .flush()
+            .context("Could not write the Compose project list")?;
+    }
+    drop(handle);
+    drop(selection);
+    let result = tar_project(&dir, &tar, &list).and_then(|()| {
         stage(&tar, &remote)?;
         if let Some(yaml) = &rewritten {
             stage_text(yaml, &remote, &name, &home)?;
@@ -664,7 +698,6 @@ pub(crate) fn run(file: &str, project: &str, verb: &str, args: &[String]) -> Res
         }
         compose(&remote, &name, verb, &extra)
     });
-    let _ = fs::remove_file(&tar);
     let text = result?;
     match verb {
         // After a successful up, make the project's published ports reachable
@@ -752,25 +785,89 @@ mod tests {
     }
 
     #[test]
-    fn project_size_is_bounded_and_git_is_excluded() {
-        let dir = temp_dir("size");
-        fs::write(dir.join("small.txt"), vec![b'x'; 10]).unwrap();
-        assert_eq!(directory_size(&dir, 100).unwrap(), 10);
+    fn project_tar_arguments_use_the_selected_list() {
+        let args = tar_args(
+            Path::new("/tmp/proj"),
+            Path::new("/tmp/out.tar.gz"),
+            Path::new("/tmp/list"),
+        );
+        let text = args
+            .iter()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        assert_eq!(&text[..3], ["--null", "--no-recursion", "-czf"]);
+        assert!(text.contains(&"/tmp/out.tar.gz".to_owned()));
+        // The pre-selected list is the input: no recursive ".", and no
+        // per-path --exclude matching left for tar to do.
+        assert_eq!(text[text.len() - 2..], ["-T", "/tmp/list"]);
+        assert!(!text.contains(&".".to_owned()));
+        assert!(!text.iter().any(|arg| arg.starts_with("--exclude")));
+    }
 
+    #[test]
+    fn project_tar_contains_exactly_the_selected_entries() {
+        let dir = temp_dir("tar");
+        let home = temp_dir("tar-home");
+        fs::write(dir.join("small.txt"), vec![b'x'; 10]).unwrap();
         fs::create_dir_all(dir.join("nested")).unwrap();
         fs::write(dir.join("nested/inner.txt"), vec![b'y'; 20]).unwrap();
-        assert_eq!(directory_size(&dir, 100).unwrap(), 30);
-
-        // A .git directory never counts, even when it would exceed the limit.
         fs::create_dir_all(dir.join(".git/objects")).unwrap();
         fs::write(dir.join(".git/objects/pack"), vec![b'z'; 1000]).unwrap();
-        assert_eq!(directory_size(&dir, 100).unwrap(), 30);
+        fs::create_dir_all(dir.join(".kiln")).unwrap();
+        fs::write(dir.join(".kiln/data"), vec![b'k'; 20]).unwrap();
+        std::os::unix::fs::symlink("small.txt", dir.join("link")).unwrap();
 
-        // Crossing the limit fails instead of returning a partial total.
-        fs::write(dir.join("big.bin"), vec![b'b'; 101]).unwrap();
-        let error = directory_size(&dir, 100).unwrap_err();
-        assert!(format!("{error:#}").contains("larger than"));
+        // The cap counts the same raw total as the former size walk (30:
+        // `.git` never counts, an explicit `.kiln` entry still does), and
+        // crossing it fails before anything is archived.
+        assert!(crate::context::select_project(&dir, 30).is_ok());
+        let error = crate::context::select_project(&dir, 29).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("Compose project is larger than"),
+            "{error:#}"
+        );
+
+        let selection = crate::context::select_project(&dir, MAX_PROJECT_BYTES).unwrap();
+        let (list, mut handle) = vm::temp_file(&home, "compose-list").unwrap();
+        write_selection(&mut handle, &selection.entries).unwrap();
+        drop(handle);
+        let _list_cleanup = TempFile(list.clone());
+        let tar = temp_tar(&home).unwrap();
+        let _tar_cleanup = TempFile(tar.clone());
+        tar_project(&dir, &tar, &list).unwrap();
+
+        let listing = Command::new("/usr/bin/tar")
+            .args(["-tzf", tar.to_str().unwrap()])
+            .output()
+            .unwrap();
+        assert!(listing.status.success());
+        let text = String::from_utf8(listing.stdout).unwrap();
+        let entries: Vec<&str> = text
+            .lines()
+            .map(|line| line.trim_end_matches('/'))
+            .collect();
+        for expected in [
+            "small.txt",
+            "nested",
+            "nested/inner.txt",
+            ".kiln/data",
+            "link",
+        ] {
+            assert!(
+                entries.contains(&expected),
+                "{expected} missing from {text}"
+            );
+        }
+        // Exactly the selected entries, once each: no `.git` payload, and
+        // `--no-recursion` means directory contents are not repeated.
+        assert!(!text.contains(".git"), "{text}");
+        assert_eq!(entries.iter().filter(|e| **e == "small.txt").count(), 1);
+        assert_eq!(
+            entries.iter().filter(|e| **e == "nested/inner.txt").count(),
+            1
+        );
         let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&home);
     }
 
     #[test]

@@ -481,6 +481,9 @@ fn order_services(services: &[(String, Service)]) -> Result<Vec<String>> {
     }
     let mut remaining: Vec<&(String, Service)> = services.iter().collect();
     let mut order = Vec::new();
+    // Membership mirror of `order` so the readiness check is a set lookup
+    // instead of a linear scan of every service ordered so far.
+    let mut ordered: BTreeSet<&str> = BTreeSet::new();
     while !remaining.is_empty() {
         let mut next = Vec::new();
         let mut progressed = false;
@@ -489,9 +492,10 @@ fn order_services(services: &[(String, Service)]) -> Result<Vec<String>> {
                 .1
                 .depends_on
                 .iter()
-                .all(|dependency| order.contains(&dependency.service))
+                .all(|dependency| ordered.contains(dependency.service.as_str()))
             {
                 order.push(entry.0.clone());
+                ordered.insert(entry.0.as_str());
                 progressed = true;
             } else {
                 next.push(entry);

@@ -194,7 +194,10 @@ enum CommandCatalog {
         CommandDescriptor(
             id: .openCompose,
             title: "Docker Compose…",
-            subtitle: "Run a Compose project inside the Kiln Docker VM",
+            // The engine runs Compose on both runtimes (apple_compose for
+            // Apple Container, the Docker VM otherwise), matching the
+            // toolbar; only Kubernetes and Machines pages have no Compose.
+            subtitle: "Run a Compose project in the selected runtime",
             keywords: ["compose", "docker", "yaml", "project"],
             category: .runtime,
             shortcut: nil,
@@ -203,7 +206,11 @@ enum CommandCatalog {
             surfaces: [.menu, .toolbar, .palette, .library],
             availability: { context in
                 if context.busy { return .unavailable(.busy) }
-                if context.runtime != .docker { return .unavailable(.requiresDocker) }
+                if context.page.isKubernetes || context.page == .machines {
+                    return .unavailable(.unsupported(
+                        "Compose projects run containers, not Kubernetes resources or machines."))
+                }
+                if !context.hasSnapshot { return .unavailable(.noSnapshot) }
                 return .available
             },
             action: { _, _ in .openCompose }
@@ -694,7 +701,13 @@ enum CommandCatalog {
             availability: { context in
                 if context.busy { return .unavailable(.busy) }
                 if context.blockingSheetPresented { return .unavailable(.sheetPresented) }
-                guard context.subject != nil else { return .unavailable(.noSelection) }
+                guard let subject = context.subject else { return .unavailable(.noSelection) }
+                // Pods/services are kubectl-managed; offering Remove there
+                // only ever produced an engine error behind a confirmation.
+                if subject.resource.isKubernetes {
+                    return .unavailable(.unsupported(
+                        "Kubernetes resources are managed with kubectl; Kiln does not delete them."))
+                }
                 return .available
             },
             action: { invocation, _ in
@@ -753,6 +766,25 @@ enum CommandCatalog {
                 guard context.page == .containers,
                       context.selectedContainerCount > 1
                 else { return .unavailable(.noSelection) }
+                // When the running/paused split is known, gate on the same
+                // uniform state the batch runner enforces instead of
+                // offering the action and failing after the fact. Unknown
+                // counts (nil) keep the count-only gate.
+                if let running = context.selectedRunningCount,
+                   let paused = context.selectedPausedCount {
+                    let count = context.selectedContainerCount
+                    switch verb {
+                    case "start":
+                        if paused > 0 { return .unavailable(.containerPaused) }
+                        if running == count { return .unavailable(.containerAlreadyRunning) }
+                        if running > 0 { return .unavailable(.mixedSelection) }
+                    case "stop", "restart":
+                        if running == 0 { return .unavailable(.containerNotRunning) }
+                        if running < count { return .unavailable(.mixedSelection) }
+                    default:
+                        break
+                    }
+                }
                 return .available
             },
             action: { _, _ in .batchAction(verb) }
@@ -775,6 +807,11 @@ enum CommandCatalog {
             availability: { context in
                 if context.busy { return .unavailable(.busy) }
                 if context.blockingSheetPresented { return .unavailable(.sheetPresented) }
+                if context.page.isKubernetes {
+                    return .unavailable(.unsupported(
+                        "Kubernetes resources are created with kubectl."))
+                }
+                if !context.hasSnapshot { return .unavailable(.noSnapshot) }
                 return .available
             },
             action: { _, _ in .newItem }

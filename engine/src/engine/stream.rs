@@ -1,3 +1,4 @@
+use crate::engine::frame::{find_newline, push_json_string};
 use crate::engine::model::target;
 use crate::engine::output::drain_tail;
 use crate::providers::{command, error_code};
@@ -18,38 +19,6 @@ const MAX_LINE: usize = 60 * 1024;
 const STDERR_TAIL: usize = 4 * 1024;
 const TRUNCATED: &str = "… [line truncated]";
 
-fn push_json_string(out: &mut String, text: &str) {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    out.push('"');
-    let bytes = text.as_bytes();
-    let mut start = 0;
-    for (index, &byte) in bytes.iter().enumerate() {
-        let escaped = match byte {
-            b'"' => Some("\\\""),
-            b'\\' => Some("\\\\"),
-            0x08 => Some("\\b"),
-            0x0C => Some("\\f"),
-            b'\n' => Some("\\n"),
-            b'\r' => Some("\\r"),
-            b'\t' => Some("\\t"),
-            0x00..=0x1F => None,
-            _ => continue,
-        };
-        out.push_str(&text[start..index]);
-        match escaped {
-            Some(text) => out.push_str(text),
-            None => {
-                out.push_str("\\u00");
-                out.push(HEX[(byte >> 4) as usize] as char);
-                out.push(HEX[(byte & 0x0F) as usize] as char);
-            }
-        }
-        start = index + 1;
-    }
-    out.push_str(&text[start..]);
-    out.push('"');
-}
-
 fn push_line_frame(out: &mut String, line: &str) {
     out.push_str("{\"line\":");
     push_json_string(out, line);
@@ -66,11 +35,19 @@ pub(crate) fn line_frame(line: &str) -> String {
 }
 
 pub(crate) fn error_frame(message: &str, code: &str) -> String {
-    serde_json::json!({ "error": message, "code": code }).to_string()
+    // Same bytes the previous `json!` map produced (its keys sorted, so
+    // `code` first), without building a map per frame.
+    let mut frame = String::with_capacity(message.len() + code.len() + 24);
+    frame.push_str("{\"code\":");
+    push_json_string(&mut frame, code);
+    frame.push_str(",\"error\":");
+    push_json_string(&mut frame, message);
+    frame.push('}');
+    frame
 }
 
 pub(crate) fn exit_frame(status: i32) -> String {
-    serde_json::json!({ "exit": status }).to_string()
+    format!("{{\"exit\":{status}}}")
 }
 
 /// Parse the options that follow the container id for `logs-follow`. Only the
@@ -147,7 +124,7 @@ impl LineBuffer {
         let mut position = 0;
         while position < data.len() {
             let rest = &data[position..];
-            match rest.iter().position(|&byte| byte == b'\n') {
+            match find_newline(rest) {
                 Some(offset) => {
                     let segment = &rest[..offset];
                     let ok = if self.pending.is_empty()

@@ -69,11 +69,9 @@ pub(super) fn age_of(created: Option<&str>, now: u64) -> (String, u64) {
     (format_age(seconds), seconds)
 }
 
-pub(super) fn container_requests(pod: &Value) -> String {
-    let Some(requests) = pod["spec"]["containers"]
-        .as_array()
-        .and_then(|containers| containers.first())
-        .and_then(|container| container["resources"]["requests"].as_object())
+pub(super) fn container_requests(container: Option<&Value>) -> String {
+    let Some(requests) =
+        container.and_then(|container| container["resources"]["requests"].as_object())
     else {
         return String::new();
     };
@@ -92,40 +90,41 @@ pub(super) fn pod_row(pod: &Value, now: u64) -> Value {
     let namespace = meta["namespace"].as_str().unwrap_or("");
     let (age, age_seconds) = age_of(meta["creationTimestamp"].as_str(), now);
     let phase = pod["status"]["phase"].as_str().unwrap_or("Unknown");
+    let containers = pod["spec"]["containers"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
     let statuses = pod["status"]["containerStatuses"]
         .as_array()
-        .cloned()
-        .unwrap_or_default();
-    let total = statuses
-        .len()
-        .max(pod["spec"]["containers"].as_array().map_or(0, Vec::len));
-    let ready = statuses
-        .iter()
-        .filter(|container| container["ready"].as_bool().unwrap_or(false))
-        .count();
-    let restarts: u64 = statuses
-        .iter()
-        .filter_map(|container| container["restartCount"].as_u64())
-        .sum();
-    let waiting = statuses
-        .iter()
-        .filter_map(|container| container["state"]["waiting"]["reason"].as_str())
-        .find(|reason| !reason.is_empty());
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let total = statuses.len().max(containers.len());
+    let mut ready = 0usize;
+    let mut restarts = 0u64;
+    let mut waiting: Option<&str> = None;
+    for container in statuses {
+        if container["ready"].as_bool().unwrap_or(false) {
+            ready += 1;
+        }
+        restarts += container["restartCount"].as_u64().unwrap_or(0);
+        if waiting.is_none() {
+            waiting = container["state"]["waiting"]["reason"]
+                .as_str()
+                .filter(|reason| !reason.is_empty());
+        }
+    }
     let state = match waiting {
         Some(reason) => reason,
         None if phase == "Running" && ready < total => "Not Ready",
         None => phase,
     };
-    let image = pod["spec"]["containers"]
-        .as_array()
-        .and_then(|containers| containers.first())
+    let image = containers
+        .first()
         .and_then(|container| container["image"].as_str())
         .unwrap_or("");
     let node = pod["spec"]["nodeName"].as_str().unwrap_or("");
-    let ports: Vec<String> = pod["spec"]["containers"]
-        .as_array()
-        .into_iter()
-        .flatten()
+    let ports: Vec<String> = containers
+        .iter()
         .filter_map(|container| container["ports"].as_array())
         .flatten()
         .filter_map(|port| {
@@ -147,7 +146,7 @@ pub(super) fn pod_row(pod: &Value, now: u64) -> Value {
         "source": image,
         "state": state,
         "detail": format!("Ready {ready}/{total} · {restarts} restarts · {node} · {age}"),
-        "limits": container_requests(pod),
+        "limits": container_requests(containers.first()),
         "localPorts": [],
         "k8s": {
             "kind": "pod",
@@ -179,25 +178,26 @@ pub(super) fn service_row(service: &Value, now: u64) -> Value {
         .map(|port| {
             let number = port["port"].as_u64().unwrap_or(0);
             let protocol = port["protocol"].as_str().unwrap_or("TCP");
-            let target = port["targetPort"]
-                .as_u64()
-                .map(|target| target.to_string())
-                .or_else(|| port["targetPort"].as_str().map(str::to_owned));
-            match target {
+            match port["targetPort"].as_u64() {
                 Some(target) => format!("{number}/{protocol} → {target}"),
-                None => format!("{number}/{protocol}"),
+                None => match port["targetPort"].as_str() {
+                    Some(target) => format!("{number}/{protocol} → {target}"),
+                    None => format!("{number}/{protocol}"),
+                },
             }
         })
         .collect();
-    let selector = service["spec"]["selector"]
-        .as_object()
-        .map(|map| {
-            map.iter()
-                .map(|(key, value)| format!("{key}={}", value.as_str().unwrap_or("")))
-                .collect::<Vec<_>>()
-                .join(",")
-        })
-        .unwrap_or_default();
+    let mut selector = String::new();
+    if let Some(map) = service["spec"]["selector"].as_object() {
+        for (index, (key, value)) in map.iter().enumerate() {
+            if index > 0 {
+                selector.push(',');
+            }
+            selector.push_str(key);
+            selector.push('=');
+            selector.push_str(value.as_str().unwrap_or(""));
+        }
+    }
     let headless = cluster_ip == "None";
     let phase = if headless {
         "headless"
@@ -219,7 +219,12 @@ pub(super) fn service_row(service: &Value, now: u64) -> Value {
         if !detail.is_empty() {
             detail.push_str(" · ");
         }
-        detail.push_str(&ports.join(", "));
+        for (index, port) in ports.iter().enumerate() {
+            if index > 0 {
+                detail.push_str(", ");
+            }
+            detail.push_str(port);
+        }
     }
     if detail.is_empty() {
         detail = kind.to_owned();
@@ -271,10 +276,13 @@ pub(super) fn pods(args: &[String]) -> Result<Value> {
     let raw = checked(&mut kubectl(&argv)?).context("kubectl get pods")?;
     let value: Value = serde_json::from_str(&raw).context("Unexpected kubectl output")?;
     let now = now_secs();
+    // One past the cap is enough to know truncation happened; building rows
+    // for every pod in a large cluster would be wasted work.
     let items = value["items"]
         .as_array()
         .into_iter()
         .flatten()
+        .take(MAX_ITEMS + 1)
         .map(|pod| pod_row(pod, now))
         .collect();
     Ok(capped(items))
@@ -292,6 +300,7 @@ pub(super) fn services(args: &[String]) -> Result<Value> {
         .as_array()
         .into_iter()
         .flatten()
+        .take(MAX_ITEMS + 1)
         .map(|service| service_row(service, now))
         .collect();
     Ok(capped(items))

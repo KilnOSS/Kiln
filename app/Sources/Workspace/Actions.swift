@@ -120,6 +120,14 @@ extension Workspace {
     }
 
     func resetForResource() {
+        // Backstop for every navigation path (menu ⌘6/⌘7 and the palette
+        // bypass the catalog's Apple gate): Kubernetes pages are Docker-only,
+        // so an Apple session restored or steered onto one lands on Containers.
+        // Setting `resource` here re-fires `onChange(of: resource)` once.
+        if runtime == .apple && resource.isKubernetes {
+            resource = .containers
+            return
+        }
         query = ""
         k8sStatusFilter = ""
         k8sStatuses = []
@@ -263,7 +271,13 @@ extension Workspace {
     }
 
     func newItem() {
-        guard !resource.isKubernetes else { return }
+        // ⌘N reaches here from the menu even while a sheet is presented or
+        // the list has not loaded; the toolbar already hides/disables those
+        // states, so enforce them here instead of stacking a second sheet
+        // or discarding the open sheet's fields.
+        guard !resource.isKubernetes, !busy, !showPalette,
+              !commandContext.blockingSheetPresented,
+              snapshot?.items != nil else { return }
         if resource == .machines {
             machineName = ""
             machineCPUs = 2
@@ -278,6 +292,13 @@ extension Workspace {
     }
 
     func deleteSelected() {
+        // ⌘⌫ is also the standard text-editing shortcut (delete to start of
+        // line) and the menu fires it while a sheet or palette field is
+        // focused. Never delete a row from behind a sheet, the palette, or
+        // a focused text field; and never mid-action for the same row.
+        guard !busy, !showPalette, !commandContext.blockingSheetPresented else { return }
+        if let responder = NSApp.keyWindow?.firstResponder, responder is NSTextView { return }
+        if let row = commandSelectedRow, inFlight.contains(row.item.key) { return }
         if resource == .machines {
             guard let row = rows.first(where: { $0.id == selection }) else { return }
             machineDelete = row.item

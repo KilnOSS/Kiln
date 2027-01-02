@@ -300,22 +300,15 @@ fn exchange<R: BufRead, W: Write>(
     }
 }
 
-fn qmp(request: &Value) -> Result<Value> {
-    let home = vm::root()?;
-    let stream = connect(&home)?;
-    stream.set_read_timeout(Some(QMP_TIMEOUT))?;
-    stream.set_write_timeout(Some(QMP_TIMEOUT))?;
-    let mut writer = stream.try_clone().context("Could not open QMP")?;
-    let mut reader = BufReader::new(stream);
-    let greeting = read_reply(&mut reader)?;
-    ensure!(parse_reply(&greeting)?.is_none(), "Unexpected QMP greeting");
-    exchange(&mut reader, &mut writer, &capabilities_request())?;
-    exchange(&mut reader, &mut writer, request)
-}
-
 fn hmp(command_line: &str) -> Result<()> {
-    let reply = qmp(&hmp_request(command_line))?;
-    hmp_output(&reply).map(|_| ())
+    // One command through the shared session path: same connect, greeting,
+    // capabilities exchange and reply check as the batched callers, instead
+    // of a second hand-rolled handshake that could drift from it.
+    let mut results = hmp_session(&[command_line.to_owned()], true)?;
+    match results.pop() {
+        Some(result) => result,
+        None => bail!("QMP session returned no outcome"),
+    }
 }
 
 /// Send HMP commands over one QMP session, one outcome per command. Opening

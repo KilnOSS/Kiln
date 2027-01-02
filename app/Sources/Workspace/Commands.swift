@@ -8,8 +8,22 @@ extension Workspace {
         perform(invocation)
     }
 
+    /// `commandContext` (Loading.swift) carries only the selection count;
+    /// enrich it with the running/paused split so batch availability in the
+    /// palette explains a mixed selection instead of failing on run.
+    var paletteCommandContext: CommandContext {
+        guard resource == .containers else {
+            return commandContext.withSelectionCounts(running: nil, paused: nil)
+        }
+        let targets = selectedContainerRows
+        return commandContext.withSelectionCounts(
+            running: targets.filter(\.running).count,
+            paused: targets.filter(\.paused).count
+        )
+    }
+
     private func perform(_ invocation: CommandInvocation) {
-        let context = commandContext.focusing(invocation.subject)
+        let context = paletteCommandContext.focusing(invocation.subject)
         guard let descriptor = CommandCatalog.commands(on: .palette, subject: invocation.subject)
             .first(where: { $0.id == invocation.id }),
               descriptor.availability(context).isAvailable else { return }
@@ -46,7 +60,15 @@ extension Workspace {
         case .openConsole(let item):
             console(item)
         case .openLogs(let item):
-            if resource == .machines { machineLogs = item } else { logsTarget = item }
+            // Pods have their own bounded log sheet; the container log
+            // sheet cannot address a pod by name alone.
+            if resource == .pods {
+                podLogs(item)
+            } else if resource == .machines {
+                machineLogs = item
+            } else {
+                logsTarget = item
+            }
         case .liveStats(let item):
             statsTarget = item
         case .openRenameSheet(let item):

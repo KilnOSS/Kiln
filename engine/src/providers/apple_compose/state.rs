@@ -8,6 +8,7 @@
 use anyhow::{ensure, Context, Result};
 use serde_json::{json, Value};
 use std::{
+    collections::BTreeSet,
     fs::{self, OpenOptions},
     io::Write,
     os::unix::fs::OpenOptionsExt,
@@ -167,6 +168,7 @@ fn resources(value: Option<&Value>, label: &str) -> Result<Vec<Resource>> {
         .as_array()
         .with_context(|| format!("State {label} must be an array"))?;
     let mut out: Vec<Resource> = Vec::new();
+    let mut seen: BTreeSet<&str> = BTreeSet::new();
     for entry in array {
         let object = entry
             .as_object()
@@ -182,10 +184,7 @@ fn resources(value: Option<&Value>, label: &str) -> Result<Vec<Resource>> {
             .and_then(Value::as_str)
             .context("Resource has no name")?;
         ensure!(safe_name(name), "Unsafe resource name {name:?}");
-        ensure!(
-            !out.iter().any(|existing| existing.name == name),
-            "Duplicate resource name {name}"
-        );
+        ensure!(seen.insert(name), "Duplicate resource name {name}");
         let external = object
             .get("external")
             .and_then(Value::as_bool)
@@ -213,6 +212,7 @@ fn containers(value: Option<&Value>) -> Result<Vec<Container>> {
         .as_array()
         .context("State containers must be an array")?;
     let mut out: Vec<Container> = Vec::new();
+    let mut seen: BTreeSet<&str> = BTreeSet::new();
     for entry in array {
         let object = entry
             .as_object()
@@ -236,10 +236,7 @@ fn containers(value: Option<&Value>) -> Result<Vec<Container>> {
             .and_then(Value::as_str)
             .context("Container has no name")?;
         ensure!(safe_name(name), "Unsafe container name {name:?}");
-        ensure!(
-            !out.iter().any(|existing| existing.name == name),
-            "Duplicate container name {name}"
-        );
+        ensure!(seen.insert(name), "Duplicate container name {name}");
         let id = object
             .get("id")
             .and_then(Value::as_str)

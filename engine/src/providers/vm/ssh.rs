@@ -1,5 +1,5 @@
 use super::{is_running, restrict, root, SSH_PORT};
-use anyhow::{Context, Result};
+use anyhow::Result;
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -7,59 +7,101 @@ use std::{
 };
 
 pub(super) const CONTROL_DIR: &str = "ssh";
-pub(super) const CONTROL_PATH: &str = "ssh/%C";
-pub(super) const CONTROL_PERSIST: &str = "yes";
-pub(super) const SERVER_ALIVE_INTERVAL: &str = "15";
+// Full `-o` values: `concat!` only accepts literals, so these are spelled
+// out rather than built from the bare values.
+const CONTROL_PATH_OPT: &str = "ControlPath=ssh/%C";
+const CONTROL_PERSIST_OPT: &str = "ControlPersist=yes";
+const SERVER_ALIVE_INTERVAL_OPT: &str = "ServerAliveInterval=15";
+
+const SSH_DESTINATION: &str = "ubuntu@127.0.0.1";
+
+/// The borrowed form of [`ssh_options`]: only the two formatted values are
+/// owned by the caller, every constant stays a `&str`. Building a
+/// `Command` from these directly avoids owning (then copying into the
+/// command) a `String` per argument on every guest call.
+fn options_refs<'a>(connect_timeout_opt: &'a str, port: &'a str) -> Vec<&'a str> {
+    vec![
+        "-F",
+        "/dev/null",
+        "-o",
+        connect_timeout_opt,
+        "-o",
+        "BatchMode=yes",
+        "-o",
+        "IdentitiesOnly=yes",
+        "-o",
+        "StrictHostKeyChecking=accept-new",
+        "-o",
+        "UserKnownHostsFile=known_hosts",
+        "-o",
+        SERVER_ALIVE_INTERVAL_OPT,
+        "-i",
+        "id_ed25519",
+        "-p",
+        port,
+    ]
+}
+
+/// [`options_refs`] plus connection multiplexing and the destination, with
+/// `-t` inserted before the destination when `tty`. This is the single
+/// list the owned forms below are built from.
+pub(super) fn ssh_refs<'a>(connect_timeout_opt: &'a str, port: &'a str, tty: bool) -> Vec<&'a str> {
+    let mut args = options_refs(connect_timeout_opt, port);
+    args.extend([
+        "-o",
+        "ControlMaster=auto",
+        "-o",
+        CONTROL_PATH_OPT,
+        "-o",
+        CONTROL_PERSIST_OPT,
+    ]);
+    if tty {
+        args.push("-t");
+    }
+    args.push(SSH_DESTINATION);
+    args
+}
 
 /// SSH options shared by every guest call, without the destination. A caller
 /// that needs its own options before the destination (the API tunnel) can
 /// append them itself. Each value stays its own argument, and `BatchMode`
 /// guarantees a call never waits on an interactive prompt.
 pub(crate) fn ssh_options(connect_timeout: &str) -> Vec<String> {
-    let mut args = vec!["-F".to_owned(), "/dev/null".to_owned()];
-    for option in [
-        format!("ConnectTimeout={connect_timeout}"),
-        "BatchMode=yes".to_owned(),
-        "IdentitiesOnly=yes".to_owned(),
-        "StrictHostKeyChecking=accept-new".to_owned(),
-        "UserKnownHostsFile=known_hosts".to_owned(),
-        format!("ServerAliveInterval={SERVER_ALIVE_INTERVAL}"),
-    ] {
-        args.push("-o".to_owned());
-        args.push(option);
-    }
-    for value in [
-        "-i".to_owned(),
-        "id_ed25519".to_owned(),
-        "-p".to_owned(),
-        SSH_PORT.to_string(),
-    ] {
-        args.push(value);
-    }
-    args
+    let timeout = format!("ConnectTimeout={connect_timeout}");
+    let port = SSH_PORT.to_string();
+    options_refs(&timeout, &port)
+        .into_iter()
+        .map(str::to_owned)
+        .collect()
 }
 
 /// [`ssh_options`] plus the connection multiplexing used by ordinary calls and
 /// the destination.
 pub(super) fn ssh_args(connect_timeout: &str) -> Vec<String> {
-    let mut args = ssh_options(connect_timeout);
-    for option in [
-        "ControlMaster=auto".to_owned(),
-        format!("ControlPath={CONTROL_PATH}"),
-        format!("ControlPersist={CONTROL_PERSIST}"),
-    ] {
-        args.push("-o".to_owned());
-        args.push(option);
-    }
-    args.push("ubuntu@127.0.0.1".to_owned());
-    args
+    let timeout = format!("ConnectTimeout={connect_timeout}");
+    let port = SSH_PORT.to_string();
+    ssh_refs(&timeout, &port, false)
+        .into_iter()
+        .map(str::to_owned)
+        .collect()
+}
+
+fn is_private_dir(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    fs::metadata(path)
+        .is_ok_and(|metadata| metadata.is_dir() && metadata.permissions().mode() & 0o777 == 0o700)
 }
 
 /// Create the multiplexing directory with owner-only access. `ControlPath` is
 /// relative to the guest working directory (`~/.kiln`), so this is where the
-/// socket lands.
+/// socket lands. This runs before every guest call, so when both
+/// directories already exist with the right mode it is two stats instead of
+/// a `create_dir_all` plus two chmods; anything else takes the full path.
 pub(super) fn control_dir(home: &Path) -> Result<PathBuf> {
     let dir = home.join(CONTROL_DIR);
+    if is_private_dir(home) && is_private_dir(&dir) {
+        return Ok(dir);
+    }
     fs::create_dir_all(&dir)?;
     restrict(home, 0o700)?;
     restrict(&dir, 0o700)?;
@@ -80,14 +122,10 @@ pub(crate) fn ssh_tty() -> Result<Command> {
 pub(super) fn ssh_command(tty: bool) -> Result<Command> {
     let home = root()?;
     control_dir(&home)?;
-    let mut args = ssh_args("4");
-    if tty {
-        let host = args.pop().context("Missing SSH destination")?;
-        args.push("-t".to_owned());
-        args.push(host);
-    }
+    let port = SSH_PORT.to_string();
     let mut cmd = Command::new("/usr/bin/ssh");
-    cmd.current_dir(home).args(args);
+    cmd.current_dir(home)
+        .args(ssh_refs("ConnectTimeout=4", &port, tty));
     Ok(cmd)
 }
 
@@ -124,9 +162,11 @@ pub(super) fn last_error_line(text: &str) -> String {
 /// output stays small.
 pub(super) fn probe_ready(home: &Path) -> Probe {
     let _ = control_dir(home);
+    let port = SSH_PORT.to_string();
     match Command::new("/usr/bin/ssh")
         .current_dir(home)
-        .args(probe_args())
+        .args(ssh_refs("ConnectTimeout=2", &port, false))
+        .arg("timeout 5 docker info")
         .stdin(Stdio::null())
         .output()
     {
@@ -197,9 +237,10 @@ pub(crate) fn docker_prefix() -> &'static str {
         return DOCKER_SUDO;
     }
     let _ = control_dir(&home);
+    let port = SSH_PORT.to_string();
     let output = Command::new("/usr/bin/ssh")
         .current_dir(&home)
-        .args(ssh_args("2"))
+        .args(ssh_refs("ConnectTimeout=2", &port, false))
         .args([DOCKER_PLAIN, "version"])
         .stdin(Stdio::null())
         .output();

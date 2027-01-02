@@ -20,15 +20,20 @@ fn encode_block([a, b, c]: [u8; 3]) -> [u8; 4] {
 
 pub(crate) fn encode_into(out: &mut Vec<u8>, data: &[u8]) {
     let (blocks, tail) = data.as_chunks::<3>();
-    for &block in blocks {
-        out.extend_from_slice(&encode_block(block));
+    let tail_len = if tail.is_empty() { 0 } else { 4 };
+    // Grow once, then write each block straight into its slot instead of a
+    // bounds/capacity check per four output bytes.
+    let start = out.len();
+    out.resize(start + blocks.len() * 4 + tail_len, 0);
+    for (slot, &block) in out[start..].chunks_exact_mut(4).zip(blocks) {
+        slot.copy_from_slice(&encode_block(block));
     }
     if !tail.is_empty() {
         let mut block = [0; 3];
         block[..tail.len()].copy_from_slice(tail);
         let mut encoded = encode_block(block);
         encoded[tail.len() + 1..].fill(b'=');
-        out.extend_from_slice(&encoded);
+        out[start + blocks.len() * 4..].copy_from_slice(&encoded);
     }
 }
 
@@ -70,11 +75,12 @@ pub(crate) fn decode(text: &str) -> Option<Vec<u8>> {
         Some((&[a, b, c, b'='], rest)) => (rest, decode_block([a, b, c, b'A'])?, 2),
         _ => (blocks, [0; 3], 0),
     };
-    let mut out = Vec::with_capacity(full.len() * 3 + used);
-    for &block in full {
-        out.extend_from_slice(&decode_block(block)?);
+    // One exact allocation, filled block by block in place.
+    let mut out = vec![0u8; full.len() * 3 + used];
+    for (slot, &block) in out.chunks_exact_mut(3).zip(full) {
+        slot.copy_from_slice(&decode_block(block)?);
     }
-    out.extend_from_slice(&tail[..used]);
+    out[full.len() * 3..].copy_from_slice(&tail[..used]);
     Some(out)
 }
 

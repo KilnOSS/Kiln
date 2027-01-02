@@ -4,8 +4,8 @@
 
 use super::{
     fields::{
-        parse_env_map, parse_forward_ports, parse_lifecycle, parse_mounts, validate_run_args,
-        MountSpec,
+        parse_env_map, parse_features, parse_forward_ports, parse_lifecycle, parse_mounts,
+        validate_run_args, FeatureSpec, MountSpec,
     },
     validate_cli_path, MAX_CONFIG_BYTES, MAX_NAME_BYTES, RESERVED_CONTAINER_PATHS,
 };
@@ -295,7 +295,7 @@ pub(super) fn validate_container_path(value: &str, label: &str) -> Result<String
 
 /// Validate an image reference from the config. Lists/`$` variables are
 /// refused so an unexpanded variable can never reach the runtime.
-fn validate_image_ref(value: &str) -> Result<String> {
+pub(super) fn validate_image_ref(value: &str) -> Result<String> {
     let value = target(value).context("The devcontainer image is invalid")?;
     ensure!(
         value.len() <= 256,
@@ -423,6 +423,7 @@ pub(super) struct Config {
     pub(super) run_args: Vec<String>,
     pub(super) container_env: Vec<(String, String)>,
     pub(super) user: Option<String>,
+    pub(super) features: Vec<FeatureSpec>,
     pub(super) post_create: Vec<Vec<String>>,
     /// Append `sleep infinity` as the container command (the
     /// `overrideCommand` default). `false` keeps the image's own command.
@@ -480,7 +481,7 @@ pub(super) fn parse_config_text(text: &str, discovered: &Discovered) -> Result<C
             ));
         }
     }
-    for field in ["features", "customizations"] {
+    for field in ["customizations"] {
         if object.get(field).is_some_and(|v| !v.is_null()) {
             warnings.push(format!("{field} were ignored by Kiln's devcontainer MVP"));
         }
@@ -623,6 +624,13 @@ pub(super) fn parse_config_text(text: &str, discovered: &Discovered) -> Result<C
             None => None,
         },
     };
+    let features = parse_features(object.get("features"), workspace, &discovered.config_dir)?;
+    if features.len() > 1 {
+        warnings.push(
+            "multiple features are installed in feature-id order; installsAfter/installsBefore hints in feature metadata are not honored yet"
+                .to_owned(),
+        );
+    }
     let post_create = match object.get("postCreateCommand") {
         None | Some(Value::Null) => Vec::new(),
         Some(value) => parse_lifecycle(value, "postCreateCommand")?,
@@ -643,6 +651,7 @@ pub(super) fn parse_config_text(text: &str, discovered: &Discovered) -> Result<C
         run_args,
         container_env,
         user,
+        features,
         post_create,
         append_sleep,
         warnings,

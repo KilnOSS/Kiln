@@ -18,8 +18,22 @@ struct TerminalSheet: View {
             Divider()
             TerminalView(
                 snapshot: session.snapshot,
-                onInput: { session.send($0) },
-                onResize: { session.resize(cols: $0, rows: $1) }
+                onInput: { data in
+                    // Typing into an ended shell must not write frames
+                    // after the close frame (or into a dead pipe).
+                    switch session.status {
+                    case .closed, .exited, .failed: return
+                    default: session.send(data)
+                    }
+                },
+                onResize: { cols, rows in
+                    // A resize settling after the shell ended must not
+                    // write a frame behind the close frame.
+                    switch session.status {
+                    case .closed, .exited, .failed: return
+                    default: session.resize(cols: cols, rows: rows)
+                    }
+                }
             )
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .accessibilityLabel("Terminal for \(item.name)")
@@ -62,14 +76,13 @@ struct TerminalSheet: View {
                 .lineLimit(2)
             Spacer()
             Button("Copy Screen", systemImage: "doc.on.doc") {
-                var text = session.snapshot.text
-                while text.last == "\n" { text.removeLast() }
+                let text = copyText
                 guard !text.isEmpty else { return }
                 let clipboard = NSPasteboard.general
                 clipboard.clearContents()
                 clipboard.setString(text, forType: .string)
             }
-            .disabled(session.snapshot.rows.isEmpty)
+            .disabled(copyText.isEmpty)
             .keyboardShortcut("c", modifiers: [.command, .shift])
             .help("Copy visible terminal text without scrollback")
             Button("Close") {
@@ -81,6 +94,16 @@ struct TerminalSheet: View {
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 10)
+    }
+
+    /// Visible screen as plain text, without the blank rows below the last
+    /// printed line or trailing blanks on the final (partial) line.
+    private var copyText: String {
+        var text = session.snapshot.text
+        while let last = text.last, last == "\n" || last == " " || last == "\t" {
+            text.removeLast()
+        }
+        return text
     }
 
     private var statusTitle: String {

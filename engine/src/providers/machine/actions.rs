@@ -39,23 +39,32 @@ pub(super) fn list() -> Result<Value> {
     let mut items = Vec::new();
     for entry in fs::read_dir(&root)? {
         let entry = entry?;
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if name.starts_with('.') || !entry.path().is_dir() {
+        let dir = entry.path();
+        if dir
+            .file_name()
+            .is_some_and(|name| name.to_string_lossy().starts_with('.'))
+            || !dir.is_dir()
+        {
             continue;
         }
-        let dir = entry.path();
         match read_machine(&dir) {
             Ok(machine) => {
                 let state = machine_state(&dir);
                 items.push(machine_item(&dir, &machine, state));
             }
-            Err(_) => items.push(json!({
-                "key": name,
-                "name": name,
-                "source": "Unknown",
-                "state": "unreachable",
-                "detail": "The machine configuration is invalid",
-            })),
+            Err(_) => {
+                let name = dir
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                items.push(json!({
+                    "key": name,
+                    "name": name,
+                    "source": "Unknown",
+                    "state": "unreachable",
+                    "detail": "The machine configuration is invalid",
+                }));
+            }
         }
     }
     items.sort_by(|a, b| a["key"].as_str().cmp(&b["key"].as_str()));
@@ -401,15 +410,20 @@ pub(super) fn read_tail(path: &Path, max_bytes: usize) -> Result<String> {
     let length = file.metadata()?.len();
     let start = length.saturating_sub(max_bytes as u64);
     file.seek(SeekFrom::Start(start))?;
-    let mut bytes = Vec::new();
+    let mut bytes = Vec::with_capacity((length - start) as usize);
     file.read_to_end(&mut bytes)?;
-    Ok(String::from_utf8_lossy(&bytes).into_owned())
+    // Valid UTF-8 (the normal serial-log case) reuses the buffer instead of
+    // copying it into a second String; lossy conversion stays the fallback.
+    Ok(match String::from_utf8(bytes) {
+        Ok(text) => text,
+        Err(error) => String::from_utf8_lossy(error.as_bytes()).into_owned(),
+    })
 }
 
 pub(super) fn tail_lines(text: &str, count: usize) -> String {
-    let lines = text.lines().collect::<Vec<_>>();
-    let start = lines.len().saturating_sub(count);
-    let mut tail = lines[start..].join("\n");
+    let mut lines: Vec<&str> = text.lines().rev().take(count).collect();
+    lines.reverse();
+    let mut tail = lines.join("\n");
     if !tail.is_empty() {
         tail.push('\n');
     }

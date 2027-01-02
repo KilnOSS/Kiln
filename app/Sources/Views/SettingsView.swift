@@ -21,6 +21,8 @@ struct SettingsView: View {
     @State private var status = ""
     @State private var configExists = false
     @State private var updateState = UpdateState.idle
+    @State private var updateCheckID = UUID()
+    @State private var confirmUninstallDomains = false
     @AppStorage("kiln.domainsProxy.enabled") private var domainsProxyEnabled = false
     @AppStorage("kiln.domainsProxy.port") private var domainsProxyPort = Int(DomainsProxy.defaultPort)
     @AppStorage("kiln.dockerSocket.autoStart") private var dockerSocketAutoStart = false
@@ -33,6 +35,30 @@ struct SettingsView: View {
     /// listener instead of trusting the defaults database.
     private var proxyPort: UInt16 {
         UInt16(min(max(domainsProxyPort, 1), Int(UInt16.max)))
+    }
+
+    private var proxyPortProblem: String? {
+        (1...Int(UInt16.max)).contains(domainsProxyPort) ? nil
+            : "Port must be between 1 and 65535; Kiln will use \(proxyPort)."
+    }
+
+    // The engine refuses a VM sized past this Mac (CPUs past the host count,
+    // memory past half of host RAM) at boot, so surface that here instead of
+    // writing a vm.json the next boot rejects.
+    private var hostCPUs: Int { ProcessInfo.processInfo.processorCount }
+    private var hostMemoryMiB: Int {
+        Int(ProcessInfo.processInfo.physicalMemory / (1024 * 1024))
+    }
+
+    private var vmResourceProblem: String? {
+        if cpus > hostCPUs {
+            return "This Mac has \(hostCPUs) CPU\(hostCPUs == 1 ? "" : "s"), so the Docker VM can use at most \(hostCPUs)."
+        }
+        let cap = hostMemoryMiB / 2
+        if memory > cap {
+            return "This Mac has \(hostMemoryMiB) MiB of RAM, so the Docker VM is capped at \(cap) MiB (half of host RAM)."
+        }
+        return nil
     }
 
     private var configURL: URL {
@@ -52,6 +78,12 @@ struct SettingsView: View {
                     .accessibilityValue("\(memory) mebibytes")
                 Text("Allowed: 1–8 CPUs and 1024–8192 MiB of memory, in 512 MiB steps.")
                     .font(.caption).foregroundStyle(.secondary)
+                if let vmResourceProblem {
+                    Text(vmResourceProblem)
+                        .font(.caption).foregroundStyle(.red)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .accessibilityLabel("Docker VM resource problem: \(vmResourceProblem)")
+                }
                 Text("The engine ignores out-of-range or non-numeric values field by field and falls back to 2 CPUs and 2048 MiB.")
                     .font(.caption).foregroundStyle(.secondary)
                 Text("Dynamic memory return (virtio-balloon free-page reporting) is active automatically so unused guest RAM is released back to macOS.")
@@ -62,14 +94,14 @@ struct SettingsView: View {
                     .accessibilityLabel("Auto-start Docker API socket on launch")
                 HStack {
                     Button("Save") { save() }
+                        .disabled(vmResourceProblem != nil)
                         .accessibilityLabel("Save Docker VM resources")
-                        .accessibilityHint("Writes the CPU and memory settings to vm.json")
+                        .accessibilityHint(vmResourceProblem ?? "Writes the CPU and memory settings to vm.json")
                     Button("Auto (Recommended)") {
-                        let hostCPUs = ProcessInfo.processInfo.processorCount
-                        cpus = min(max(hostCPUs / 2, 2), 8)
-                        let hostMiB = Int(ProcessInfo.processInfo.physicalMemory / (1024 * 1024))
-                        let targetMiB = (hostMiB / 4 / 512) * 512
-                        memory = min(max(targetMiB, 2048), 8192)
+                        cpus = min(8, min(hostCPUs, max(hostCPUs / 2, 2)))
+                        let targetMiB = (hostMemoryMiB / 4 / 512) * 512
+                        let memoryCap = min(8192, max(1024, hostMemoryMiB / 2))
+                        memory = min(max(targetMiB, 2048), memoryCap)
                     }
                     .accessibilityLabel("Use recommended Docker VM resources")
                     if !status.isEmpty {
@@ -159,6 +191,11 @@ struct SettingsView: View {
                         .foregroundStyle(.secondary)
                         .accessibilityLabel("Local domains proxy status")
                         .accessibilityValue(domainsProxy.status.text)
+                }
+                if let proxyPortProblem {
+                    Text(proxyPortProblem)
+                        .font(.caption).foregroundStyle(.red)
+                        .accessibilityLabel("Local domains port problem: \(proxyPortProblem)")
                 }
                 Text("curl -H 'Host: web.kiln.local' http://127.0.0.1:\(proxyPort)")
                     .font(.caption.monospaced())

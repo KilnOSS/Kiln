@@ -3,11 +3,13 @@
 
 use super::{
     config::{
-        substitute, validate_container_path, validate_env_key, validate_user, validate_volume_name,
+        substitute, validate_container_path, validate_env_key, validate_image_ref, validate_user,
+        validate_volume_name,
     },
-    MAX_ENV_ENTRIES, MAX_ENV_VALUE_BYTES, MAX_FORWARD_PORTS, MAX_MOUNTS, MAX_POST_CREATE_COMMANDS,
-    MAX_POST_CREATE_SHELL_BYTES, MAX_POST_CREATE_TOKENS, MAX_POST_CREATE_TOKEN_BYTES, MAX_RUN_ARGS,
-    MAX_RUN_ARG_BYTES,
+    MAX_ENV_ENTRIES, MAX_ENV_VALUE_BYTES, MAX_FEATURE_OPTION_BYTES, MAX_FEATURE_OPTIONS,
+    MAX_FEATURE_REF_BYTES, MAX_FEATURES, MAX_FORWARD_PORTS, MAX_MOUNTS,
+    MAX_POST_CREATE_COMMANDS, MAX_POST_CREATE_SHELL_BYTES, MAX_POST_CREATE_TOKENS,
+    MAX_POST_CREATE_TOKEN_BYTES, MAX_RUN_ARGS, MAX_RUN_ARG_BYTES,
 };
 use anyhow::{bail, ensure, Context, Result};
 use serde_json::Value;
@@ -27,6 +29,155 @@ pub(super) struct MountSpec {
     pub(super) source: MountSource,
     pub(super) target: String,
     pub(super) read_only: bool,
+}
+
+/// Where a feature's files come from: a folder on this Mac, or a remote
+/// OCI feature artifact (`registry/name:tag`, e.g.
+/// `ghcr.io/devcontainers/features/node:1`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum FeatureId {
+    Local(PathBuf),
+    Oci(String),
+}
+
+impl FeatureId {
+    /// The id as written in `devcontainer.json` (local paths are shown as
+    /// the resolved workspace-relative form when possible by the caller;
+    /// plans keep the canonical path for execution and this label only
+    /// for display).
+    pub(super) fn label(&self) -> String {
+        match self {
+            Self::Local(path) => path.display().to_string(),
+            Self::Oci(reference) => reference.clone(),
+        }
+    }
+}
+
+/// One validated `features` entry: its id plus options as `(name, value)`
+/// pairs with scalars stringified (the install script receives each
+/// option as an upper-cased environment variable, like the reference
+/// CLI). `false` in the config disables a feature and never reaches here.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct FeatureSpec {
+    pub(super) id: FeatureId,
+    pub(super) options: Vec<(String, String)>,
+}
+
+fn feature_option_value(value: &Value, feature: &str, name: &str) -> Result<String> {
+    let raw = match value {
+        Value::String(text) => text.clone(),
+        Value::Number(number) => number.to_string(),
+        Value::Bool(flag) => flag.to_string(),
+        _ => bail!(
+            "devcontainer feature {feature:?} option {name:?} must be a string, number or boolean"
+        ),
+    };
+    ensure!(
+        raw.len() <= MAX_FEATURE_OPTION_BYTES && !raw.contains(['\n', '\r', '\0']),
+        "Invalid value for option {name:?} in feature {feature:?}"
+    );
+    Ok(raw)
+}
+
+fn validate_feature_option_name(name: &str, feature: &str) -> Result<()> {
+    ensure!(
+        !name.is_empty()
+            && name.len() <= 128
+            && name
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-')),
+        "Invalid option name {name:?} in feature {feature:?}"
+    );
+    Ok(())
+}
+
+/// Parse the `features` object. Keys are feature ids: a local path
+/// (absolute, `./...`, `../...`, optionally via `${localWorkspaceFolder}`)
+/// or a remote OCI reference. Values are `true` (defaults), `false`
+/// (disabled — the entry is dropped), a string (shorthand for the
+/// `version` option), or an options object. Anything else is refused
+/// instead of being silently skipped.
+pub(super) fn parse_features(
+    value: Option<&Value>,
+    workspace: &Path,
+    config_dir: &Path,
+) -> Result<Vec<FeatureSpec>> {
+    let Some(value) = value.filter(|v| !v.is_null()) else {
+        return Ok(Vec::new());
+    };
+    let object = value
+        .as_object()
+        .context("devcontainer \"features\" must be an object of feature id to options")?;
+    ensure!(
+        object.len() <= MAX_FEATURES,
+        "Too many devcontainer features (at most {MAX_FEATURES})"
+    );
+    let mut out = Vec::with_capacity(object.len());
+    for (raw_id, raw_options) in object {
+        let expanded = substitute(raw_id, workspace, None, "features")?;
+        ensure!(
+            !expanded.is_empty()
+                && expanded.len() <= MAX_FEATURE_REF_BYTES
+                && !expanded.contains(['\n', '\r', '\0']),
+            "Invalid feature id {raw_id:?}"
+        );
+        let is_local = expanded.starts_with('/')
+            || expanded == "."
+            || expanded == ".."
+            || expanded.starts_with("./")
+            || expanded.starts_with("../");
+        let id = if is_local {
+            let path = Path::new(&expanded);
+            let joined = if path.is_absolute() {
+                path.to_path_buf()
+            } else {
+                config_dir.join(path)
+            };
+            FeatureId::Local(joined)
+        } else {
+            ensure!(
+                expanded.contains('/')
+                    && !expanded.starts_with('-'),
+                "Invalid feature id {raw_id:?}; use an OCI reference such as \
+                 ghcr.io/devcontainers/features/node:1 or a local path such as ./my-feature"
+            );
+            FeatureId::Oci(validate_image_ref(&expanded)?)
+        };
+        let mut options = Vec::new();
+        match raw_options {
+            Value::Bool(true) | Value::Null => {}
+            Value::Bool(false) => continue,
+            Value::String(version) => {
+                let version = feature_option_value(&Value::String(version.clone()), raw_id, "version")?;
+                options.push(("version".to_owned(), version));
+            }
+            Value::Object(map) => {
+                ensure!(
+                    map.len() <= MAX_FEATURE_OPTIONS,
+                    "Too many options in feature {raw_id:?} (at most {MAX_FEATURE_OPTIONS})"
+                );
+                for (name, item) in map {
+                    validate_feature_option_name(name, raw_id)?;
+                    let raw = feature_option_value(item, raw_id, name)?;
+                    // Option strings may use the two host workspace
+                    // variables, exactly like containerEnv values.
+                    let expanded_value =
+                        substitute(&raw, workspace, None, "features")?;
+                    ensure!(
+                        expanded_value.len() <= MAX_FEATURE_OPTION_BYTES,
+                        "Invalid value for option {name:?} in feature {raw_id:?}"
+                    );
+                    options.push((name.clone(), expanded_value));
+                }
+            }
+            other => bail!(
+                "devcontainer feature {raw_id:?} options must be an object, string or boolean, not {}",
+                other
+            ),
+        }
+        out.push(FeatureSpec { id, options });
+    }
+    Ok(out)
 }
 
 /// Classify a mount source after substitution. Absolute and relative host

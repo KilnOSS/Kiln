@@ -236,7 +236,6 @@ pub(super) fn wait_healthy(
                 return Err(anyhow::anyhow!(message));
             }
         }
-        let stderr = captured.stderr.to_ascii_lowercase();
         let gone = [
             "no such container",
             "not found",
@@ -246,7 +245,7 @@ pub(super) fn wait_healthy(
             "already stopped",
         ]
         .iter()
-        .any(|needle| stderr.contains(needle));
+        .any(|needle| super::super::apple::contains_ascii_ci(&captured.stderr, needle));
         if gone {
             let message = format!(
                 "Service {} ({container}) stopped while waiting for its healthcheck. {}",

@@ -42,6 +42,8 @@ final class TerminalSurface: NSView {
     private let cellHeight: CGFloat
     private var lastCols = 0
     private var lastRows = 0
+    private var reportedOnce = false
+    private var pendingResize: DispatchWorkItem?
 
     override var acceptsFirstResponder: Bool { true }
     override var isFlipped: Bool { true }
@@ -66,8 +68,22 @@ final class TerminalSurface: NSView {
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
+        if window == nil {
+            pendingResize?.cancel()
+            pendingResize = nil
+            // Forget the pending size so re-adding the view re-reports it,
+            // immediately rather than 50 ms later.
+            lastCols = 0
+            lastRows = 0
+            reportedOnce = false
+            return
+        }
         window?.makeFirstResponder(self)
         reportSize()
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        window?.makeFirstResponder(self)
     }
 
     override func setFrameSize(_ newSize: NSSize) {
@@ -86,13 +102,28 @@ final class TerminalSurface: NSView {
     }
 
     private func reportSize() {
-        guard bounds.width >= 1, bounds.height >= 1 else { return }
+        guard window != nil, bounds.width >= 1, bounds.height >= 1 else { return }
         let cols = min(max(1, Int(bounds.width / cellWidth)), PTYProtocol.maxCols)
         let rows = min(max(1, Int(bounds.height / cellHeight)), PTYProtocol.maxRows)
         guard cols != lastCols || rows != lastRows else { return }
         lastCols = cols
         lastRows = rows
-        onResize?(cols, rows)
+        // The first size goes out immediately (the shell may ask for its
+        // size before printing a prompt); later sizes are coalesced so a
+        // drag or presentation animation sends one resize for the size
+        // that settles instead of one per intermediate frame size.
+        pendingResize?.cancel()
+        guard reportedOnce else {
+            reportedOnce = true
+            onResize?(cols, rows)
+            return
+        }
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.window != nil else { return }
+            self.onResize?(cols, rows)
+        }
+        pendingResize = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(50), execute: work)
     }
 
     // MARK: Drawing
@@ -110,16 +141,18 @@ final class TerminalSurface: NSView {
 
     private func draw(row: TerminalRow, at y: CGFloat) {
         var runText = ""
+        var runStartColumn = 0
         var runAttributes = row.cells.first?.attributes ?? TermAttributes()
         func flush() {
             guard !runText.isEmpty else { return }
             NSAttributedString(string: runText, attributes: attributes(for: runAttributes))
-                .draw(at: NSPoint(x: 0, y: y))
+                .draw(at: NSPoint(x: CGFloat(runStartColumn) * cellWidth, y: y))
             runText = ""
         }
-        for cell in row.cells {
+        for (column, cell) in row.cells.enumerated() {
             if cell.attributes != runAttributes {
                 flush()
+                runStartColumn = column
                 runAttributes = cell.attributes
             }
             runText += cell.text

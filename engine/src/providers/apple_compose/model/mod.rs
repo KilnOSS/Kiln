@@ -165,35 +165,43 @@ pub fn interpolate(node: &mut Node, env: &BTreeMap<String, String>) -> Result<()
 }
 
 fn expand(text: &str, env: &BTreeMap<String, String>) -> Result<String> {
-    let chars: Vec<char> = text.chars().collect();
+    // Most scalars contain no interpolation at all; return them with a
+    // single allocation and no char-by-char rebuild.
+    if !text.contains('$') {
+        return Ok(text.to_owned());
+    }
+    // `$`, `{` and `}` are ASCII, so byte scanning never splits a UTF-8
+    // sequence and the untouched spans can be copied as slices.
+    let bytes = text.as_bytes();
     let mut out = String::with_capacity(text.len());
+    let mut start = 0;
     let mut i = 0;
-    while i < chars.len() {
-        if chars[i] != '$' {
-            out.push(chars[i]);
+    while i < bytes.len() {
+        if bytes[i] != b'$' {
             i += 1;
             continue;
         }
-        match chars.get(i + 1) {
-            Some('$') => {
+        out.push_str(&text[start..i]);
+        match bytes.get(i + 1) {
+            Some(b'$') => {
                 out.push('$');
                 i += 2;
             }
-            Some('{') => {
-                let close = chars[i + 2..]
-                    .iter()
-                    .position(|c| *c == '}')
+            Some(b'{') => {
+                let close = text[i + 2..]
+                    .find('}')
                     .map(|offset| i + 2 + offset)
                     .context("Unterminated ${...} interpolation")?;
-                let expr: String = chars[i + 2..close].iter().collect();
-                out.push_str(&resolve(&expr, env)?);
+                out.push_str(&resolve(&text[i + 2..close], env)?);
                 i = close + 1;
             }
             _ => bail!(
                 "Unsupported interpolation in {text:?}; write ${{NAME}} or escape a literal dollar as $$"
             ),
         }
+        start = i;
     }
+    out.push_str(&text[start..]);
     Ok(out)
 }
 
@@ -549,7 +557,7 @@ fn capabilities(node: &Node, path: &str) -> Result<Vec<String>> {
     ];
     for cap in &list {
         ensure!(
-            !DENIED.contains(&cap.to_ascii_uppercase().as_str()),
+            !DENIED.iter().any(|denied| cap.eq_ignore_ascii_case(denied)),
             "{path}: capability {cap} crosses a security boundary and is not allowed"
         );
         ensure!(
@@ -646,6 +654,11 @@ fn words(node: &Node, path: &str) -> Result<Vec<String>> {
 /// Split a string command into argv the way a shell would split words, but
 /// without running a shell: quotes group, and nothing is expanded.
 pub fn split_command(text: &str) -> Result<Vec<String>> {
+    // Without quotes or escapes a command is just whitespace-separated
+    // words, the same split the loop below performs for those bytes.
+    if !text.contains(['\'', '"', '\\']) {
+        return Ok(text.split_whitespace().map(str::to_owned).collect());
+    }
     let chars: Vec<char> = text.chars().collect();
     let mut out = Vec::new();
     let mut word = String::new();

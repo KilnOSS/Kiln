@@ -3,10 +3,10 @@
 
 use super::{
     config::{container_name_for, Config, Discovered},
-    fields::{MountSource, MountSpec},
+    fields::{FeatureId, FeatureSpec, MountSource, MountSpec},
     Provider, MAX_MOUNTS, SENSITIVE_RW_FOLDERS,
 };
-use crate::providers::{apple, forward, share};
+use crate::providers::{apple, forward, push_quoted, share};
 use anyhow::{ensure, Context, Result};
 use serde_json::{json, Value};
 use std::{
@@ -19,6 +19,15 @@ pub(super) struct ResolvedMount {
     pub(super) source: MountSource,
     pub(super) target: String,
     pub(super) read_only: bool,
+}
+
+/// A feature with its local folder resolved. Remote features keep their
+/// OCI reference; the folder is fetched only when the container is
+/// brought up, never for a pure `config` preview.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct ResolvedFeature {
+    pub(super) id: FeatureId,
+    pub(super) options: Vec<(String, String)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -48,6 +57,7 @@ pub(super) struct Plan {
     pub(super) run_args: Vec<String>,
     pub(super) container_env: Vec<(String, String)>,
     pub(super) user: Option<String>,
+    pub(super) features: Vec<ResolvedFeature>,
     pub(super) post_create: Vec<Vec<String>>,
     pub(super) append_sleep: bool,
     pub(super) warnings: Vec<String>,
@@ -216,6 +226,35 @@ pub(super) fn build_plan(
         None => None,
     };
 
+    // Local feature folders are resolved and checked here (inside the
+    // workspace or its `.devcontainer` folder, with an `install.sh`) so
+    // a `config` preview surfaces a broken feature path immediately.
+    // Remote OCI features are only validated as references here; fetching
+    // them is a runtime call reserved for `up`.
+    let mut features: Vec<ResolvedFeature> = Vec::with_capacity(config.features.len());
+    for FeatureSpec { id, options } in config.features {
+        let id = match id {
+            FeatureId::Local(path) => {
+                let canonical = fs::canonicalize(&path).with_context(|| {
+                    format!("Could not open the local feature {}", path.display())
+                })?;
+                ensure!(
+                    canonical.is_dir(),
+                    "Choose a local feature folder, not {}",
+                    path.display()
+                );
+                ensure!(
+                    canonical.join("install.sh").is_file(),
+                    "The local feature {} has no install.sh",
+                    canonical.display()
+                );
+                FeatureId::Local(canonical)
+            }
+            oci @ FeatureId::Oci(_) => oci,
+        };
+        features.push(ResolvedFeature { id, options });
+    }
+
     Ok(Plan {
         provider,
         container,
@@ -230,6 +269,7 @@ pub(super) fn build_plan(
         run_args: config.run_args,
         container_env: config.container_env,
         user: config.user,
+        features,
         post_create: config.post_create,
         append_sleep: config.append_sleep,
         warnings: config.warnings,
@@ -239,12 +279,80 @@ pub(super) fn build_plan(
 const LABEL_CONTAINER: &str = "com.kiln.devcontainer";
 
 impl Plan {
-    pub(super) fn image_ref(&self) -> &str {
+    pub(super) fn has_features(&self) -> bool {
+        !self.features.is_empty()
+    }
+
+    /// Tag of the image produced by installing features on the base
+    /// image. With a `build:` config this is also the base build's tag.
+    pub(super) fn features_tag(&self) -> String {
+        format!("{}:latest", self.container)
+    }
+
+    /// Intermediate tag for the un-featured base build when a config has
+    /// both `build:` and `features:` (built first, then extended).
+    pub(super) fn features_base_tag(&self) -> String {
+        format!("{}-base:latest", self.container)
+    }
+
+    /// The image the container ultimately runs. Features always produce
+    /// a locally built image, so their presence replaces a pulled or
+    /// plainly built reference.
+    pub(super) fn image_ref(&self) -> String {
+        if self.has_features() {
+            return self.features_tag();
+        }
         match (&self.build, &self.image) {
-            (Some(build), _) => &build.tag,
-            (None, Some(image)) => image,
+            (Some(build), _) => build.tag.clone(),
+            (None, Some(image)) => image.clone(),
             (None, None) => unreachable!("a plan always has an image or a build"),
         }
+    }
+
+    /// The declared base image for an `image:` config (before features).
+    pub(super) fn base_image_ref(&self) -> Option<&str> {
+        self.image.as_deref()
+    }
+
+    /// The generated Dockerfile that installs every feature, in plan
+    /// order, on top of `base_ref`. Feature folders are staged by the
+    /// caller at `features/<index>` in the build context; each option
+    /// becomes an upper-cased environment variable for its `install.sh`,
+    /// matching the reference CLI. `feature_env` carries `containerEnv`
+    /// declared by remote feature metadata, emitted as `ENV` lines.
+    pub(super) fn features_dockerfile(
+        &self,
+        base_ref: &str,
+        feature_env: &[(String, String)],
+    ) -> String {
+        let mut out = format!(
+            "# Generated by Kiln from devcontainer.json features. Do not edit.\nFROM {base_ref}\nUSER root\n"
+        );
+        let user = self.user.as_deref().unwrap_or("root");
+        for (index, feature) in self.features.iter().enumerate() {
+            let dest = format!("/tmp/kiln-devcontainer-features/{index}");
+            out.push_str(&format!("COPY features/{index} {dest}\n"));
+            let mut run = format!(
+                "RUN chmod -R 0755 {dest} && cd {dest} && chmod +x ./install.sh && "
+            );
+            for (name, value) in &feature.options {
+                let mut quoted = String::new();
+                push_quoted(&mut quoted, value);
+                run.push_str(&format!("{}={quoted} ", name.to_ascii_uppercase()));
+            }
+            for key in ["_REMOTE_USER", "_CONTAINER_USER"] {
+                let mut quoted = String::new();
+                push_quoted(&mut quoted, user);
+                run.push_str(&format!("{key}={quoted} "));
+            }
+            run.push_str(&format!("./install.sh && rm -rf {dest}\n"));
+            out.push_str(&run);
+        }
+        for (key, value) in feature_env {
+            let escaped = value.replace('\\', "\\\\").replace('"', "\\\"");
+            out.push_str(&format!("ENV {key}=\"{escaped}\"\n"));
+        }
+        out
     }
 
     /// Apple build argv, through the existing Apple build machinery.
@@ -307,7 +415,7 @@ impl Plan {
         for (key, value) in &self.container_env {
             args.extend(["--env".to_owned(), format!("{key}={value}")]);
         }
-        args.push(self.image_ref().to_owned());
+        args.push(self.image_ref());
         if self.append_sleep {
             args.extend(["sleep".to_owned(), "infinity".to_owned()]);
         }
@@ -368,7 +476,7 @@ impl Plan {
         for (key, value) in &self.container_env {
             args.extend(["--env".to_owned(), format!("{key}={value}")]);
         }
-        args.push(self.image_ref().to_owned());
+        args.push(self.image_ref());
         if self.append_sleep {
             args.extend(["sleep".to_owned(), "infinity".to_owned()]);
         }
@@ -393,7 +501,12 @@ impl Plan {
             "container": self.container,
             "name": self.display_name,
             "image": self.image_ref(),
-            "built": self.build.is_some(),
+            "built": self.build.is_some() || self.has_features(),
+            "features": self.features.iter().map(|feature| json!({
+                "id": feature.id.label(),
+                "local": matches!(feature.id, FeatureId::Local(_)),
+                "options": feature.options.iter().map(|(key, value)| (key.clone(), Value::String(value.clone()))).collect::<serde_json::Map<String, Value>>(),
+            })).collect::<Vec<_>>(),
             "config": self.config_path.display().to_string(),
             "workspace": self.workspace.display().to_string(),
             "workspaceFolder": self.workspace_folder,
@@ -435,12 +548,39 @@ impl Plan {
         if let Some(build) = &self.build {
             lines.push(format!(
                 "image: {} (build {} with {})",
-                build.tag,
+                self.image_ref(),
                 build.context.display(),
                 build.dockerfile.display()
             ));
+        } else if self.has_features() {
+            lines.push(format!(
+                "image: {} (installed on {})",
+                self.image_ref(),
+                self.image.as_deref().unwrap_or_default()
+            ));
         } else {
             lines.push(format!("image: {}", self.image_ref()));
+        }
+        for feature in &self.features {
+            let kind = if matches!(feature.id, FeatureId::Local(_)) {
+                "local"
+            } else {
+                "oci"
+            };
+            if feature.options.is_empty() {
+                lines.push(format!("feature: {} ({kind})", feature.id.label()));
+            } else {
+                let options = feature
+                    .options
+                    .iter()
+                    .map(|(key, value)| format!("{key}={value}"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                lines.push(format!(
+                    "feature: {} ({kind}, options: {options})",
+                    feature.id.label()
+                ));
+            }
         }
         for (host, guest) in &self.ports {
             lines.push(format!("forward: 127.0.0.1:{host} -> container:{guest}"));

@@ -20,16 +20,6 @@ const COMMAND_TIMEOUT: Duration = Duration::from_secs(600);
 /// 16 KiB trips through `poll`.
 const IO_BUFFER: usize = 64 * 1024;
 
-/// Spawn a short-lived worker with a small stack. These threads only move pipe
-/// bytes through a fixed 16 KiB buffer, so the default 2 MiB reservation is
-/// pure address-space waste; 128 KiB leaves ample headroom.
-fn worker<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> thread::JoinHandle<T> {
-    thread::Builder::new()
-        .stack_size(128 * 1024)
-        .spawn(f)
-        .expect("spawn worker thread")
-}
-
 /// Bounded accumulator for one stream. `tail` selects whether the first or
 /// the last bytes survive the cap.
 ///
@@ -174,21 +164,47 @@ pub(crate) fn text(bytes: Vec<u8>) -> String {
     }
 }
 
-/// Read once into `sink`. Returns false when the stream is finished (EOF or a
-/// real error), so the caller stops polling that descriptor.
-fn read_once<R: Read>(stream: &mut R, sink: &mut Sink, buf: &mut [u8]) -> bool {
+enum ReadOutcome {
+    /// Bytes were read; more may already be waiting.
+    Data,
+    /// The (nonblocking) pipe is drained for now; keep polling it.
+    Again,
+    /// EOF or a real error: stop polling this descriptor.
+    Closed,
+}
+
+/// Read once into `sink`.
+fn read_once<R: Read>(stream: &mut R, sink: &mut Sink, buf: &mut [u8]) -> ReadOutcome {
     loop {
         match stream.read(buf) {
-            Ok(0) => return false,
+            Ok(0) => return ReadOutcome::Closed,
             Ok(n) => {
                 sink.push(&buf[..n]);
-                return true;
+                return ReadOutcome::Data;
             }
             Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-            Err(e) if e.kind() == ErrorKind::WouldBlock => return true,
-            Err(_) => return false,
+            Err(e) if e.kind() == ErrorKind::WouldBlock => return ReadOutcome::Again,
+            Err(_) => return ReadOutcome::Closed,
         }
     }
+}
+
+/// Reads per ready event before returning to the poll loop: enough that a
+/// 64 KiB pipe drains in a handful of reads, bounded so the deadline and
+/// exit checks still run under a continuous flood (64 × 64 KiB = 4 MiB).
+const MAX_DRAIN_READS: usize = 64;
+
+/// Drain a ready stream until it would block. Returns whether the stream is
+/// still open. Requires a nonblocking descriptor (see [`collect`]).
+fn drain_ready<R: Read>(stream: &mut R, sink: &mut Sink, buf: &mut [u8]) -> bool {
+    for _ in 0..MAX_DRAIN_READS {
+        match read_once(stream, sink, buf) {
+            ReadOutcome::Data => {}
+            ReadOutcome::Again => return true,
+            ReadOutcome::Closed => return false,
+        }
+    }
+    true
 }
 
 fn set_nonblocking(fd: i32) {
@@ -235,6 +251,17 @@ fn collect(
     let mut err = child.stderr.take();
     let out_fd = out.as_ref().map_or(-1, |stream| stream.as_raw_fd());
     let err_fd = err.as_ref().map_or(-1, |stream| stream.as_raw_fd());
+    // `poll` is the only thing that may wait. With both pipes nonblocking a
+    // ready event drains to `WouldBlock` in one pass (see `drain_ready`)
+    // instead of a poll round-trip per buffer, and no read can block past
+    // the deadline. The flags die with these descriptors when `collect`
+    // returns; the child's write ends are separate open descriptions.
+    if out.is_some() {
+        set_nonblocking(out_fd);
+    }
+    if err.is_some() {
+        set_nonblocking(err_fd);
+    }
     let mut out_sink = Sink::new(stdout_cap, false);
     let mut err_sink = Sink::new(stderr_cap, stderr_tail);
     let mut buf = [0u8; IO_BUFFER];
@@ -245,6 +272,20 @@ fn collect(
     // promptly; back off while nothing happens so a long quiet command does
     // not wake dozens of times a second.
     let mut slice = Duration::from_millis(1);
+    // Rebuilt in place each pass from the open flags; only `fd`/`revents`
+    // change, so the entries themselves are allocated once.
+    let mut fds = [
+        libc::pollfd {
+            fd: -1,
+            events: libc::POLLIN,
+            revents: 0,
+        },
+        libc::pollfd {
+            fd: -1,
+            events: libc::POLLIN,
+            revents: 0,
+        },
+    ];
     let status = loop {
         if let Some(status) = child.try_wait()? {
             break status;
@@ -257,18 +298,10 @@ fn collect(
             break child.wait()?;
         }
         let wait = (deadline - now).min(slice);
-        let mut fds = [
-            libc::pollfd {
-                fd: if out_open { out_fd } else { -1 },
-                events: libc::POLLIN,
-                revents: 0,
-            },
-            libc::pollfd {
-                fd: if err_open { err_fd } else { -1 },
-                events: libc::POLLIN,
-                revents: 0,
-            },
-        ];
+        fds[0].fd = if out_open { out_fd } else { -1 };
+        fds[0].revents = 0;
+        fds[1].fd = if err_open { err_fd } else { -1 };
+        fds[1].revents = 0;
         let millis = wait.as_millis().max(1).min(i32::MAX as u128) as i32;
         // SAFETY: two valid pollfd entries, and poll only writes revents.
         let ready = unsafe { libc::poll(fds.as_mut_ptr(), 2, millis) };
@@ -281,12 +314,12 @@ fn collect(
         }
         if out_open && fds[0].revents != 0 {
             if let Some(stream) = out.as_mut() {
-                out_open = read_once(stream, &mut out_sink, &mut buf);
+                out_open = drain_ready(stream, &mut out_sink, &mut buf);
             }
         }
         if err_open && fds[1].revents != 0 {
             if let Some(stream) = err.as_mut() {
-                err_open = read_once(stream, &mut err_sink, &mut buf);
+                err_open = drain_ready(stream, &mut err_sink, &mut buf);
             }
         }
         slice = if ready > 0 {
@@ -385,21 +418,28 @@ fn checked_input_with_timeout(
         .spawn()
         .with_context(|| format!("Could not launch {:?}", cmd.get_program()))?;
     let mut stdin = child.stdin.take().context("Missing runtime input")?;
-    let input = input.to_vec();
-    let writer = worker(move || {
-        let _ = stdin.write_all(&input);
-    });
-    let (status, stdout, stderr, timed_out) =
-        collect(&mut child, timeout, OUTPUT_CAP, OUTPUT_CAP, false)?;
-    let _ = writer.join();
-    ensure!(!timed_out, timeout_error(timeout));
-    ensure!(
-        status.success(),
-        "{} {}",
-        status,
-        String::from_utf8_lossy(&stderr).trim()
-    );
-    Ok(text(stdout))
+    // The scoped writer borrows `input` instead of copying it into an owned
+    // buffer for a `'static` thread; the scope joins it before returning.
+    // A small stack suffices: the thread only forwards pipe bytes.
+    thread::scope(|scope| {
+        let writer = thread::Builder::new()
+            .stack_size(128 * 1024)
+            .spawn_scoped(scope, move || {
+                let _ = stdin.write_all(input);
+            })
+            .expect("spawn worker thread");
+        let result = collect(&mut child, timeout, OUTPUT_CAP, OUTPUT_CAP, false);
+        let _ = writer.join();
+        let (status, stdout, stderr, timed_out) = result?;
+        ensure!(!timed_out, timeout_error(timeout));
+        ensure!(
+            status.success(),
+            "{} {}",
+            status,
+            String::from_utf8_lossy(&stderr).trim()
+        );
+        Ok(text(stdout))
+    })
 }
 
 /// [`checked`] with the stderr tail preserved. Use it when the failure reason

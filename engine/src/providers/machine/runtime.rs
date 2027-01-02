@@ -413,7 +413,9 @@ pub(super) fn state_from(pid_alive: bool, qmp: bool) -> &'static str {
 
 pub(super) fn machine_state(dir: &Path) -> &'static str {
     let pid_alive = pid_of(dir).is_some_and(vm::process_exists);
-    let qmp = UnixStream::connect(dir.join("qmp.sock")).is_ok();
+    // A dead pid is `stopped` whatever the socket says, so only a live pid
+    // pays for the QMP connect.
+    let qmp = pid_alive && UnixStream::connect(dir.join("qmp.sock")).is_ok();
     state_from(pid_alive, qmp)
 }
 
@@ -530,13 +532,20 @@ pub(super) fn disk_backing(disk: &Path) -> Result<Option<String>> {
     Ok(disk_info(disk)?.0)
 }
 
-pub(super) fn disk_info(disk: &Path) -> Result<(Option<String>, u64)> {
-    let output = checked(
+pub(super) fn disk_info_raw(disk: &Path) -> Result<String> {
+    checked(
         Command::new(QEMU_IMG)
             .args(["info", "--output=json"])
             .arg(disk),
-    )?;
-    let value: Value = serde_json::from_str(&output).context("Unexpected qemu-img output")?;
+    )
+}
+
+pub(super) fn disk_info(disk: &Path) -> Result<(Option<String>, u64)> {
+    disk_info_from_raw(&disk_info_raw(disk)?)
+}
+
+pub(super) fn disk_info_from_raw(output: &str) -> Result<(Option<String>, u64)> {
+    let value: Value = serde_json::from_str(output).context("Unexpected qemu-img output")?;
     let backing = value
         .get("backing-filename")
         .and_then(Value::as_str)
@@ -623,11 +632,15 @@ pub(super) fn used_ports(root: &Path) -> HashSet<u16> {
         return used;
     };
     for entry in entries.flatten() {
-        let name = entry.file_name();
-        if name.to_string_lossy().starts_with('.') || !entry.path().is_dir() {
+        let dir = entry.path();
+        if dir
+            .file_name()
+            .is_some_and(|name| name.to_string_lossy().starts_with('.'))
+            || !dir.is_dir()
+        {
             continue;
         }
-        if let Ok(machine) = read_machine(&entry.path()) {
+        if let Ok(machine) = read_machine(&dir) {
             used.insert(machine.ssh_port);
         }
     }

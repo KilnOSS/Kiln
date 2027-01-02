@@ -67,13 +67,18 @@ pub(super) fn classify_state(pid_alive: bool, qmp: bool) -> VmState {
     }
 }
 
+/// Whether the QMP monitor socket accepts a connection.
+pub(super) fn qmp_answers(home: &Path) -> bool {
+    std::os::unix::net::UnixStream::connect(home.join("qmp.sock")).is_ok()
+}
+
 pub(super) fn vm_state(home: &Path) -> (VmState, Option<u32>) {
     let pid = pid_of(home);
-    let qmp = std::os::unix::net::UnixStream::connect(home.join("qmp.sock")).is_ok();
-    (
-        classify_state(pid.is_some_and(|pid| pid_alive(pid, process_exists)), qmp),
-        pid,
-    )
+    let alive = pid.is_some_and(|pid| pid_alive(pid, process_exists));
+    // Without a live pid the state is Stopped whatever QMP says, so probing
+    // the (stale or absent) socket would only repeat a known answer.
+    let qmp = alive && qmp_answers(home);
+    (classify_state(alive, qmp), pid)
 }
 
 /// The VM counts as running only when QMP answers and its pid is alive.
@@ -212,10 +217,40 @@ pub(super) fn tail_lines(log: &str, max_lines: usize) -> String {
     }
 }
 
+/// Bytes to tail: the last window of the log with its first partial line
+/// dropped, or the whole file when the window cannot hold complete lines
+/// (a single huge line). Reading a long-lived serial log whole just to
+/// keep its last lines is the waste; the fallback keeps the result exact.
+fn read_log_tail(path: &Path) -> Option<Vec<u8>> {
+    use std::io::{Read, Seek, SeekFrom};
+    const WINDOW: u64 = 32 * 1024;
+    let mut file = fs::File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    if len <= WINDOW {
+        let mut bytes = Vec::with_capacity(len as usize);
+        file.read_to_end(&mut bytes).ok()?;
+        return Some(bytes);
+    }
+    file.seek(SeekFrom::Start(len - WINDOW)).ok()?;
+    let mut bytes = Vec::with_capacity(WINDOW as usize);
+    file.read_to_end(&mut bytes).ok()?;
+    // More newlines than the lines kept means at least that many complete
+    // lines follow the first newline, so dropping the partial first line
+    // leaves the true tail lines untouched.
+    if bytes.iter().filter(|&&byte| byte == b'\n').count() > BOOT_LOG_TAIL_LINES {
+        let start = bytes.iter().position(|&byte| byte == b'\n')? + 1;
+        return Some(bytes[start..].to_vec());
+    }
+    file.seek(SeekFrom::Start(0)).ok()?;
+    let mut all = Vec::with_capacity(len as usize);
+    file.read_to_end(&mut all).ok()?;
+    Some(all)
+}
+
 /// The tail of `~/.kiln/boot.log` for error messages, or why there is none.
 pub(super) fn boot_log_tail(home: &Path) -> String {
-    match fs::read(home.join("boot.log")) {
-        Ok(bytes) => {
+    match read_log_tail(&home.join("boot.log")) {
+        Some(bytes) => {
             let tail = tail_lines(&String::from_utf8_lossy(&bytes), BOOT_LOG_TAIL_LINES);
             if tail.trim().is_empty() {
                 "(boot.log is empty)".to_owned()
@@ -223,7 +258,7 @@ pub(super) fn boot_log_tail(home: &Path) -> String {
                 tail
             }
         }
-        Err(_) => "(no boot.log)".to_owned(),
+        None => "(no boot.log)".to_owned(),
     }
 }
 
@@ -254,7 +289,9 @@ pub(super) fn await_boot(home: &Path, wait: Duration) -> Result<String> {
             }
         } else {
             saw_pid = true;
-            if running(home) {
+            // The pid was just read and is alive, so QMP alone decides here;
+            // re-reading the pid file via `running` would say the same.
+            if qmp_answers(home) {
                 qmp_seen = true;
                 let probe = probe_ready(home);
                 if probe.ready {

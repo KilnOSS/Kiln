@@ -47,6 +47,7 @@ Kiln's engine does not depend on the host Docker CLI or change your active Docke
 - Detached run with optional resource presets, TCP publication, networks, volumes and shared folders.
 - Safe removal with an explicit confirmation (keyboard delete included).
 - Docker Compose project workflows, including config, build, pull, logs, up and down on the Docker VM; Apple Container supports its config/up/ps/stop/down subset.
+- Dev Containers with Features: local feature folders and remote OCI feature artifacts are installed onto the base image in a generated build layer, and `down` stops/removes only that workspace's container (volumes and images are kept).
 - Per-resource-type storage pruning for stopped containers, unused images, unused networks and unused volumes on both providers, each behind its own destructive confirmation; Docker also offers a full unused-resource prune and a separate build-cache prune.
 - Opt-in Kiln Docker context creation for `docker --context kiln`, Compose and Buildx workflows; Kiln never switches your active context.
 - Optional `kiln.local` domains for published containers, with loopback HTTP/HTTPS links and a local certificate authority.
@@ -206,7 +207,7 @@ kiln-engine (Rust)
 
 ## Roadmap
 
-Short term: broaden live file sharing beyond configured read-write roots and continue Dev Containers (engine actions and the app sheet are implemented; Features and a down action remain), plus opt-in remote hosts. VM recovery and resource controls are improved: boot now validates CPU/RAM against host capacity, serializes starts, cleans only stale runtime files, and surfaces the boot log tail on failure. Staged shares are content-hash probed, so re-staging an unchanged bind no longer recopies the tree. Git-to-environment and Finder integration remain future work.
+Short term: broaden live file sharing beyond configured read-write roots, plus opt-in remote hosts. Dev Containers now include Features (local folders and remote OCI artifacts, installed in a generated Dockerfile layer) and a `down` action that stops and removes only that workspace's container. VM recovery and resource controls are improved: boot now validates CPU/RAM against host capacity, serializes starts, cleans only stale runtime files, and surfaces the boot log tail on failure. Staged shares are content-hash probed, so re-staging an unchanged bind no longer recopies the tree. Git-to-environment and Finder integration remain future work.
 
 ### Windows (future)
 

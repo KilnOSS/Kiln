@@ -309,6 +309,14 @@ fn emit(line: &str) {
     let _ = out.flush();
 }
 
+/// [`emit`] for a frame already encoded into a scratch byte buffer.
+fn emit_bytes(line: &[u8]) {
+    let mut out = io::stdout().lock();
+    let _ = out.write_all(line);
+    let _ = out.write_all(b"\n");
+    let _ = out.flush();
+}
+
 fn exit_code(status: libc::c_int) -> i32 {
     if libc::WIFEXITED(status) {
         libc::WEXITSTATUS(status)
@@ -401,24 +409,43 @@ impl LineBuffer {
     fn push(&mut self, data: &[u8]) -> (Vec<Vec<u8>>, bool) {
         let mut lines = Vec::new();
         let mut overflow = false;
-        for &byte in data {
-            if byte == b'\n' {
-                if self.skipping {
-                    self.skipping = false;
-                } else {
-                    lines.push(std::mem::take(&mut self.pending));
+        let mut position = 0;
+        while position < data.len() {
+            let rest = &data[position..];
+            let room = frame::MAX_LINE - self.pending.len();
+            match frame::find_newline(rest) {
+                Some(offset) => {
+                    let segment = &rest[..offset];
+                    if self.skipping {
+                        self.skipping = false;
+                    } else if segment.len() <= room {
+                        if self.pending.is_empty() {
+                            lines.push(segment.to_vec());
+                        } else {
+                            self.pending.extend_from_slice(segment);
+                            lines.push(std::mem::take(&mut self.pending));
+                        }
+                    } else {
+                        // Over-long line: the byte that would exceed the cap
+                        // drops the buffered part, reports overflow once, and
+                        // the rest of the line is skipped to its newline.
+                        self.pending.clear();
+                        overflow = true;
+                    }
+                    position += offset + 1;
                 }
-                continue;
-            }
-            if self.skipping {
-                continue;
-            }
-            if self.pending.len() < frame::MAX_LINE {
-                self.pending.push(byte);
-            } else {
-                self.pending.clear();
-                self.skipping = true;
-                overflow = true;
+                None => {
+                    if !self.skipping {
+                        if rest.len() <= room {
+                            self.pending.extend_from_slice(rest);
+                        } else {
+                            self.pending.clear();
+                            self.skipping = true;
+                            overflow = true;
+                        }
+                    }
+                    break;
+                }
             }
         }
         (lines, overflow)
@@ -433,10 +460,16 @@ fn relay(pid: libc::pid_t, primary: &Fd, signal: &SignalPipe) -> i32 {
     let mut child: Option<i32> = None;
     let mut teardown: Option<Teardown> = None;
     let mut buffer = [0u8; READ_CHUNK];
-    // Both vectors are fixed-capacity scratch: reuse them every pass instead
-    // of allocating on each poll iteration.
-    let mut fds: Vec<libc::pollfd> = Vec::with_capacity(4);
-    let mut kinds: Vec<u8> = Vec::with_capacity(4);
+    // Reused every pass: the `out` frame buffer keeps its allocation across
+    // chunks instead of a fresh String per read, and the poll entries are a
+    // fixed stack slice (stdin, PTY, signal pipe) rebuilt in place.
+    let mut frame_buffer: Vec<u8> = Vec::with_capacity(READ_CHUNK.div_ceil(3) * 4 + 10);
+    let mut fds = std::array::from_fn(|_| libc::pollfd {
+        fd: -1,
+        events: 0,
+        revents: 0,
+    });
+    let mut kinds = [0u8; 3];
 
     loop {
         if let Some(teardown) = teardown.as_mut() {
@@ -450,7 +483,10 @@ fn relay(pid: libc::pid_t, primary: &Fd, signal: &SignalPipe) -> i32 {
             if pty_open {
                 loop {
                     match read_fd(primary.0, &mut buffer) {
-                        Read::Data(n) => emit(&frame::out_frame(&buffer[..n])),
+                        Read::Data(n) => {
+                            frame::out_frame_into(&mut frame_buffer, &buffer[..n]);
+                            emit_bytes(&frame_buffer);
+                        }
                         Read::Again => break,
                         Read::Eof => break,
                     }
@@ -459,39 +495,41 @@ fn relay(pid: libc::pid_t, primary: &Fd, signal: &SignalPipe) -> i32 {
             break;
         }
 
-        // `poll` needs a real array of `pollfd`; the parallel `kinds` vector
+        // `poll` needs a real array of `pollfd`; the parallel `kinds` slice
         // carries which source each entry belongs to. Casting a vector of
         // tuples would hand poll garbage layout and spin on POLLNVAL.
-        fds.clear();
-        kinds.clear();
+        let mut count = 0;
         if stdin_open && input.len() < INPUT_HIGH {
-            kinds.push(0);
-            fds.push(libc::pollfd {
+            kinds[count] = 0;
+            fds[count] = libc::pollfd {
                 fd: 0,
                 events: libc::POLLIN,
                 revents: 0,
-            });
+            };
+            count += 1;
         }
         if pty_open {
             let mut events = libc::POLLIN;
             if !input.is_empty() {
                 events |= libc::POLLOUT;
             }
-            kinds.push(1);
-            fds.push(libc::pollfd {
+            kinds[count] = 1;
+            fds[count] = libc::pollfd {
                 fd: primary.0,
                 events,
                 revents: 0,
-            });
+            };
+            count += 1;
         }
-        kinds.push(2);
-        fds.push(libc::pollfd {
+        kinds[count] = 2;
+        fds[count] = libc::pollfd {
             fd: signal.read.0,
             events: libc::POLLIN,
             revents: 0,
-        });
+        };
+        count += 1;
 
-        let ready = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, 200) };
+        let ready = unsafe { libc::poll(fds.as_mut_ptr(), count as libc::nfds_t, 200) };
         if ready < 0 {
             let error = io::Error::last_os_error();
             if error.kind() == io::ErrorKind::Interrupted {
@@ -500,7 +538,7 @@ fn relay(pid: libc::pid_t, primary: &Fd, signal: &SignalPipe) -> i32 {
             break;
         }
 
-        for (kind, poll) in kinds.iter().zip(&fds) {
+        for (kind, poll) in kinds[..count].iter().zip(&fds[..count]) {
             let revents = poll.revents;
             if revents == 0 {
                 continue;
@@ -543,7 +581,10 @@ fn relay(pid: libc::pid_t, primary: &Fd, signal: &SignalPipe) -> i32 {
                 1 => {
                     if revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
                         match read_fd(primary.0, &mut buffer) {
-                            Read::Data(n) => emit(&frame::out_frame(&buffer[..n])),
+                            Read::Data(n) => {
+                                frame::out_frame_into(&mut frame_buffer, &buffer[..n]);
+                                emit_bytes(&frame_buffer);
+                            }
                             Read::Again => {}
                             Read::Eof => pty_open = false,
                         }
@@ -642,6 +683,38 @@ mod tests {
         data.extend_from_slice(b"ok\n");
         let (complete, overflow) = lines.push(&data);
         assert!(overflow);
+        assert_eq!(complete, [b"ok".to_vec()]);
+    }
+
+    #[test]
+    fn lines_at_exactly_the_cap_still_decode() {
+        // A line of exactly MAX_LINE bytes fits; one more byte overflows.
+        let mut lines = LineBuffer::new();
+        let mut data = vec![b'x'; frame::MAX_LINE];
+        data.push(b'\n');
+        let (complete, overflow) = lines.push(&data);
+        assert!(!overflow);
+        assert_eq!(complete.len(), 1);
+        assert_eq!(complete[0].len(), frame::MAX_LINE);
+
+        let mut lines = LineBuffer::new();
+        let (complete, overflow) = lines.push(&vec![b'x'; frame::MAX_LINE - 2]);
+        assert!(complete.is_empty() && !overflow);
+        let (complete, overflow) = lines.push(b"ab\n");
+        assert!(!overflow);
+        assert_eq!(complete[0].len(), frame::MAX_LINE);
+
+        let mut lines = LineBuffer::new();
+        let _ = lines.push(&vec![b'x'; frame::MAX_LINE - 2]);
+        let (complete, overflow) = lines.push(b"abc\ntail\n");
+        assert!(overflow);
+        assert_eq!(complete, [b"tail".to_vec()]);
+        // Overflow without a newline keeps skipping into the next chunk.
+        let mut lines = LineBuffer::new();
+        let (complete, overflow) = lines.push(&vec![b'x'; frame::MAX_LINE + 1]);
+        assert!(complete.is_empty() && overflow);
+        let (complete, overflow) = lines.push(b"more\nok\n");
+        assert!(!overflow);
         assert_eq!(complete, [b"ok".to_vec()]);
     }
 

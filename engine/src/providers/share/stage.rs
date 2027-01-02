@@ -1,6 +1,7 @@
 use super::{shares_root, validate_source};
 use anyhow::{bail, ensure, Context, Result};
 use std::{
+    collections::HashMap,
     fs::{self, File, OpenOptions},
     io::{Read, Write},
     os::unix::{
@@ -126,12 +127,64 @@ fn digest_file(from: &Path, digest: &mut Digest, buffer: &mut Vec<u8>) -> Result
 /// target. Its target is canonicalized and must stay under the chosen source
 /// tree; otherwise the guest could read an unrelated host file through the
 /// read-only 9p export.
+/// Prove one link stays inside `root`, canonicalizing its target. Many
+/// links in a tree (a `node_modules` full of them) can name the same
+/// target, and `canonicalize` re-walks every path component, so results
+/// — including failures — are memoized per walk by the unresolved target
+/// path. The escape and dangling refusals are exactly as before.
+fn check_link(
+    path: &Path,
+    from: &Path,
+    target: &Path,
+    root: &Path,
+    links: &mut HashMap<PathBuf, Option<PathBuf>>,
+) -> Result<()> {
+    let resolved = if target.is_absolute() {
+        target.to_path_buf()
+    } else {
+        path.parent().unwrap_or(from).join(target)
+    };
+    // A cached hit is checked in place so a tree full of links to one
+    // target does not clone (and allocate) the path per link.
+    if let Some(cached) = links.get(&resolved) {
+        return match cached {
+            Some(canonical) => {
+                ensure!(
+                    canonical.starts_with(root),
+                    "Shared folder contains a link that escapes it: {}",
+                    path.display()
+                );
+                Ok(())
+            }
+            None => bail!("Shared folder contains a dangling link: {}", path.display()),
+        };
+    }
+    // Checked before inserting (no clone): a refusal aborts the whole walk
+    // and drops this per-walk cache, so whether the entry was stored first
+    // is unobservable.
+    let canonical = fs::canonicalize(&resolved).ok();
+    match &canonical {
+        Some(canonical) => {
+            ensure!(
+                canonical.starts_with(root),
+                "Shared folder contains a link that escapes it: {}",
+                path.display()
+            );
+        }
+        None => bail!("Shared folder contains a dangling link: {}", path.display()),
+    }
+    links.insert(resolved, canonical);
+    Ok(())
+}
+
 fn copy_tree(
     from: &Path,
     to: &Path,
     root: &Path,
     relative: &Path,
     digest: &mut Digest,
+    buffer: &mut Vec<u8>,
+    links: &mut HashMap<PathBuf, Option<PathBuf>>,
 ) -> Result<()> {
     let mut entries = fs::read_dir(from)
         .with_context(|| format!("Could not read {}", from.display()))?
@@ -139,30 +192,17 @@ fn copy_tree(
         .with_context(|| format!("Could not read {}", from.display()))?;
     // read_dir order is arbitrary; a stable id needs a stable order.
     entries.sort_by_key(|entry| entry.file_name());
-    // Shared across every file in this tree; filled on the first one.
-    let mut buffer: Vec<u8> = Vec::new();
     for entry in entries {
         let name = entry.file_name();
         let path = entry.path();
         let dest = to.join(&name);
         let rel = relative.join(&name);
-        let metadata = fs::symlink_metadata(&path)?;
-        let kind = metadata.file_type();
+        // The dirent already names the kind on Unix; only files need a
+        // stat (for the length below), not every directory and link.
+        let kind = entry.file_type()?;
         if kind.is_symlink() {
             let target = fs::read_link(&path)?;
-            let resolved = if target.is_absolute() {
-                target.clone()
-            } else {
-                path.parent().unwrap_or(from).join(&target)
-            };
-            let resolved = fs::canonicalize(&resolved).with_context(|| {
-                format!("Shared folder contains a dangling link: {}", path.display())
-            })?;
-            ensure!(
-                resolved.starts_with(root),
-                "Shared folder contains a link that escapes it: {}",
-                path.display()
-            );
+            check_link(&path, from, &target, root, links)?;
             tag(digest, b'l', &rel);
             digest.write(target.as_os_str().as_bytes());
             digest.write(&[0]);
@@ -172,11 +212,11 @@ fn copy_tree(
             tag(digest, b'd', &rel);
             fs::create_dir(&dest)?;
             set_mode(&dest, 0o700)?;
-            copy_tree(&path, &dest, root, &rel, digest)?;
+            copy_tree(&path, &dest, root, &rel, digest, buffer, links)?;
         } else if kind.is_file() {
             tag(digest, b'f', &rel);
-            digest.write(&metadata.len().to_le_bytes());
-            copy_file(&path, &dest, digest, &mut buffer)?;
+            digest.write(&entry.metadata()?.len().to_le_bytes());
+            copy_file(&path, &dest, digest, buffer)?;
         } else {
             bail!("Unsupported file type in shared folder: {}", path.display());
         }
@@ -195,6 +235,7 @@ fn digest_tree(
     relative: &Path,
     digest: &mut Digest,
     buffer: &mut Vec<u8>,
+    links: &mut HashMap<PathBuf, Option<PathBuf>>,
 ) -> Result<()> {
     let mut entries = fs::read_dir(from)
         .with_context(|| format!("Could not read {}", from.display()))?
@@ -205,32 +246,20 @@ fn digest_tree(
         let name = entry.file_name();
         let path = entry.path();
         let rel = relative.join(&name);
-        let metadata = fs::symlink_metadata(&path)?;
-        let kind = metadata.file_type();
+        // As in `copy_tree`: the dirent kind is free, stat only files.
+        let kind = entry.file_type()?;
         if kind.is_symlink() {
             let target = fs::read_link(&path)?;
-            let resolved = if target.is_absolute() {
-                target.clone()
-            } else {
-                path.parent().unwrap_or(from).join(&target)
-            };
-            let resolved = fs::canonicalize(&resolved).with_context(|| {
-                format!("Shared folder contains a dangling link: {}", path.display())
-            })?;
-            ensure!(
-                resolved.starts_with(root),
-                "Shared folder contains a link that escapes it: {}",
-                path.display()
-            );
+            check_link(&path, from, &target, root, links)?;
             tag(digest, b'l', &rel);
             digest.write(target.as_os_str().as_bytes());
             digest.write(&[0]);
         } else if kind.is_dir() {
             tag(digest, b'd', &rel);
-            digest_tree(&path, root, &rel, digest, buffer)?;
+            digest_tree(&path, root, &rel, digest, buffer, links)?;
         } else if kind.is_file() {
             tag(digest, b'f', &rel);
-            digest.write(&metadata.len().to_le_bytes());
+            digest.write(&entry.metadata()?.len().to_le_bytes());
             digest_file(&path, digest, buffer)?;
         } else {
             bail!("Unsupported file type in shared folder: {}", path.display());
@@ -264,6 +293,7 @@ fn source_digest(canonical: &Path) -> Result<u64> {
             Path::new(""),
             &mut digest,
             &mut buffer,
+            &mut HashMap::new(),
         )?;
     } else {
         let mut buffer = Vec::new();
@@ -345,7 +375,15 @@ pub(super) fn stage_into(canonical: &Path, root: &Path, temp: &Path) -> Result<P
     let is_dir = canonical.is_dir();
     let mut digest = root_digest(canonical, is_dir);
     if is_dir {
-        copy_tree(canonical, temp, canonical, Path::new(""), &mut digest)?;
+        copy_tree(
+            canonical,
+            temp,
+            canonical,
+            Path::new(""),
+            &mut digest,
+            &mut Vec::new(),
+            &mut HashMap::new(),
+        )?;
     } else {
         copy_file(canonical, &temp.join("file"), &mut digest, &mut Vec::new())?;
     }

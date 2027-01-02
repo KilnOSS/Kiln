@@ -3,15 +3,16 @@ import AppKit
 
 /// Dev Containers sheet: pick a workspace folder, preview the engine's plan
 /// (`devcontainer config`, no runtime calls), then optionally start it
-/// (`devcontainer up`). The provider is explicit — Apple Container by
+/// (`devcontainer up`) or stop and remove it (`devcontainer down`; volumes
+/// and images are kept). The provider is explicit — Apple Container by
 /// default, the Kiln Docker VM only when chosen here — and is never silently
 /// swapped for the other runtime. Mirrors the Compose sheet's in-sheet
 /// progress, error banner and bounded output, and keeps warnings in their
 /// own section instead of burying them in the output text.
 struct DevContainersSheet: View {
-    /// Called after a successful `up`, and after a `postCreateCommand`
-    /// failure that leaves the container running, so the workspace can
-    /// refresh the right provider's inventory.
+    /// Called after a successful `up` or `down`, and after a
+    /// `postCreateCommand` failure that leaves the container running, so
+    /// the workspace can refresh the right provider's inventory.
     let onUpFinished: (Runtime) -> Void
 
     @Environment(\.dismiss) private var dismiss
@@ -25,9 +26,58 @@ struct DevContainersSheet: View {
     @State private var error: String?
     @State private var busyAction: String?
     @State private var createdContainer: String?
+    @State private var downedContainer: String?
+    @State private var confirmDown = false
+    /// Snapshot taken when the Down confirmation is requested, so the
+    /// dialog names — and `down()` acts on — exactly the
+    /// folder/container/provider captured there, even if the underlying
+    /// state were to change underneath it.
+    @State private var pendingDownFolder: String?
+    @State private var pendingDownContainer: String?
+    @State private var pendingDownProvider: Runtime = .apple
 
     private var busy: Bool { busyAction != nil }
     private var canAct: Bool { !folder.isEmpty && selectionError == nil && !busy }
+    /// Down needs a previewed plan for the current folder/provider: the
+    /// sheet alone cannot name the container otherwise, and the destructive
+    /// confirmation must name it (and its provider) before acting. The
+    /// engine still derives the name from the folder and reports
+    /// already-down when nothing is running, so a previewed-then-downed
+    /// workspace stays idempotent.
+    private var canDown: Bool { canAct && planContainerName != nil }
+
+    /// The container named by the current plan, if any — the same
+    /// `container`-then-`key` derivation the plan section displays.
+    private var planContainerName: String? {
+        [plan?.devcontainerContainer, plan?.key]
+            .compactMap { $0 }
+            .first { !$0.isEmpty }
+    }
+
+    private var progressText: String {
+        switch busyAction {
+        case "up": "Starting the Dev Container…"
+        case "down": "Stopping and removing the Dev Container…"
+        default: "Reading the devcontainer plan…"
+        }
+    }
+
+    private var progressAccessibilityLabel: String {
+        switch busyAction {
+        case "up": "Starting Dev Container in progress"
+        case "down": "Stopping and removing Dev Container in progress"
+        default: "Reading Dev Container plan in progress"
+        }
+    }
+
+    private var downConfirmationMessage: String {
+        let container = pendingDownContainer ?? "this workspace's Kiln devcontainer"
+        var message = "This stops and removes \(container) on \(pendingDownProvider.title). Volumes and images are kept."
+        if pendingDownProvider == .docker {
+            message += " The Docker VM must be running; Kiln will not start it here. Any Docker port forwards for this container are rolled back."
+        }
+        return message
+    }
 
     /// The Docker staged-bind caveat is an engine output line today, not a
     /// structured warning, so the sheet also states it plainly whenever a
@@ -48,7 +98,7 @@ struct DevContainersSheet: View {
                         .accessibilityHidden(true)
                     VStack(alignment: .leading, spacing: 2) {
                         Text("Dev Container").font(.title2.bold())
-                        Text("Preview or start a workspace from its devcontainer.json. Apple Container is the default; Kiln never falls back to the other runtime.")
+                        Text("Preview, start, or stop and remove a workspace from its devcontainer.json. Apple Container is the default; Kiln never falls back to the other runtime.")
                             .font(.callout).foregroundStyle(.secondary)
                             .fixedSize(horizontal: false, vertical: true)
                     }
@@ -96,14 +146,14 @@ struct DevContainersSheet: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
 
-            if let busyAction {
+            if busyAction != nil {
                 Section("Progress") {
                     HStack(spacing: 8) {
                         ProgressView().controlSize(.small)
-                        Text(busyAction == "up" ? "Starting the Dev Container…" : "Reading the devcontainer plan…")
+                        Text(progressText)
                     }
                     .accessibilityElement(children: .combine)
-                    .accessibilityLabel(busyAction == "up" ? "Starting Dev Container in progress" : "Reading Dev Container plan in progress")
+                    .accessibilityLabel(progressAccessibilityLabel)
                 }
             }
 
@@ -116,9 +166,21 @@ struct DevContainersSheet: View {
                     .foregroundStyle(.green)
                     .fixedSize(horizontal: false, vertical: true)
                     .accessibilityLabel("Dev Container created. \(createdContainer) is running detached on \(provider.title).")
-                    Text("Starting is additive: Kiln does not delete this container. There is no devcontainer down action — stop or remove it from the Containers list when you are done.")
+                    Text("Starting is additive: Kiln does not delete this container. Use Down… below to stop and remove it (volumes and images are kept), or stop or remove it from the Containers list.")
                         .font(.caption).foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+
+            if let downedContainer {
+                Section("Removed") {
+                    Label(
+                        "\(downedContainer) is down on \(provider.title) — stopped and removed, or already down. Volumes and images were kept.",
+                        systemImage: "checkmark.circle.fill"
+                    )
+                    .foregroundStyle(.green)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityLabel("Dev Container down. \(downedContainer) is down on \(provider.title), stopped and removed or already down. Volumes and images were kept.")
                 }
             }
 
@@ -176,16 +238,50 @@ struct DevContainersSheet: View {
         .frame(minWidth: 540, idealWidth: 620, maxWidth: 720, minHeight: 400, idealHeight: 500, maxHeight: 620)
         .onChange(of: provider) {
             // A plan previewed for one provider must not be presented — or
-            // started — as the other runtime's plan.
-            plan = nil
-            createdContainer = nil
-            error = nil
+            // started — as the other runtime's plan, and its output,
+            // created/removed state and pending Down confirmation are
+            // just as stale.
+            invalidateStaleState()
         }
         .onChange(of: folder) {
-            plan = nil
-            output = nil
-            createdContainer = nil
+            invalidateStaleState()
         }
+        .confirmationDialog(
+            "Down the Dev Container?",
+            isPresented: $confirmDown,
+            titleVisibility: .visible
+        ) {
+            Button("Down", role: .destructive) { down() }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text(downConfirmationMessage)
+        }
+    }
+
+    /// Drop everything derived from the previous folder/provider — plan,
+    /// output, created/removed banners, error and any pending Down
+    /// confirmation — so stale state is never presented (or acted on) as
+    /// the new selection's. `selectionError` is owned by `chooseFolder()`
+    /// and deliberately left alone here.
+    private func invalidateStaleState() {
+        plan = nil
+        output = nil
+        createdContainer = nil
+        downedContainer = nil
+        error = nil
+        confirmDown = false
+        pendingDownFolder = nil
+        pendingDownContainer = nil
+        pendingDownProvider = provider
+    }
+
+    /// Whether an async reply captured for `target`/`selectedProvider` is
+    /// still describing what the sheet shows. The picker and folder button
+    /// are disabled while an action runs, so this is a belt-and-braces
+    /// guard: a reply that lands after the selection moved must not
+    /// repopulate the new selection's plan/output/banners.
+    private func isCurrent(_ target: String, _ selectedProvider: Runtime) -> Bool {
+        folder == target && provider == selectedProvider
     }
 
     @ViewBuilder
@@ -215,6 +311,12 @@ struct DevContainersSheet: View {
             }
             if let count = plan.devcontainerPostCreateCommandCount, count > 0 {
                 planRow("postCreateCommand", "\(count) step\(count == 1 ? "" : "s")")
+            }
+            if let features = plan.devcontainerFeatures, !features.isEmpty {
+                planRowLabel("Features")
+                ForEach(Array(features.enumerated()), id: \.offset) { _, feature in
+                    planRow(feature.id.isEmpty ? "—" : feature.id, featureDetailsText(feature))
+                }
             }
             if let ports = plan.devcontainerPorts, !ports.isEmpty {
                 planRowLabel("Ports (loopback only)")
@@ -248,6 +350,25 @@ struct DevContainersSheet: View {
 
     private func planRowLabel(_ label: String) -> some View {
         Text(label).font(.callout.weight(.semibold))
+    }
+
+    private func featureDetailsText(_ feature: DevContainerFeature) -> String {
+        // `local` is nil only from an older engine; say nothing then rather
+        // than guessing local vs. OCI.
+        var parts: [String] = []
+        if let local = feature.local {
+            parts.append(local ? "Local" : "OCI")
+        }
+        if let options = feature.options, !options.isEmpty {
+            // Sorted keys: dictionary order is not a display order.
+            let details = options.keys.sorted()
+                .map { "\($0)=\(options[$0] ?? "")" }
+                .joined(separator: ", ")
+            parts.append("\(options.count) option\(options.count == 1 ? "" : "s"): \(details)")
+        } else {
+            parts.append("No options")
+        }
+        return parts.joined(separator: " · ")
     }
 
     private func portText(_ port: DevContainerPort) -> String {
@@ -308,12 +429,24 @@ struct DevContainersSheet: View {
                     !canAct
                         ? "Choose a valid Dev Container folder first"
                         : "Builds or pulls the image, starts the container detached and runs postCreateCommand")
+            Button("Down…", role: .destructive) { requestDown() }
+                .disabled(!canDown)
+                .accessibilityLabel("Down Dev Container")
+                .accessibilityHint(
+                    busy
+                        ? "Wait for the current action to finish"
+                        : folder.isEmpty || selectionError != nil
+                            ? "Choose a valid Dev Container folder first"
+                            : plan == nil
+                                ? "Preview the plan first so the container to remove is named"
+                                : "Stops and removes this workspace's Dev Container; volumes and images are kept")
         }
     }
 
     // MARK: - Actions
 
     private func chooseFolder() {
+        guard !busy else { return }
         let panel = NSOpenPanel()
         panel.title = "Choose Dev Container Folder"
         panel.prompt = "Choose"
@@ -323,7 +456,11 @@ struct DevContainersSheet: View {
         guard panel.runModal() == .OK, let url = panel.url else { return }
         folder = url.path(percentEncoded: false)
         selectionError = Self.selectionError(forFolder: folder)
-        error = nil
+        // Covers re-choosing the same folder, where `onChange(of: folder)`
+        // does not fire; a changed folder gets the same clearing from that
+        // handler, which is idempotent. `selectionError` is set above and
+        // deliberately not touched by `invalidateStaleState()`.
+        invalidateStaleState()
     }
 
     /// Local mirror of the engine's discovery: exactly one of
@@ -357,7 +494,9 @@ struct DevContainersSheet: View {
         let selectedProvider = provider
         busyAction = "config"
         error = nil
+        output = nil
         createdContainer = nil
+        downedContainer = nil
         Task {
             let reply = await Reply.request(
                 provider: "devcontainer",
@@ -365,6 +504,7 @@ struct DevContainersSheet: View {
                 timeout: Reply.listingTimeout
             )
             busyAction = nil
+            guard isCurrent(target, selectedProvider) else { return }
             if let failure = reply.error {
                 error = failure
                 AccessibilityNotification.Announcement(
@@ -384,7 +524,9 @@ struct DevContainersSheet: View {
         let selectedProvider = provider
         busyAction = "up"
         error = nil
+        output = nil
         createdContainer = nil
+        downedContainer = nil
         Task {
             let reply = await Reply.request(
                 provider: "devcontainer",
@@ -392,27 +534,95 @@ struct DevContainersSheet: View {
                 timeout: Reply.actionTimeout
             )
             busyAction = nil
+            let current = isCurrent(target, selectedProvider)
             if let failure = reply.error {
-                error = failure
+                if current {
+                    error = failure
+                    AccessibilityNotification.Announcement(
+                        "Dev Container up failed. " + String(failure.suffix(200))
+                    ).post()
+                }
                 // A postCreateCommand failure leaves the container running;
-                // refresh so it appears in the Containers list.
+                // refresh so it appears in the Containers list — even if
+                // the sheet has since moved on to another selection.
                 if failure.contains("left running") {
                     onUpFinished(selectedProvider)
                 }
-                AccessibilityNotification.Announcement(
-                    "Dev Container up failed. " + String(failure.suffix(200))
-                ).post()
                 return
             }
-            plan = reply.items?.first
-            output = reply.output ?? ""
-            let name = plan?.devcontainerContainer ?? plan?.key
-            createdContainer = (name?.isEmpty == false) ? name : nil
+            if current {
+                plan = reply.items?.first
+                output = reply.output ?? ""
+                let name = plan?.devcontainerContainer ?? plan?.key
+                createdContainer = (name?.isEmpty == false) ? name : nil
+                AccessibilityNotification.Announcement(
+                    createdContainer.map { "Dev Container \($0) created on \(selectedProvider.title)" }
+                        ?? "Dev Container created on \(selectedProvider.title)"
+                ).post()
+            }
             onUpFinished(selectedProvider)
-            AccessibilityNotification.Announcement(
-                createdContainer.map { "Dev Container \($0) created on \(selectedProvider.title)" }
-                    ?? "Dev Container created on \(selectedProvider.title)"
-            ).post()
+        }
+    }
+
+    private func requestDown() {
+        guard canDown, !confirmDown, let name = planContainerName, !name.isEmpty else { return }
+        pendingDownFolder = folder
+        pendingDownContainer = name
+        pendingDownProvider = provider
+        confirmDown = true
+    }
+
+    private func down() {
+        // `canDown` includes `!busy`, so a second tap (footer or dialog)
+        // cannot start a duplicate down while one is already running; the
+        // snapshot checks additionally refuse to act if the selection the
+        // confirmation named has been invalidated underneath it.
+        guard canDown,
+              let target = pendingDownFolder, target == folder,
+              let pendingName = pendingDownContainer, !pendingName.isEmpty,
+              pendingDownProvider == provider
+        else { return }
+        let selectedProvider = pendingDownProvider
+        busyAction = "down"
+        error = nil
+        output = nil
+        // A previous down's banner is stale once a new one starts; the
+        // created banner stays until success, since a failed down
+        // leaves that container running.
+        downedContainer = nil
+        Task {
+            let reply = await Reply.request(
+                provider: "devcontainer",
+                ["down", target, selectedProvider.rawValue],
+                timeout: Reply.actionTimeout
+            )
+            busyAction = nil
+            let current = isCurrent(target, selectedProvider)
+            if let failure = reply.error {
+                if current {
+                    error = failure
+                    AccessibilityNotification.Announcement(
+                        "Dev Container down failed. " + String(failure.suffix(200))
+                    ).post()
+                }
+                return
+            }
+            if current {
+                if let item = reply.items?.first {
+                    plan = item
+                }
+                output = reply.output ?? ""
+                let name = plan?.devcontainerContainer ?? plan?.key
+                downedContainer = (name?.isEmpty == false) ? name : pendingName
+                createdContainer = nil
+                AccessibilityNotification.Announcement(
+                    downedContainer.map { "Dev Container \($0) is down on \(selectedProvider.title)" }
+                        ?? "Dev Container is down on \(selectedProvider.title)"
+                ).post()
+            }
+            // The container on `selectedProvider` changed even if the
+            // sheet has since moved on; refresh that provider regardless.
+            onUpFinished(selectedProvider)
         }
     }
 }

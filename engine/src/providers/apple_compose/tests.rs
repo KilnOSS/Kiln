@@ -51,16 +51,14 @@ fn listed_states_reads_one_listing() {
       {"configuration":{"id":"db"},"status":{"state":"exited"}},
       {"id":"broken"}
     ]"#;
+    let value: Value = serde_json::from_str(raw).unwrap();
     assert_eq!(
-        listed_states(raw),
-        Some(vec![
-            ("api".to_owned(), "running".to_owned()),
-            ("db".to_owned(), "exited".to_owned())
-        ])
+        listed_states(&value),
+        Some(BTreeMap::from([("api", "running"), ("db", "exited")]))
     );
     // Not an array: the caller falls back to inspect.
-    assert_eq!(listed_states("{}"), None);
-    assert_eq!(listed_states("not json"), None);
+    let object: Value = serde_json::from_str("{}").unwrap();
+    assert_eq!(listed_states(&object), None);
 }
 
 #[test]

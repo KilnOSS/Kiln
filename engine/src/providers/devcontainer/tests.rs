@@ -3,10 +3,13 @@ use super::{
         container_name_for, discover_config, parse_config_text, strip_jsonc, substitute,
         validate_container_path, Discovered,
     },
-    fields::{parse_forward_ports, parse_lifecycle, validate_run_args, MountSource},
+    fields::{parse_features, parse_forward_ports, parse_lifecycle, validate_run_args, FeatureId, MountSource},
     plan::{build_plan, Plan},
     run, run_for,
-    runtime::{record_docker_container_id, register_docker_ports, rollback_docker_ports},
+    runtime::{
+        down_stop_args, feature_metadata_env, parse_oci_ref, record_docker_container_id,
+        register_docker_ports, rollback_docker_ports,
+    },
     Provider, MAX_CONFIG_BYTES,
 };
 use crate::providers::{forward, share};
@@ -165,10 +168,17 @@ fn image_fixture_parses_the_supported_subset() {
         ]]
     );
     // Ignored-but-reported fields surface as warnings, never silently.
+    // Features are supported now: parsed, not warned about as ignored.
     let joined = config.warnings.join("\n");
     assert!(joined.contains("customizations"), "{joined}");
-    assert!(joined.contains("features"), "{joined}");
+    assert!(!joined.contains("features were ignored"), "{joined}");
     assert!(joined.contains("postStartCommand"), "{joined}");
+    assert_eq!(config.features.len(), 1);
+    assert_eq!(
+        config.features[0].id.label(),
+        "ghcr.io/devcontainers/features/node:1"
+    );
+    assert!(config.features[0].options.is_empty());
     // The exact duplicate of the workspace mount is kept at parse time
     // and deduplicated in the plan (checked below).
     assert_eq!(config.mounts.len(), 3);
@@ -604,11 +614,13 @@ fn apple_run_argv_publishes_loopback_and_mounts_the_workspace() {
     assert!(text.contains(",target=/extra,readonly"), "{text}");
     assert!(text.contains("--env EDITOR=vim"), "{text}");
     assert!(text.contains("--label team=app"), "{text}");
-    // Image, then the keep-alive command, are the tail.
+    // A featured image is built locally from the base, so the run tail
+    // is the generated features tag, then the keep-alive command.
     assert_eq!(
         &argv[argv.len() - 3..],
-        ["mcr.example.com/dev/node:20", "sleep", "infinity"]
+        [plan.features_tag().as_str(), "sleep", "infinity"]
     );
+    assert_ne!(plan.features_tag(), "mcr.example.com/dev/node:20");
     // postCreate runs through exec with the container id as one element.
     assert_eq!(
         plan.exec_args(&plan.post_create[0]),
@@ -670,6 +682,12 @@ fn config_action_is_pure_and_names_the_provider() {
         assert_eq!(reply["items"][0]["containerPort"], Value::Null);
         assert_eq!(reply["items"][0]["ports"][1]["hostPort"], 18080);
         assert_eq!(reply["items"][0]["postCreateCommands"], 1);
+        assert_eq!(
+            reply["items"][0]["features"][0]["id"],
+            "ghcr.io/devcontainers/features/node:1"
+        );
+        assert_eq!(reply["items"][0]["features"][0]["local"], false);
+        assert_eq!(reply["items"][0]["built"], true);
         let output = reply["output"].as_str().unwrap();
         assert!(
             output.contains(&format!("provider: {expected}")),
@@ -696,6 +714,11 @@ fn dispatch_validates_before_any_runtime_call() {
     assert!(run_for(false, "devcontainer-up", &args(&[])).is_err());
     assert!(run_for(false, "devcontainer-up", &args(&["/tmp", "extra"])).is_err());
     assert!(run_for(true, "bogus", &args(&["/tmp"])).is_err());
+    assert!(run("down", &args(&[])).is_err());
+    assert!(run("down", &args(&["/tmp", "podman"])).is_err());
+    assert!(run("down", &args(&["/definitely/missing/proj"])).is_err());
+    assert!(run_for(false, "devcontainer-down", &args(&[])).is_err());
+    assert!(run_for(true, "devcontainer-down", &args(&["/tmp", "docker"])).is_err());
 }
 
 #[test]
@@ -718,4 +741,192 @@ fn forward_ledger_helpers_roll_back_without_a_vm() {
     record_docker_container_id(&plan, &root, "abc123\n").unwrap();
     assert!(forward::load(&root).is_empty());
     let _ = fs::remove_dir_all(&home);
+}
+
+#[test]
+fn feature_forms_parse_and_disable() {
+    let workspace = Path::new("/tmp/proj");
+    let config_dir = Path::new("/tmp/proj/.devcontainer");
+    let value = serde_json::json!({
+        "ghcr.io/devcontainers/features/node:1": {"version": "20", "extra": true},
+        "ghcr.io/devcontainers/features/git:1": true,
+        "ghcr.io/devcontainers/features/none:1": false,
+        "./local-feat": "latest",
+        "${localWorkspaceFolder}/abs-feat": {},
+    });
+    let features = parse_features(Some(&value), workspace, config_dir).unwrap();
+    // `false` drops the entry; the string form means `version`.
+    assert_eq!(features.len(), 4);
+    let node = features
+        .iter()
+        .find(|f| f.id.label().contains("node"))
+        .unwrap();
+    assert!(matches!(node.id, FeatureId::Oci(_)));
+    assert_eq!(
+        node.options,
+        [
+            ("version".to_owned(), "20".to_owned()),
+            ("extra".to_owned(), "true".to_owned()),
+        ]
+    );
+    let local = features
+        .iter()
+        .find(|f| matches!(f.id, FeatureId::Local(_)))
+        .unwrap();
+    assert_eq!(
+        local.id.label(),
+        "/tmp/proj/.devcontainer/local-feat"
+    );
+    assert_eq!(local.options, [("version".to_owned(), "latest".to_owned())]);
+
+    for bad in [
+        serde_json::json!(["ghcr.io/devcontainers/features/node:1"]),
+        serde_json::json!({"bareword": {}}),
+        serde_json::json!({"ghcr.io/devcontainers/features/node:1": {"v": {"nested": 1}}}),
+        serde_json::json!({"ghcr.io/devcontainers/features/node:1": 3}),
+        serde_json::json!({"has space/x": {}}),
+        serde_json::json!({"-leading/x": {}}),
+    ] {
+        assert!(
+            parse_features(Some(&bad), workspace, config_dir).is_err(),
+            "{bad}"
+        );
+    }
+    assert!(parse_features(None, workspace, config_dir).unwrap().is_empty());
+    assert!(parse_features(Some(&Value::Null), workspace, config_dir)
+        .unwrap()
+        .is_empty());
+}
+
+#[test]
+fn local_feature_resolution_requires_install_sh() {
+    let home = temp_home("local-feature");
+    let (home, project, discovered) = fixture(&home);
+    fs::create_dir_all(project.join(".devcontainer/myfeat")).unwrap();
+    fs::write(project.join(".devcontainer/myfeat/install.sh"), "#!/bin/sh\n").unwrap();
+    let text = r#"{"image": "alpine", "features": {"./myfeat": {}}}"#;
+    let plan = plan_for(text, Provider::Apple, &home, &discovered).unwrap();
+    assert_eq!(plan.features.len(), 1);
+    assert!(matches!(&plan.features[0].id, FeatureId::Local(p) if p.ends_with("myfeat")));
+    // Missing folder and missing install.sh are plan errors, not skips.
+    let missing = r#"{"image": "alpine", "features": {"./nope": {}}}"#;
+    assert!(plan_for(missing, Provider::Apple, &home, &discovered).is_err());
+    fs::create_dir_all(project.join(".devcontainer/emptyfeat")).unwrap();
+    let empty = r#"{"image": "alpine", "features": {"./emptyfeat": {}}}"#;
+    let error = plan_for(empty, Provider::Apple, &home, &discovered).unwrap_err();
+    assert!(format!("{error:#}").contains("install.sh"), "{error:#}");
+    let _ = fs::remove_dir_all(&home);
+}
+
+#[test]
+fn features_dockerfile_layers_install_scripts_on_the_base() {
+    let home = temp_home("features-dockerfile");
+    let (_, _, discovered) = fixture(&home);
+    let text = r#"{"image": "alpine:3.22", "remoteUser": "dev user", "features": {
+        "ghcr.io/devcontainers/features/node:1": {"version": "20 lts", "cmd": "echo 'x'"},
+        "./mine": true
+    }}"#;
+    // `./mine` is local and would need a real folder at plan time, so
+    // exercise the two-feature Dockerfile via the remote fixture plan
+    // plus a metadata env entry instead.
+    let remote_only = r#"{"image": "alpine:3.22", "remoteUser": "vscode", "features": {
+        "ghcr.io/devcontainers/features/node:1": {"version": "20 lts", "cmd": "echo 'x'"}
+    }}"#;
+    let plan = plan_for(remote_only, Provider::Apple, &home, &discovered).unwrap();
+    let _ = text;
+    let dockerfile = plan.features_dockerfile(
+        "alpine:3.22",
+        &[
+            ("PATH".to_owned(), "/opt/node/bin:${PATH}".to_owned()),
+            ("NVM_DIR".to_owned(), "/usr/local/share/nvm".to_owned()),
+        ],
+    );
+    assert!(dockerfile.starts_with("# Generated by Kiln"), "{dockerfile}");
+    assert!(dockerfile.contains("FROM alpine:3.22\nUSER root\n"), "{dockerfile}");
+    assert!(dockerfile.contains("COPY features/0 /tmp/kiln-devcontainer-features/0\n"), "{dockerfile}");
+    // Option values are shell-quoted as single words, names upper-cased.
+    assert!(dockerfile.contains("VERSION='20 lts'"), "{dockerfile}");
+    assert!(dockerfile.contains("CMD='echo '\\''x'\\'''"), "{dockerfile}");
+    assert!(dockerfile.contains("_REMOTE_USER='vscode'"), "{dockerfile}");
+    assert!(dockerfile.contains("_CONTAINER_USER='vscode'"), "{dockerfile}");
+    assert!(dockerfile.contains("./install.sh && rm -rf /tmp/kiln-devcontainer-features/0"), "{dockerfile}");
+    assert!(dockerfile.contains("ENV PATH=\"/opt/node/bin:${PATH}\"\n"), "{dockerfile}");
+    assert!(dockerfile.contains("ENV NVM_DIR=\"/usr/local/share/nvm\"\n"), "{dockerfile}");
+    // The featured tag replaces the pulled base reference.
+    assert_eq!(plan.image_ref(), plan.features_tag());
+    assert_ne!(plan.image_ref(), "alpine:3.22");
+    assert!(plan.reply(&[])["items"][0]["built"].as_bool().unwrap());
+    let _ = fs::remove_dir_all(&home);
+}
+
+#[test]
+fn oci_feature_refs_split_registry_repo_and_tag() {
+    assert_eq!(
+        parse_oci_ref("ghcr.io/devcontainers/features/node:1").unwrap(),
+        (
+            "ghcr.io".to_owned(),
+            "devcontainers/features/node".to_owned(),
+            "1".to_owned()
+        )
+    );
+    assert_eq!(
+        parse_oci_ref("node").unwrap(),
+        (
+            "registry-1.docker.io".to_owned(),
+            "library/node".to_owned(),
+            "latest".to_owned()
+        )
+    );
+    assert_eq!(
+        parse_oci_ref("owner/repo").unwrap(),
+        (
+            "registry-1.docker.io".to_owned(),
+            "owner/repo".to_owned(),
+            "latest".to_owned()
+        )
+    );
+    assert_eq!(
+        parse_oci_ref("localhost:5000/x/y:2").unwrap(),
+        (
+            "localhost:5000".to_owned(),
+            "x/y".to_owned(),
+            "2".to_owned()
+        )
+    );
+    let digest = format!("ghcr.io/a/b@sha256:{}", "a".repeat(64));
+    let (_, repo, token) = parse_oci_ref(&digest).unwrap();
+    assert_eq!(repo, "a/b");
+    assert!(token.starts_with("sha256:aaa"));
+    assert!(parse_oci_ref("ghcr.io/a/b@sha256:not-hex").is_err());
+    assert!(parse_oci_ref("ghcr.io/").is_err());
+}
+
+#[test]
+fn feature_metadata_container_env_is_extracted() {
+    let metadata = serde_json::json!({
+        "id": "node",
+        "containerEnv": {"PATH": "/opt/bin:${PATH}", "COUNT": 2, "ON": true}
+    })
+    .to_string();
+    let manifest = serde_json::json!({
+        "annotations": {"dev.containers.metadata": metadata}
+    });
+    assert_eq!(
+        feature_metadata_env(&manifest).unwrap(),
+        [
+            ("PATH".to_owned(), "/opt/bin:${PATH}".to_owned()),
+            ("COUNT".to_owned(), "2".to_owned()),
+            ("ON".to_owned(), "true".to_owned()),
+        ]
+    );
+    assert!(feature_metadata_env(&serde_json::json!({}))
+        .unwrap()
+        .is_empty());
+    let bad = serde_json::json!({"annotations": {"dev.containers.metadata": "{\"containerEnv\":{\"1BAD\":\"x\"}}"}});
+    assert!(feature_metadata_env(&bad).is_err());
+}
+
+#[test]
+fn down_stop_argv_is_provider_independent() {
+    assert_eq!(down_stop_args("kiln-dev-app-abc123"), ["stop", "kiln-dev-app-abc123"]);
 }

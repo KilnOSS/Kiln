@@ -8,6 +8,12 @@ private final class ProcessGate: @unchecked Sendable {
     private var stopReading: (@Sendable () -> Void)?
     private var escalation: Task<Void, Never>?
 
+    var isCancelled: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return cancelled
+    }
+
     func register(_ process: Process) {
         lock.lock()
         self.process = process
@@ -199,14 +205,22 @@ struct Reply: Decodable, Sendable {
     /// response; this keeps a malformed or future response from pinning an
     /// unbounded string in the cache and the UI.
     static let outputLimit = 512 * 1024
+    /// Upper bound on one raw engine reply. The engine caps command output
+    /// at 512 KiB and listings at 5,000 rows projected from that output, so
+    /// a well-formed reply stays far below this; the bound only stops a
+    /// malformed or future response from accumulating unbounded pipe data
+    /// in memory before it is decoded.
+    static let responseLimit = 4 * 1024 * 1024
 
     enum CodingKeys: String, CodingKey { case items, output, error, capabilities }
 
     init(items: [Item]? = nil, output: String? = nil, error: String? = nil,
          capabilities: RuntimeCapabilities? = nil) {
         self.items = items
-        self.output = output
-        self.error = error
+        // Retained text stays capped however the reply was built, not only
+        // when it came through the decoder.
+        self.output = output.map { Self.tail($0, limit: Self.outputLimit) }
+        self.error = error.map { Self.head($0, limit: Self.outputLimit) }
         self.capabilities = capabilities
     }
 
@@ -216,8 +230,24 @@ struct Reply: Decodable, Sendable {
         let text = try container.decodeIfPresent(String.self, forKey: .output)
         // Keep the tail: the end of logs and exec output is the useful part.
         output = text.map { Self.tail($0, limit: Self.outputLimit) }
-        error = try container.decodeIfPresent(String.self, forKey: .error)
+        let errorText = try container.decodeIfPresent(String.self, forKey: .error)
+        error = errorText.map { Self.head($0, limit: Self.outputLimit) }
         capabilities = try container.decodeIfPresent(RuntimeCapabilities.self, forKey: .capabilities)
+    }
+
+    /// Keeps at most `limit` UTF-8 bytes from the start of `text`, never
+    /// starting or ending inside a multi-byte scalar. Error prefixes carry
+    /// the diagnosis the UI matches on, so the head is kept, not the tail.
+    private static func head(_ text: String, limit: Int) -> String {
+        let utf8 = text.utf8
+        guard utf8.count > limit else { return text }
+        var end = utf8.index(utf8.startIndex, offsetBy: limit)
+        // A valid cut point is one whose byte is not a UTF-8 continuation
+        // byte (0b10xxxxxx); back up until that holds.
+        while end > utf8.startIndex, utf8[end] & 0xC0 == 0x80 {
+            end = utf8.index(before: end)
+        }
+        return String(decoding: utf8[..<end], as: UTF8.self)
     }
 
     /// Keeps at most `limit` UTF-8 bytes from the end of `text`. Counting
@@ -262,8 +292,12 @@ struct Reply: Decodable, Sendable {
 
     private static func run(_ provider: String, _ arguments: [String],
                             input: Data?, gate: ProcessGate) async -> Reply {
+        guard let engine = Bundle.main.executableURL?.deletingLastPathComponent()
+            .appendingPathComponent("kiln-engine") else {
+            return Reply(error: "Engine executable not found.")
+        }
         let process = Process()
-        process.executableURL = Bundle.main.executableURL!.deletingLastPathComponent().appendingPathComponent("kiln-engine")
+        process.executableURL = engine
         process.arguments = [provider] + arguments
         var env = ProcessInfo.processInfo.environment
         env["PATH"] = "/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin"
@@ -291,13 +325,37 @@ struct Reply: Decodable, Sendable {
                     // `readDataToEndOfFile`, so a cancelled request can stop
                     // waiting even if a grandchild keeps stdout open.
                     var data = Data()
+                    var oversized = false
                     for await chunk in reader.chunks() {
+                        if data.count + chunk.count > Self.responseLimit {
+                            oversized = true
+                            break
+                        }
                         data.append(chunk)
                     }
+                    if oversized {
+                        // Stop retaining an unbounded reply: unblock the
+                        // read, terminate the child, and reap it before
+                        // reporting the failure (gate.cancel escalates to
+                        // SIGKILL if the child ignores SIGTERM).
+                        reader.stop()
+                        gate.cancel()
+                        process.waitUntilExit()
+                        return Reply(error: "Engine reply exceeded \(Self.responseLimit) bytes.")
+                    }
                     process.waitUntilExit()
-                    return try JSONDecoder().decode(Reply.self, from: data)
+                    do {
+                        return try JSONDecoder().decode(Reply.self, from: data)
+                    } catch {
+                        // Cancellation stops the reader mid-reply; report the
+                        // cancellation instead of a misleading decode failure
+                        // on the partial (or empty) data.
+                        if gate.isCancelled { return Reply(error: Self.cancelledMessage) }
+                        throw error
+                    }
                 } catch {
                     reader.stop()
+                    if gate.isCancelled { return Reply(error: Self.cancelledMessage) }
                     return Reply(error: error.localizedDescription)
                 }
             }.value

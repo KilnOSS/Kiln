@@ -15,6 +15,10 @@ struct Workspace: View {
     @State var network = ""
     @State var volume = ""
     func reload() {
+        // Every Refresh surface (toolbar, menu, palette, error retries) is
+        // disabled while a global action runs; enforce it here too so the
+        // menu shortcut cannot invalidate work already in flight.
+        guard !busy else { return }
         // Machines are shared by both runtimes, so refresh every cached copy.
         if resource == .machines {
             inventory.invalidate(.machines)

@@ -9,12 +9,16 @@
 //! Bounded MVP scope: `image` or `build.context`/`build.dockerfile`,
 //! `workspaceFolder`, short- and long-syntax `mounts`, `forwardPorts`
 //! (loopback only), an allowlist of `runArgs`, `containerEnv`, a
-//! `remoteUser`, and `postCreateCommand`. Features, `customizations`, other
-//! lifecycle hooks and `initializeCommand` (which would run on the host) are
-//! rejected or reported as ignored instead of being silently dropped. Image
-//! builds reuse the existing Apple/Docker build machinery; Docker bind
-//! mounts reuse the existing staged-share machinery, so inside the Docker VM
-//! a workspace is a staged snapshot unless it lives under a configured live
+//! `remoteUser`, `postCreateCommand`, and Dev Container `features`
+//! (local folders and remote OCI artifacts fetched with `curl` and
+//! installed in a generated Dockerfile layer on top of the base image).
+//! `customizations`, other lifecycle hooks and `initializeCommand` (which
+//! would run on the host) are rejected or reported as ignored instead of
+//! being silently dropped. `down` stops and removes only this workspace's
+//! container (never its volumes or images). Image builds reuse the
+//! existing Apple/Docker build machinery; Docker bind mounts reuse the
+//! existing staged-share machinery, so inside the Docker VM a workspace
+//! is a staged snapshot unless it lives under a configured live
 //! read-write share.
 
 mod config;
@@ -41,6 +45,10 @@ pub(super) const MAX_POST_CREATE_TOKENS: usize = 32;
 pub(super) const MAX_POST_CREATE_TOKEN_BYTES: usize = 1024;
 pub(super) const MAX_POST_CREATE_SHELL_BYTES: usize = 8 * 1024;
 pub(super) const MAX_NAME_BYTES: usize = 128;
+pub(super) const MAX_FEATURES: usize = 16;
+pub(super) const MAX_FEATURE_OPTIONS: usize = 32;
+pub(super) const MAX_FEATURE_OPTION_BYTES: usize = 4096;
+pub(super) const MAX_FEATURE_REF_BYTES: usize = 512;
 /// Reserved container-path prefixes a mount or workspace must never cover.
 pub(super) const RESERVED_CONTAINER_PATHS: &[&str] =
     &["/proc", "/sys", "/dev", "/mnt/kiln", "/mnt/kiln-rw"];
@@ -102,12 +110,13 @@ pub(super) fn validate_cli_path(value: &str) -> Result<&str> {
 
 /// `kiln-engine devcontainer up <path> [apple|docker]`
 /// `kiln-engine devcontainer config <path> [apple|docker]`
+/// `kiln-engine devcontainer down <path> [apple|docker]`
 ///
 /// The provider token defaults to Apple and is always reported back; it
 /// never silently switches to the other runtime.
 pub(crate) fn run(action: &str, rest: &[String]) -> Result<Value> {
     match action {
-        "up" | "config" => {
+        "up" | "config" | "down" => {
             ensure!(
                 (1..=2).contains(&rest.len()),
                 "Expected a workspace path and an optional provider (apple or docker)"
@@ -116,21 +125,24 @@ pub(crate) fn run(action: &str, rest: &[String]) -> Result<Value> {
             let path = validate_cli_path(&rest[0])?;
             match action {
                 "up" => runtime::run_up(provider, path),
+                "down" => runtime::run_down(provider, path),
                 _ => runtime::run_config(provider, path),
             }
         }
-        other => bail!("Unsupported devcontainer action {other:?}; expected up or config"),
+        other => bail!("Unsupported devcontainer action {other:?}; expected up, config or down"),
     }
 }
 
 /// The apple/docker-provider spellings: `kiln-engine <provider>
-/// devcontainer-up <path>` and `... devcontainer-config <path>`, where the
-/// already-selected provider is honored exactly.
+/// devcontainer-up <path>`, `... devcontainer-config <path>` and
+/// `... devcontainer-down <path>`, where the already-selected provider is
+/// honored exactly.
 pub(crate) fn run_for(docker: bool, action: &str, rest: &[String]) -> Result<Value> {
-    let is_up = match action {
-        "up" | "devcontainer-up" => true,
-        "config" | "devcontainer-config" => false,
-        other => bail!("Unsupported devcontainer action {other:?}; expected up or config"),
+    let which = match action {
+        "up" | "devcontainer-up" => "up",
+        "config" | "devcontainer-config" => "config",
+        "down" | "devcontainer-down" => "down",
+        other => bail!("Unsupported devcontainer action {other:?}; expected up, config or down"),
     };
     ensure!(rest.len() == 1, "Expected exactly one workspace path");
     let provider = if docker {
@@ -139,9 +151,9 @@ pub(crate) fn run_for(docker: bool, action: &str, rest: &[String]) -> Result<Val
         Provider::Apple
     };
     let path = validate_cli_path(&rest[0])?;
-    if is_up {
-        runtime::run_up(provider, path)
-    } else {
-        runtime::run_config(provider, path)
+    match which {
+        "up" => runtime::run_up(provider, path),
+        "down" => runtime::run_down(provider, path),
+        _ => runtime::run_config(provider, path),
     }
 }

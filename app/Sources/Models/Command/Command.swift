@@ -65,6 +65,13 @@ struct CommandContext {
     let blockingSheetPresented: Bool
     let paletteVisible: Bool
     let capabilities: RuntimeCapabilities
+    /// Running/paused split of the multi-container selection, used to give
+    /// batch commands an accurate reason before they are attempted. Optional
+    /// (nil = unknown) so contexts built without selection detail — older
+    /// call sites and tests — keep the count-only batch gate, with the
+    /// uniform-state check still enforced when the action runs.
+    var selectedRunningCount: Int? = nil
+    var selectedPausedCount: Int? = nil
 
     func focusing(_ subject: CommandSubject?) -> CommandContext {
         CommandContext(
@@ -78,8 +85,17 @@ struct CommandContext {
             selectedContainerCount: selectedContainerCount,
             blockingSheetPresented: blockingSheetPresented,
             paletteVisible: paletteVisible,
-            capabilities: capabilities
+            capabilities: capabilities,
+            selectedRunningCount: selectedRunningCount,
+            selectedPausedCount: selectedPausedCount
         )
+    }
+
+    func withSelectionCounts(running: Int?, paused: Int?) -> CommandContext {
+        var copy = self
+        copy.selectedRunningCount = running
+        copy.selectedPausedCount = paused
+        return copy
     }
 }
 
@@ -96,6 +112,7 @@ enum UnavailableReason: Hashable {
     case containerNotRunning
     case containerAlreadyRunning
     case containerPaused
+    case mixedSelection
     case containerNotPaused
     case containerAlreadyPaused
     case requiresDocker
@@ -118,6 +135,7 @@ enum UnavailableReason: Hashable {
         case .containerNotRunning: "Start the container first."
         case .containerAlreadyRunning: "The container is already running."
         case .containerPaused: "Unpause the container first."
+        case .mixedSelection: "Select only containers in the same state for this batch action."
         case .containerNotPaused: "Pause the container first."
         case .containerAlreadyPaused: "The container is already paused."
         case .requiresDocker: "Switch to the Kiln Docker VM."

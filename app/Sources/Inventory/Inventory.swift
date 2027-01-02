@@ -66,16 +66,25 @@ final class Inventory {
             if alreadyFinished { task.cancel() }
         }
 
-        enum Join { case pending, immediate(Reply) }
+        enum Join { case pending, immediate(Reply, Task<Reply, Never>?) }
 
         func join(_ id: UInt64, _ continuation: CheckedContinuation<Reply, Never>) -> Join {
             state.withLock { state in
-                if let result = state.result { return .immediate(result) }
+                if let result = state.result { return .immediate(result, nil) }
                 // Check under the same lock as leave so cancellation before
                 // registration cannot strand a fetch without a waiter.
                 if state.abandoned || Task.isCancelled {
-                    if state.waiters.isEmpty { state.abandoned = true }
-                    return .immediate(Reply(error: Reply.cancelledMessage))
+                    if state.waiters.isEmpty {
+                        state.abandoned = true
+                        // If this joiner is the one arriving cancelled (its
+                        // leave already ran before registration), no later
+                        // leave will cancel the work, so hand the task back
+                        // for the caller to cancel outside the lock.
+                        let task = state.task
+                        state.task = nil
+                        return .immediate(Reply(error: Reply.cancelledMessage), task)
+                    }
+                    return .immediate(Reply(error: Reply.cancelledMessage), nil)
                 }
                 state.waiters[id] = continuation
                 return .pending
@@ -202,6 +211,9 @@ final class Inventory {
         let now = ContinuousClock.now
         sweep(expiredBefore: now)
         if let hit = cached[key], hit.expiry > now {
+            // Cancellation can land after the entry check above; do not
+            // count or refresh a hit the caller has already given up on.
+            if Task.isCancelled { return Reply(error: Reply.cancelledMessage) }
             cached[key]?.stamp = nextStamp()
             counters.cacheHits += 1
             return hit.reply
@@ -210,7 +222,11 @@ final class Inventory {
         // happens to be requested again.
         cached[key] = nil
 
-        if let flight = flights[key], flight.isJoinable {
+        // A flight that has finished but whose waiters have not settled it
+        // yet is joinable too: joining lets settle publish and cache the
+        // result exactly once, instead of starting a duplicate fetch and
+        // dropping the finished reply (and its metrics) on the floor.
+        if let flight = flights[key], flight.isJoinable || flight.result != nil {
             // Somebody else is already fetching this key; share its work.
             counters.coalescedWaits += 1
             let reply = await wait(flight)
@@ -245,7 +261,9 @@ final class Inventory {
             await withCheckedContinuation { continuation in
                 switch flight.join(id, continuation) {
                 case .pending: break
-                case .immediate(let reply): continuation.resume(returning: reply)
+                case .immediate(let reply, let task):
+                    task?.cancel()
+                    continuation.resume(returning: reply)
                 }
             }
         } onCancel: {
@@ -469,7 +487,11 @@ enum ComposeProjectStore {
     }
 
     static func load(from url: URL = defaultURL) -> [ComposeProject] {
-        guard let data = try? Data(contentsOf: url),
+        // `save` writes at most `limit` short entries, so a vastly larger
+        // file is not one this store produced; refuse to read it whole.
+        let size = (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0
+        guard size <= 16 * 1024 * 1024,
+              let data = try? Data(contentsOf: url),
               let projects = try? JSONDecoder().decode([ComposeProject].self, from: data)
         else { return [] }
         return Array(projects.prefix(limit))

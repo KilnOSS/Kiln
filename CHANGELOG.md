@@ -7,6 +7,24 @@ pre-release (`0.x`). The project is hosted at
 [github.com/KilnOSS/Kiln](https://github.com/KilnOSS/Kiln), which currently
 publishes pre-release developer builds only.
 
+## [Unreleased]
+
+### Added
+
+- Dev Container `features` support: local feature folders and remote OCI
+  feature artifacts (`ghcr.io/devcontainers/features/...`) are validated,
+  staged, and installed in a generated Dockerfile layer on top of the base
+  image on both providers. Options become upper-cased environment variables
+  for each `install.sh`; metadata `containerEnv` becomes `ENV` lines.
+  `false` disables a feature. Multi-feature `installsAfter`/`installsBefore`
+  ordering hints are reported as a warning and not yet honored.
+- Dev Container `down` action (`kiln-engine devcontainer down <path>
+  [apple|docker]`, plus the `devcontainer-down` provider spellings and a
+  **Down…** button in the Dev Containers sheet behind a destructive
+  confirmation): stops and removes only that workspace's container, rolls
+  back its Docker port forwards, keeps volumes and images, and is
+  idempotent when the container is already gone.
+
 ## [0.2.4] - 2026-12-31
 
 ### Added

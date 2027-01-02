@@ -38,56 +38,49 @@ struct Line {
 /// Remove a trailing comment while respecting quotes. `#` only starts a
 /// comment at the start of the line or after whitespace, so a URL fragment or
 /// an image tag survives untouched.
-fn strip_comment(line: &str) -> String {
-    let chars: Vec<char> = line.chars().collect();
-    let mut out = String::with_capacity(line.len());
+fn strip_comment(line: &str) -> &str {
+    // The output was always a verbatim prefix of the line, so return a slice
+    // instead of collecting every char into a Vec and a fresh String.
     let mut single = false;
     let mut double = false;
-    let mut i = 0;
-    while i < chars.len() {
-        let c = chars[i];
+    let mut prev: Option<char> = None;
+    let mut chars = line.char_indices().peekable();
+    while let Some((index, c)) = chars.next() {
         if double {
-            out.push(c);
             if c == '\\' {
-                if let Some(next) = chars.get(i + 1) {
-                    out.push(*next);
-                    i += 2;
+                if let Some((_, next)) = chars.next() {
+                    prev = Some(next);
                     continue;
                 }
             } else if c == '"' {
                 double = false;
             }
-            i += 1;
+            prev = Some(c);
             continue;
         }
         if single {
-            out.push(c);
             if c == '\'' {
-                if chars.get(i + 1) == Some(&'\'') {
-                    out.push('\'');
-                    i += 2;
+                if chars.peek().is_some_and(|&(_, next)| next == '\'') {
+                    chars.next();
+                    prev = Some('\'');
                     continue;
                 }
                 single = false;
             }
-            i += 1;
+            prev = Some(c);
             continue;
         }
         match c {
-            '#' if i == 0 || chars[i - 1].is_whitespace() => break,
-            '"' => {
-                double = true;
-                out.push(c);
+            '#' if index == 0 || prev.is_some_and(|p| p.is_whitespace()) => {
+                return &line[..index];
             }
-            '\'' => {
-                single = true;
-                out.push(c);
-            }
-            _ => out.push(c),
+            '"' => double = true,
+            '\'' => single = true,
+            _ => {}
         }
-        i += 1;
+        prev = Some(c);
     }
-    out
+    line
 }
 
 fn lex(input: &str) -> Result<Vec<Line>> {
@@ -97,27 +90,29 @@ fn lex(input: &str) -> Result<Vec<Line>> {
         let number = index + 1;
         let raw = raw.trim_end_matches('\r');
         let text = strip_comment(raw);
-        if text.trim().is_empty() {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
             continue;
         }
-        if text.trim() == "---" {
+        if trimmed == "---" {
             if seen_document_start || !lines.is_empty() {
                 bail!("line {number}: multi-document YAML is not supported");
             }
             seen_document_start = true;
             continue;
         }
-        if text.trim() == "..." {
+        if trimmed == "..." {
             bail!("line {number}: multi-document YAML is not supported");
         }
-        let indent_text: String = text
-            .chars()
-            .take_while(|c| *c == ' ' || *c == '\t')
-            .collect();
-        if indent_text.contains('\t') {
+        // Leading indent is ASCII spaces/tabs, so byte count == char count
+        // and is a valid slice index, with no per-line String needed.
+        let indent = text
+            .bytes()
+            .take_while(|b| *b == b' ' || *b == b'\t')
+            .count();
+        if text[..indent].contains('\t') {
             bail!("line {number}: tabs are not allowed for indentation");
         }
-        let indent = indent_text.len();
         let content = text[indent..].trim_end().to_owned();
         if content.is_empty() {
             continue;
@@ -138,105 +133,132 @@ fn is_seq_item(content: &str) -> bool {
 /// Split `key: value` at the first colon outside quotes that is followed by
 /// whitespace or the end of the line. Returns `None` when the text is not a
 /// mapping entry (for example `8080:80` inside a sequence item).
-fn split_key(content: &str) -> Option<(String, String)> {
-    let chars: Vec<char> = content.chars().collect();
+fn split_key(content: &str) -> Option<(&str, &str)> {
     let mut single = false;
     let mut double = false;
-    let mut i = 0;
-    while i < chars.len() {
-        let c = chars[i];
+    let mut chars = content.char_indices().peekable();
+    while let Some((index, c)) = chars.next() {
         if double {
             if c == '\\' {
-                i += 2;
+                chars.next();
                 continue;
             }
             if c == '"' {
                 double = false;
             }
-        } else if single {
+            continue;
+        }
+        if single {
             if c == '\'' {
-                if chars.get(i + 1) == Some(&'\'') {
-                    i += 2;
+                if chars.peek().is_some_and(|&(_, next)| next == '\'') {
+                    chars.next();
                     continue;
                 }
                 single = false;
             }
-        } else {
-            match c {
-                '"' => double = true,
-                '\'' => single = true,
-                ':' if chars
-                    .get(i + 1)
-                    .map(|next| next.is_whitespace())
-                    .unwrap_or(true) =>
-                {
-                    let key: String = chars[..i].iter().collect();
-                    let value: String = chars[i + 1..].iter().collect();
-                    let key = key.trim().to_owned();
-                    if key.is_empty() {
-                        return None;
-                    }
-                    return Some((key, value.trim().to_owned()));
-                }
-                _ => {}
-            }
+            continue;
         }
-        i += 1;
+        match c {
+            '"' => double = true,
+            '\'' => single = true,
+            ':' if chars.peek().is_none_or(|&(_, next)| next.is_whitespace()) => {
+                let key = content[..index].trim();
+                if key.is_empty() {
+                    return None;
+                }
+                return Some((key, content[index + 1..].trim()));
+            }
+            _ => {}
+        }
     }
     None
 }
 
-fn parse_quoted(text: &str, number: usize) -> Result<(String, String)> {
-    let chars: Vec<char> = text.chars().collect();
-    if chars.first() == Some(&'\'') {
-        let mut out = String::new();
-        let mut i = 1;
-        while i < chars.len() {
-            if chars[i] == '\'' {
-                if chars.get(i + 1) == Some(&'\'') {
-                    out.push('\'');
-                    i += 2;
+fn parse_quoted<'a>(text: &'a str, number: usize) -> Result<(String, &'a str)> {
+    let mut chars = text.char_indices().peekable();
+    let _ = chars.next();
+    if text.starts_with('\'') {
+        let mut escaped = false;
+        while let Some((index, c)) = chars.next() {
+            if c == '\'' {
+                if chars.peek().is_some_and(|&(_, next)| next == '\'') {
+                    escaped = true;
+                    chars.next();
                     continue;
                 }
-                let rest: String = chars[i + 1..].iter().collect();
+                let rest = &text[index + 1..];
+                if !escaped {
+                    return Ok((text[1..index].to_owned(), rest));
+                }
+                // Collapse each doubled quote in the known inner slice.
+                let inner = &text[1..index];
+                let mut out = String::with_capacity(inner.len());
+                let mut inner_chars = inner.chars().peekable();
+                while let Some(c) = inner_chars.next() {
+                    out.push(c);
+                    if c == '\'' && inner_chars.peek() == Some(&'\'') {
+                        inner_chars.next();
+                    }
+                }
                 return Ok((out, rest));
             }
-            out.push(chars[i]);
-            i += 1;
         }
         bail!("line {number}: unterminated single-quoted string");
     }
-    let mut out = String::new();
-    let mut i = 1;
-    while i < chars.len() {
-        match chars[i] {
+    // Find the closing quote first; most quoted scalars need no unescaping,
+    // so they can reuse the inner slice directly.
+    let mut saw_escape = false;
+    let mut closing = None;
+    while let Some((index, c)) = chars.next() {
+        match c {
             '"' => {
-                let rest: String = chars[i + 1..].iter().collect();
-                return Ok((out, rest));
+                closing = Some(index);
+                break;
             }
             '\\' => {
-                let escaped = chars
-                    .get(i + 1)
-                    .copied()
-                    .ok_or_else(|| anyhow::anyhow!("line {number}: unterminated escape"))?;
-                match escaped {
-                    '\\' => out.push('\\'),
-                    '"' => out.push('"'),
-                    'n' => out.push('\n'),
-                    't' => out.push('\t'),
-                    'r' => out.push('\r'),
-                    '0' => out.push('\0'),
-                    other => bail!("line {number}: unsupported escape \\{other}"),
+                saw_escape = true;
+                // Validate now so an invalid or dangling escape reports the
+                // same error, in the same order, as the old single pass
+                // even when the closing quote is also missing.
+                match chars.next() {
+                    Some((_, '\\' | '"' | 'n' | 't' | 'r' | '0')) => {}
+                    Some((_, other)) => {
+                        bail!("line {number}: unsupported escape \\{other}")
+                    }
+                    None => bail!("line {number}: unterminated escape"),
                 }
-                i += 2;
             }
-            c => {
-                out.push(c);
-                i += 1;
-            }
+            _ => {}
         }
     }
-    bail!("line {number}: unterminated double-quoted string")
+    let Some(index) = closing else {
+        bail!("line {number}: unterminated double-quoted string");
+    };
+    let rest = &text[index + 1..];
+    if !saw_escape {
+        return Ok((text[1..index].to_owned(), rest));
+    }
+    let mut out = String::with_capacity(index);
+    let mut inner_chars = text[1..index].chars();
+    while let Some(c) = inner_chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        let escaped = inner_chars
+            .next()
+            .ok_or_else(|| anyhow::anyhow!("line {number}: unterminated escape"))?;
+        match escaped {
+            '\\' => out.push('\\'),
+            '"' => out.push('"'),
+            'n' => out.push('\n'),
+            't' => out.push('\t'),
+            'r' => out.push('\r'),
+            '0' => out.push('\0'),
+            other => bail!("line {number}: unsupported escape \\{other}"),
+        }
+    }
+    Ok((out, rest))
 }
 
 /// Split a flow sequence body on commas outside quotes. Nested collections
@@ -347,15 +369,16 @@ fn parse_block(lines: &[Line], index: &mut usize, indent: usize) -> Result<Node>
 fn parse_map(lines: &[Line], index: &mut usize, indent: usize) -> Result<Node> {
     let mut entries: Vec<(String, Node)> = Vec::new();
     while *index < lines.len() && lines[*index].indent == indent {
-        let line = lines[*index].clone();
-        if is_seq_item(&line.content) {
-            bail!("line {}: expected a mapping key", line.number);
+        let number = lines[*index].number;
+        if is_seq_item(&lines[*index].content) {
+            bail!("line {number}: expected a mapping key");
         }
-        let Some((key, rest)) = split_key(&line.content) else {
-            bail!("line {}: expected 'key: value'", line.number);
+        let Some((key, rest)) = split_key(&lines[*index].content) else {
+            bail!("line {number}: expected 'key: value'");
         };
+        let key = key.to_owned();
         if entries.iter().any(|(existing, _)| existing == &key) {
-            bail!("line {}: duplicate key {key}", line.number);
+            bail!("line {number}: duplicate key {key}");
         }
         *index += 1;
         let value = if rest.is_empty() {
@@ -366,7 +389,7 @@ fn parse_map(lines: &[Line], index: &mut usize, indent: usize) -> Result<Node> {
                 Node::Null
             }
         } else {
-            let value = parse_inline(&rest, line.number)?;
+            let value = parse_inline(rest, number)?;
             if *index < lines.len() && lines[*index].indent > indent {
                 bail!(
                     "line {}: unexpected indentation after a value",
@@ -389,8 +412,8 @@ fn parse_seq(lines: &[Line], index: &mut usize, indent: usize) -> Result<Node> {
         && lines[*index].indent == indent
         && is_seq_item(&lines[*index].content)
     {
-        let line = lines[*index].clone();
-        let rest = line.content[1..].trim_start();
+        let number = lines[*index].number;
+        let rest = lines[*index].content[1..].trim_start();
         let item_indent = indent + 2;
         *index += 1;
         // A plain item is a scalar or flow sequence, not the start of a block.
@@ -402,13 +425,13 @@ fn parse_seq(lines: &[Line], index: &mut usize, indent: usize) -> Result<Node> {
                     lines[*index].number
                 );
             }
-            items.push(parse_inline(rest, line.number)?);
+            items.push(parse_inline(rest, number)?);
             continue;
         }
         let mut item_lines = Vec::new();
         if !rest.is_empty() {
             item_lines.push(Line {
-                number: line.number,
+                number,
                 indent: item_indent,
                 content: rest.to_owned(),
             });
@@ -626,7 +649,10 @@ services:
         for (input, needle) in [
             ("a: \"line\\n\" trailing\n", "unexpected text"),
             ("a: \"\\q\"\n", "unsupported escape"),
-            ("a: \"open\\", "unterminated"),
+            // An invalid escape is reported even when the string is also
+            // unterminated, matching the original single-pass errors.
+            ("a: \"\\q\n", "unsupported escape"),
+            ("a: \"open\\", "unterminated escape"),
             ("a: [b,]\n", "empty item"),
             ("a: [b] trailing\n", "unterminated flow"),
             ("a: {b: c}\n", "flow mappings"),

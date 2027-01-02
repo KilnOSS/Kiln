@@ -123,11 +123,15 @@ final class TerminalBuffer {
     private var lastPrinted = " "
 
     init(columns: Int = 80, rows: Int = 24) {
-        self.columns = max(1, columns)
-        self.rows = max(1, rows)
-        self.scrollBottom = max(0, self.rows - 1)
-        self.grid = (0..<self.rows).map { _ in
-            Array(repeating: TermCell(), count: max(1, columns))
+        // Same bounds as `resize`, so the grid can never be allocated at a
+        // size the wire protocol would reject.
+        let columns = min(max(1, columns), PTYProtocol.maxCols)
+        let rows = min(max(1, rows), PTYProtocol.maxRows)
+        self.columns = columns
+        self.rows = rows
+        self.scrollBottom = rows - 1
+        self.grid = (0..<rows).map { _ in
+            Array(repeating: TermCell(), count: columns)
         }
     }
 
@@ -446,23 +450,38 @@ final class TerminalBuffer {
 
     /// No reflow: rows are truncated or padded, the cursor and region are
     /// clamped. Reflow is a documented later feature.
+    /// Truncate or pad a grid to the given size without reflow.
+    private func resizedGrid(_ source: [[TermCell]], columns newColumns: Int,
+                             rows newRows: Int) -> [[TermCell]] {
+        var source = source
+        for index in source.indices {
+            if source[index].count > newColumns {
+                source[index].removeLast(source[index].count - newColumns)
+            } else if source[index].count < newColumns {
+                source[index].append(contentsOf: Array(
+                    repeating: TermCell(), count: newColumns - source[index].count))
+            }
+        }
+        if source.count > newRows {
+            source.removeLast(source.count - newRows)
+        } else if source.count < newRows {
+            source.append(contentsOf: (source.count..<newRows).map { _ in
+                Array(repeating: TermCell(), count: newColumns)
+            })
+        }
+        return source
+    }
+
     func resize(columns newColumns: Int, rows newRows: Int) {
         let newColumns = min(max(1, newColumns), PTYProtocol.maxCols)
         let newRows = min(max(1, newRows), PTYProtocol.maxRows)
-        for index in grid.indices {
-            if grid[index].count > newColumns {
-                grid[index].removeLast(grid[index].count - newColumns)
-            } else if grid[index].count < newColumns {
-                grid[index].append(contentsOf: Array(
-                    repeating: TermCell(), count: newColumns - grid[index].count))
-            }
-        }
-        if grid.count > newRows {
-            grid.removeLast(grid.count - newRows)
-        } else if grid.count < newRows {
-            grid.append(contentsOf: (grid.count..<newRows).map { _ in
-                Array(repeating: TermCell(), count: newColumns)
-            })
+        grid = resizedGrid(grid, columns: newColumns, rows: newRows)
+        // The saved primary grid must follow the same size, or returning
+        // from the alternate screen would restore a grid whose dimensions
+        // no longer match `rows`/`columns` and later prints could trap.
+        if var saved = primary {
+            saved.grid = resizedGrid(saved.grid, columns: newColumns, rows: newRows)
+            primary = saved
         }
         columns = newColumns
         rows = newRows

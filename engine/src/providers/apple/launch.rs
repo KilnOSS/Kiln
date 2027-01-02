@@ -67,11 +67,17 @@ fn validate_share_target(target: &str) -> Result<()> {
     }
     for reserved in ["/proc", "/sys", "/dev", "/mnt/kiln", "/mnt/kiln-rw"] {
         ensure!(
-            target != reserved && !target.starts_with(&format!("{reserved}/")),
+            target != reserved && !has_parent_prefix(target, reserved),
             "Cannot mount a share over {reserved} or its contents"
         );
     }
     Ok(())
+}
+
+/// True when `path` sits strictly below `parent` (`parent/...`), checked
+/// without allocating a `"{parent}/"` string.
+fn has_parent_prefix(path: &str, parent: &str) -> bool {
+    path.starts_with(parent) && path[parent.len()..].starts_with('/')
 }
 
 /// Parse `--share <host>:<target>:<ro|rw>`. Split from the right so a colon
@@ -161,8 +167,8 @@ pub(crate) fn launch<S: AsRef<str>>(args: &[S], home: &Path) -> Result<Vec<Strin
                     let (host, target_path, access) = share_spec(argument)?;
                     for share in &shares {
                         let overlaps = share.target == target_path
-                            || target_path.starts_with(&format!("{}/", share.target))
-                            || share.target.starts_with(&format!("{target_path}/"));
+                            || has_parent_prefix(target_path, &share.target)
+                            || has_parent_prefix(&share.target, target_path);
                         ensure!(
                             !overlaps,
                             "Share targets cannot overlap: {} and {target_path}",

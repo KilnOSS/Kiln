@@ -249,11 +249,16 @@ pub(super) fn validate_usb_passthrough(raw: &str) -> Result<String> {
             && product.bytes().all(|byte| byte.is_ascii_hexdigit()),
         "USB passthrough must use vendor:product in 4 hex digits"
     );
-    Ok(format!(
-        "{}:{}",
-        vendor.to_ascii_lowercase(),
-        product.to_ascii_lowercase()
-    ))
+    let mut normalized = String::with_capacity(9);
+    for (index, part) in [vendor, product].iter().enumerate() {
+        if index > 0 {
+            normalized.push(':');
+        }
+        for byte in part.bytes() {
+            normalized.push(char::from(byte.to_ascii_lowercase()));
+        }
+    }
+    Ok(normalized)
 }
 
 pub(super) fn validate_serial_passthrough(raw: &str) -> Result<String> {
@@ -338,6 +343,21 @@ pub(super) fn has_dated_segment(url: &str) -> bool {
         .any(|segment| segment.len() >= 6 && segment.bytes().all(|b| b.is_ascii_digit()))
 }
 
+/// Case-insensitive substring search for the short ASCII needles used below,
+/// without allocating a lowercased copy of the haystack.
+pub(super) fn contains_ascii_ci(haystack: &str, needle: &str) -> bool {
+    // Match `str::contains` for the empty needle; every caller below passes
+    // a non-empty literal, but the helper should not diverge from `contains`.
+    if needle.is_empty() {
+        return true;
+    }
+    let (haystack, needle) = (haystack.as_bytes(), needle.as_bytes());
+    haystack.len() >= needle.len()
+        && haystack
+            .windows(needle.len())
+            .any(|window| window.eq_ignore_ascii_case(needle))
+}
+
 /// A pin is usable only when it is arm64, HTTPS, dated and carries a real
 /// digest. `PENDING` or a moving `current/` path fails closed.
 pub(super) fn validate_pin(pin: &ImagePin) -> Result<()> {
@@ -352,10 +372,9 @@ pub(super) fn validate_pin(pin: &ImagePin) -> Result<()> {
         "The image URL has a query or fragment"
     );
     ensure!(has_dated_segment(pin.url), "The image URL is not dated");
-    let lower = pin.url.to_ascii_lowercase();
     for rejected in ["current", "latest", "rosetta", "x86_64", "amd64"] {
         ensure!(
-            !lower.contains(rejected),
+            !contains_ascii_ci(pin.url, rejected),
             "The image URL contains the rejected term {rejected}"
         );
     }
@@ -369,10 +388,9 @@ pub(super) fn validate_image_path(path: &Path) -> Result<()> {
         !text.starts_with("/opt/homebrew"),
         "Refusing to use an image from a Homebrew prefix"
     );
-    let lower = text.to_ascii_lowercase();
     for rejected in ["rosetta", "x86_64", "amd64"] {
         ensure!(
-            !lower.contains(rejected),
+            !contains_ascii_ci(&text, rejected),
             "Refusing to use a non-arm64 image path"
         );
     }
@@ -423,23 +441,26 @@ pub(crate) fn run(action: &str, args: &[String]) -> Result<Value> {
 
 /// Stable code for machine errors, mapped before the generic runtime words.
 pub(crate) fn error_code(message: &str) -> &'static str {
-    let m = message.to_ascii_lowercase();
-    if m.contains("checksum-mismatch") {
+    if contains_ascii_ci(message, "checksum-mismatch") {
         return "checksum-mismatch";
     }
-    if m.contains("ssh port") || m.contains("no free ssh port") {
+    // "no free ssh port" contains "ssh port", so it needs no second scan.
+    if contains_ascii_ci(message, "ssh port") {
         return "port-in-use";
     }
-    if m.contains("timed out") || m.contains("timeout:") {
+    if contains_ascii_ci(message, "timed out") || contains_ascii_ci(message, "timeout:") {
         return "timeout";
     }
-    if m.contains("already exists") || m.contains("in progress") {
+    if contains_ascii_ci(message, "already exists") || contains_ascii_ci(message, "in progress") {
         return "in-use";
     }
-    if m.contains("is running") || m.contains("running but") {
+    if contains_ascii_ci(message, "is running") || contains_ascii_ci(message, "running but") {
         return "running";
     }
-    if m.contains("not found") || m.contains("was not found") || m.contains("does not exist") {
+    if contains_ascii_ci(message, "not found")
+        || contains_ascii_ci(message, "was not found")
+        || contains_ascii_ci(message, "does not exist")
+    {
         return "not-found";
     }
     super::error_code(message)

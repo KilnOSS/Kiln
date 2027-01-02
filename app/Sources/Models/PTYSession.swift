@@ -233,6 +233,10 @@ final class PTYSession: ObservableObject {
     /// Forward keyboard/paste bytes to the engine.
     func send(_ data: Data) {
         guard !data.isEmpty, let writer else { return }
+        switch status {
+        case .closed, .exited, .failed: return
+        default: break
+        }
         // The engine bounds one frame; split anything larger.
         var offset = data.startIndex
         while offset < data.endIndex {
@@ -260,6 +264,13 @@ final class PTYSession: ObservableObject {
         guard status != .closed else { return }
         status = .closed
         writer?.write(PTYProtocol.encode(.close))
+        // Stop reading and publishing now, not only after the escalation
+        // below: late output must not feed the emulator, emit terminal
+        // replies behind the close frame, or publish into a dismissed sheet.
+        reader?.stop()
+        publishTask?.cancel()
+        publishTask = nil
+        needsPublish = false
         let process = self.process
         Task { [weak self] in
             try? await Task.sleep(for: .seconds(2))

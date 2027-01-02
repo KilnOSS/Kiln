@@ -21,15 +21,20 @@ pub fn parse_port(raw: &str) -> Result<Port> {
     if let Some(proto) = proto {
         ensure!(proto == "tcp", "Only TCP ports are supported");
     }
-    let parts: Vec<&str> = spec.split(':').collect();
-    let (host, container) = match parts.as_slice() {
-        [container] => bail!(
+    let mut parts = spec.split(':');
+    let (host, container) = match (
+        parts.next().unwrap_or(""),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+    ) {
+        (container, None, None, None) => bail!(
             "Map a host port explicitly as HOST:CONTAINER (a lone container port {container} would pick a random host port)"
         ),
-        [host, container] => (*host, *container),
-        [ip, host, container] => {
-            ensure!(*ip == "127.0.0.1", "Published ports must bind 127.0.0.1");
-            (*host, *container)
+        (host, Some(container), None, None) => (host, container),
+        (ip, Some(host), Some(container), None) => {
+            ensure!(ip == "127.0.0.1", "Published ports must bind 127.0.0.1");
+            (host, container)
         }
         _ => bail!("Unsupported port syntax"),
     };
@@ -67,11 +72,16 @@ pub(super) fn volume_refs(node: &Node, path: &str) -> Result<Vec<VolumeRef>> {
 
 pub fn parse_volume(raw: &str) -> Result<VolumeRef> {
     ensure!(!raw.contains('\n') && !raw.contains('\r'), "Invalid mount");
-    let parts: Vec<&str> = raw.split(':').collect();
-    let (source, target, mode) = match parts.as_slice() {
-        [target] => (None, *target, None),
-        [source, target] => (Some(*source), *target, None),
-        [source, target, mode] => (Some(*source), *target, Some(*mode)),
+    let mut parts = raw.split(':');
+    let (source, target, mode) = match (
+        parts.next().unwrap_or(""),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+    ) {
+        (target, None, None, None) => (None, target, None),
+        (source, Some(target), None, None) => (Some(source), target, None),
+        (source, Some(target), Some(mode), None) => (Some(source), target, Some(mode)),
         _ => bail!("Unsupported mount syntax"),
     };
     ensure!(
@@ -287,17 +297,24 @@ fn health_test(node: &Node, path: &str) -> Result<Option<HealthTest>> {
             other.kind()
         ),
     };
-    let parts: Vec<&str> = match &test {
-        HealthTest::Cmd(argv) => argv.iter().map(String::as_str).collect(),
-        HealthTest::CmdShell(text) => vec![text.as_str()],
-    };
     let mut total = 0usize;
-    for part in &parts {
-        ensure!(
-            part.len() <= 4096,
-            "{path}: a healthcheck argument is too long"
-        );
-        total += part.len();
+    match &test {
+        HealthTest::Cmd(argv) => {
+            for part in argv {
+                ensure!(
+                    part.len() <= 4096,
+                    "{path}: a healthcheck argument is too long"
+                );
+                total += part.len();
+            }
+        }
+        HealthTest::CmdShell(text) => {
+            ensure!(
+                text.len() <= 4096,
+                "{path}: a healthcheck argument is too long"
+            );
+            total = text.len();
+        }
     }
     ensure!(total <= 16384, "{path}: the healthcheck test is too long");
     Ok(Some(test))

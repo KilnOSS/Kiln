@@ -3,12 +3,15 @@ import SwiftUI
 
 extension Workspace {
     func prepareRuntime() async {
+        // A task superseded before it first runs must not write the flags
+        // its successor owns.
+        if Task.isCancelled { return }
         let provider = runtime
         startingRuntime = provider == .apple
         awaitingBootReload = false
         await loadCapabilities()
-        guard provider == .apple, runtime == .apple else {
-            startingRuntime = false
+        guard !Task.isCancelled, provider == .apple, runtime == .apple else {
+            if !Task.isCancelled { startingRuntime = false }
             return
         }
         await startAppleRuntimeIfNeeded()
@@ -22,8 +25,12 @@ extension Workspace {
         startingRuntime = true
         let reply = await Reply.request(.apple, ["boot"], timeout: Reply.actionTimeout)
         guard !Task.isCancelled, runtime == .apple else {
-            startingRuntime = false
-            awaitingBootReload = false
+            // The successor task owns these flags; a superseded boot must
+            // not clear the starting state it just set.
+            if !Task.isCancelled {
+                startingRuntime = false
+                awaitingBootReload = false
+            }
             return
         }
         if reply.error == nil {
@@ -62,7 +69,13 @@ extension Workspace {
             }
             return await Reply.request(provider, [section.rawValue])
         }
-        guard !Task.isCancelled else { return }
+        // Identity, not just cancellation: the captured provider, section
+        // and scope must still be on screen, and an abandoned flight's
+        // "Cancelled." must not replace the snapshot already showing (or
+        // clear the boot-reload flags below before its successor arrives).
+        guard !Task.isCancelled, runtime == provider, resource == section,
+              !section.isKubernetes || k8sNamespace == scope,
+              reply.error != Reply.cancelledMessage else { return }
         snapshot = reply
         if awaitingBootReload {
             awaitingBootReload = false
@@ -84,7 +97,8 @@ extension Workspace {
         let reply = await inventory.load(provider, .pods, scope: "k8s-status") {
             await Reply.request(provider, ["k8s-status"])
         }
-        guard !Task.isCancelled else { return }
+        guard !Task.isCancelled, runtime == provider, resource.isKubernetes,
+              reply.error != Reply.cancelledMessage else { return }
         k8sStatus = reply
     }
 

@@ -357,6 +357,27 @@ fn ssh_multiplexing_options_are_separate_arguments() {
 }
 
 #[test]
+fn borrowed_ssh_refs_match_the_owned_arguments() {
+    let port = SSH_PORT.to_string();
+    let plain = ssh_refs("ConnectTimeout=4", &port, false);
+    let owned_strings = ssh_args("4");
+    let owned: Vec<&str> = owned_strings.iter().map(String::as_str).collect();
+    assert_eq!(plain, owned);
+    // The TTY form is the plain form with `-t` before the destination.
+    let tty = ssh_refs("ConnectTimeout=4", &port, true);
+    assert_eq!(tty.len(), plain.len() + 1);
+    assert_eq!(&tty[..tty.len() - 2], &plain[..plain.len() - 1]);
+    assert_eq!(tty[tty.len() - 2], "-t");
+    assert_eq!(tty.last(), plain.last());
+    // The probe's borrowed form is `ssh_args("2")` plus its remote command.
+    let mut probe = ssh_refs("ConnectTimeout=2", &port, false);
+    probe.push("timeout 5 docker info");
+    let owned_probe_strings = probe_args();
+    let owned_probe: Vec<&str> = owned_probe_strings.iter().map(String::as_str).collect();
+    assert_eq!(probe, owned_probe);
+}
+
+#[test]
 fn ssh_arguments_never_form_a_shell_string() {
     for arg in ssh_args("4") {
         assert!(!arg.contains(char::is_whitespace), "{arg:?}");
@@ -478,6 +499,21 @@ fn resources_are_validated_against_host_capacity() {
 }
 
 #[test]
+fn sysctl_values_parse_by_width() {
+    assert_eq!(parse_sysctl_value(&8i32.to_ne_bytes()), Some(8));
+    assert_eq!(
+        parse_sysctl_value(&17_179_869_184i64.to_ne_bytes()),
+        Some(17_179_869_184)
+    );
+    assert_eq!(parse_sysctl_value(&(-1i32).to_ne_bytes()), None);
+    assert_eq!(parse_sysctl_value(&(-1i64).to_ne_bytes()), None);
+    assert_eq!(parse_sysctl_value(&[]), None);
+    assert_eq!(parse_sysctl_value(&[1, 2, 3]), None);
+    // The in-process lookup answers for a key this Mac always has.
+    assert!(sysctl_u64("hw.ncpu").is_some_and(|value| value > 0));
+}
+
+#[test]
 fn boot_tail_and_error_lines_are_bounded() {
     let log = (0..20)
         .map(|index| format!("line {index}"))
@@ -493,6 +529,35 @@ fn boot_tail_and_error_lines_are_bounded() {
     assert_eq!(last_error_line("first\n  \n last error \n\n"), "last error");
     assert_eq!(last_error_line(""), "no error output");
     assert_eq!(last_error_line(&"y".repeat(500)).chars().count(), 200);
+}
+
+#[test]
+fn boot_log_tail_reads_only_the_window_on_long_logs() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let home = std::env::temp_dir().join(format!(
+        "kiln-vm-bootlog-test-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::create_dir_all(&home).unwrap();
+    assert_eq!(boot_log_tail(&home), "(no boot.log)");
+
+    // Many lines past the read window: the result is still the true tail.
+    let mut log = String::new();
+    for index in 0..5000 {
+        log.push_str(&format!("line {index}\n"));
+    }
+    std::fs::write(home.join("boot.log"), &log).unwrap();
+    let tail = boot_log_tail(&home);
+    assert!(tail.starts_with("line 4988\n"), "{tail}");
+    assert!(tail.ends_with("line 4999"), "{tail}");
+
+    // One huge line past the window falls back to the whole log, which
+    // `tail_lines` then caps to its last 2048 characters.
+    std::fs::write(home.join("boot.log"), "x".repeat(40_000)).unwrap();
+    assert_eq!(boot_log_tail(&home).chars().count(), BOOT_LOG_TAIL_CHARS);
+    let _ = std::fs::remove_dir_all(&home);
 }
 
 #[test]

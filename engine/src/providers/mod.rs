@@ -1,5 +1,5 @@
 use anyhow::{bail, ensure, Result};
-use std::{path::Path, process::Command};
+use std::{borrow::Cow, path::Path, process::Command};
 
 use crate::engine::output::checked;
 
@@ -69,12 +69,19 @@ fn context_instructions(status: &str) -> String {
 /// Append `s` to `out` as one POSIX shell word. Each embedded single quote
 /// closes the word, splices an escaped quote, and reopens it.
 pub(crate) fn push_quoted(out: &mut String, s: &str) {
+    // One reserve covers the common no-quote case exactly; embedded quotes
+    // still grow amortized from there.
+    out.reserve(s.len() + 2);
     out.push('\'');
-    for (i, part) in s.split('\'').enumerate() {
-        if i > 0 {
-            out.push_str("'\"'\"'");
+    if s.contains('\'') {
+        for (i, part) in s.split('\'').enumerate() {
+            if i > 0 {
+                out.push_str("'\"'\"'");
+            }
+            out.push_str(part);
         }
-        out.push_str(part);
+    } else {
+        out.push_str(s);
     }
     out.push('\'');
 }
@@ -139,7 +146,11 @@ pub(crate) fn command_mounted(args: &[&str], mounts: share::Mounts) -> Result<Co
 /// reads commands and returns output and an exit status through the same
 /// frames; it just has no prompt, echo or job control of its own.
 fn interactive_remote(prefix: &str, id: &str, command: Option<&str>) -> String {
-    let mut remote = String::with_capacity(prefix.len() + id.len() + 48);
+    let capacity = prefix.len()
+        + id.len()
+        + 48
+        + command.map_or(0, |command| command.len() + 3);
+    let mut remote = String::with_capacity(capacity);
     remote.push_str(prefix);
     // A real TTY on both hops: the local side is already a PTY, `ssh -t`
     // allocates the remote one and `docker exec -it` allocates the container's.
@@ -189,15 +200,27 @@ pub(crate) fn interactive_command(
 /// Map runtime stderr to a stable code so the UI can choose copy without
 /// parsing provider text. Pure: the result depends only on the message.
 pub(crate) fn error_code(message: &str) -> &'static str {
-    let m = message.to_ascii_lowercase();
     // Kubernetes errors carry a stable prefix that is also their code. These
     // four win over the generic word matching below; `conflict:` is checked at
     // the end so an existing Docker "conflict: ... is in use" stays in-use.
+    // The prefix check needs no lowercased copy of the whole message.
     for prefix in ["not-running", "unsupported", "unauthorized", "timeout"] {
-        if m.starts_with(prefix) && m.as_bytes().get(prefix.len()) == Some(&b':') {
+        if message
+            .get(..prefix.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+            && message.as_bytes().get(prefix.len()) == Some(&b':')
+        {
             return prefix;
         }
     }
+    // An already-lowercase message (the coded k8s/machine errors) is searched
+    // in place instead of allocating a copy that differs in no byte.
+    let lowered: Cow<'_, str> = if message.bytes().any(|byte| byte.is_ascii_uppercase()) {
+        Cow::Owned(message.to_ascii_lowercase())
+    } else {
+        Cow::Borrowed(message)
+    };
+    let m: &str = &lowered;
     let any = |needles: &[&str]| needles.iter().any(|n| m.contains(n));
     if m.contains("timed out") {
         return "timeout";
@@ -325,16 +348,22 @@ pub(crate) const KILL_SIGNALS: [&str; 9] = [
 /// prefix is optional, matching `docker kill`, while the allowlist keeps
 /// arbitrary text from reaching argv.
 pub(crate) fn kill_signal(value: &str) -> Result<&'static str> {
-    let upper = value.to_ascii_uppercase();
-    let name = upper.strip_prefix("SIG").unwrap_or(&upper);
-    match KILL_SIGNALS.iter().find(|signal| **signal == name) {
+    let name = match value.get(..3) {
+        Some(prefix) if prefix.eq_ignore_ascii_case("SIG") => &value[3..],
+        _ => value,
+    };
+    match KILL_SIGNALS
+        .iter()
+        .find(|signal| signal.eq_ignore_ascii_case(name))
+    {
         Some(signal) => Ok(signal),
         None => bail!("Signal must be one of {}", KILL_SIGNALS.join(", ")),
     }
 }
 
 pub(crate) fn kill_command(id: &str, signal: Option<&str>) -> Result<Vec<String>> {
-    let mut args = vec!["kill".to_owned()];
+    let mut args = Vec::with_capacity(if signal.is_some() { 4 } else { 2 });
+    args.push("kill".to_owned());
     if let Some(value) = signal {
         args.push("--signal".to_owned());
         args.push(kill_signal(value)?.to_owned());

@@ -47,6 +47,32 @@ struct DevContainerMount: Decodable, Equatable, Sendable {
     }
 }
 
+/// One devcontainer feature in a plan. `local` is true for a workspace
+/// folder feature and false for a remote OCI reference; it (like
+/// `options`, whose values arrive stringified from the engine) stays
+/// optional so an older engine that does not send features — or sends a
+/// feature without one of these fields — keeps decoding.
+struct DevContainerFeature: Decodable, Equatable, Sendable {
+    let id: String
+    let local: Bool?
+    let options: [String: String]?
+
+    enum CodingKeys: String, CodingKey { case id, local, options }
+
+    init(id: String = "", local: Bool? = nil, options: [String: String]? = nil) {
+        self.id = id
+        self.local = local
+        self.options = options
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decodeIfPresent(String.self, forKey: .id) ?? ""
+        local = try container.decodeIfPresent(Bool.self, forKey: .local)
+        options = try container.decodeIfPresent([String: String].self, forKey: .options)
+    }
+}
+
 struct Item: Decodable, Identifiable, Sendable {
     let key, name, source, state, detail: String
     /// Set by engines that know which Compose project a container belongs to.
@@ -69,7 +95,7 @@ struct Item: Decodable, Identifiable, Sendable {
     /// Nested Kubernetes metadata for pod, service, forward and status rows.
     /// Optional so every non-Kubernetes row and older engine keeps decoding.
     let k8s: K8sMeta?
-    /// Flat devcontainer plan fields. The engine's `devcontainer config|up`
+    /// Flat devcontainer plan fields. The engine's `devcontainer config|up|down`
     /// reply carries one item with `provider`/`container`/`image`/`config`/
     /// `workspace`/`workspaceFolder`/`ports`/`mounts`/`warnings` instead of
     /// inventory fields, so these stay nil for ordinary rows and the decoder
@@ -85,6 +111,7 @@ struct Item: Decodable, Identifiable, Sendable {
     let devcontainerPorts: [DevContainerPort]?
     let devcontainerMounts: [DevContainerMount]?
     let devcontainerPostCreateCommandCount: Int?
+    let devcontainerFeatures: [DevContainerFeature]?
     let devcontainerWarnings: [String]?
     /// Stable identity computed once per decoded row. Joining the fields on
     /// every access allocated a fresh String each time SwiftUI asked for it.
@@ -105,6 +132,7 @@ struct Item: Decodable, Identifiable, Sendable {
         case devcontainerPorts = "ports"
         case devcontainerMounts = "mounts"
         case devcontainerPostCreateCommandCount = "postCreateCommands"
+        case devcontainerFeatures = "features"
         case devcontainerWarnings = "warnings"
     }
 
@@ -122,6 +150,7 @@ struct Item: Decodable, Identifiable, Sendable {
          devcontainerPorts: [DevContainerPort]? = nil,
          devcontainerMounts: [DevContainerMount]? = nil,
          devcontainerPostCreateCommandCount: Int? = nil,
+         devcontainerFeatures: [DevContainerFeature]? = nil,
          devcontainerWarnings: [String]? = nil) {
         self.key = key
         self.name = name
@@ -150,6 +179,7 @@ struct Item: Decodable, Identifiable, Sendable {
         self.devcontainerPorts = devcontainerPorts
         self.devcontainerMounts = devcontainerMounts
         self.devcontainerPostCreateCommandCount = devcontainerPostCreateCommandCount
+        self.devcontainerFeatures = devcontainerFeatures
         self.devcontainerWarnings = devcontainerWarnings
         // Interpolation appends into one buffer; the array literal plus
         // `joined` allocated an array and a second string per row.
@@ -205,6 +235,8 @@ struct Item: Decodable, Identifiable, Sendable {
                 [DevContainerMount].self, forKey: .devcontainerMounts),
             devcontainerPostCreateCommandCount: try container.decodeIfPresent(
                 Int.self, forKey: .devcontainerPostCreateCommandCount),
+            devcontainerFeatures: try container.decodeIfPresent(
+                [DevContainerFeature].self, forKey: .devcontainerFeatures),
             devcontainerWarnings: try container.decodeIfPresent(
                 [String].self, forKey: .devcontainerWarnings)
         )

@@ -856,7 +856,7 @@ fn run(args: &[String]) -> Result<Outcome> {
             ));
             return Ok(Outcome::Session(crate::engine::pty::run_command(&mut cmd)?));
         }
-        "devcontainer-up" | "devcontainer-config" => {
+        "devcontainer-up" | "devcontainer-config" | "devcontainer-down" => {
             return devcontainer::run_for(d, action, rest).map(Outcome::Reply);
         }
         "compose" if d => {

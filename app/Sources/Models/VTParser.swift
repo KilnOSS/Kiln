@@ -104,19 +104,25 @@ final class VTParser {
 
     // MARK: Ground
 
+    private func dropPendingUTF8() {
+        utf8.removeAll(keepingCapacity: true)
+        utf8Needed = 0
+    }
+
     private func ground(_ byte: UInt8) {
         switch byte {
         case 0x1B:
+            // An escape ends any pending scalar; a later continuation byte
+            // must not resurrect bytes from before the sequence.
+            dropPendingUTF8()
             state = .escape
         case 0x00...0x1F:
+            dropPendingUTF8()
             control(byte)
         case 0x7F:
-            break
+            dropPendingUTF8()
         case 0x20...0x7E:
-            if utf8Needed != 0 {
-                utf8.removeAll(keepingCapacity: true)
-                utf8Needed = 0
-            }
+            dropPendingUTF8()
             buffer.put(TerminalBuffer.asciiText[Int(byte) - 0x20])
         default:
             utf8Byte(byte)
@@ -147,6 +153,14 @@ final class VTParser {
                 return
             }
             utf8.append(byte)
+        } else if byte < 0x80 || byte > 0xBF {
+            // A non-continuation byte interrupts the pending scalar. Emit
+            // the replacement for the truncated sequence, then reprocess
+            // this byte as a fresh lead instead of swallowing it into the
+            // dead sequence.
+            dropPendingUTF8()
+            buffer.put("\u{FFFD}")
+            utf8Byte(byte)
         } else {
             utf8.append(byte)
             if utf8.count == utf8Needed {
@@ -187,6 +201,7 @@ final class VTParser {
             buffer.lineFeed()
         case UInt8(ascii: "M"): buffer.reverseIndex()
         case UInt8(ascii: "c"): buffer.reset()
+        case 0x1B: state = .escape // A second ESC restarts the escape.
         default: break
         }
     }
@@ -194,6 +209,15 @@ final class VTParser {
     // MARK: CSI
 
     private func csi(_ byte: UInt8) {
+        if byte == 0x1B {
+            // ESC aborts the partial sequence and starts a fresh escape,
+            // even after the sequence overflowed into `csiIgnore`.
+            params.removeAll(keepingCapacity: true)
+            current = nil
+            privateMarker = nil
+            state = .escape
+            return
+        }
         if state == .csiIgnore {
             if (0x40...0x7E).contains(byte) { state = .ground }
             return
