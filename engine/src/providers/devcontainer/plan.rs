@@ -6,7 +6,9 @@ use super::{
     fields::{FeatureId, FeatureSpec, MountSource, MountSpec},
     Provider, MAX_MOUNTS, SENSITIVE_RW_FOLDERS,
 };
-use crate::providers::{apple, forward, push_quoted, share};
+#[cfg(test)]
+use crate::providers::apple;
+use crate::providers::{forward, push_quoted, share};
 use anyhow::{ensure, Context, Result};
 use serde_json::{json, Value};
 use std::{
@@ -332,9 +334,8 @@ impl Plan {
         for (index, feature) in self.features.iter().enumerate() {
             let dest = format!("/tmp/kiln-devcontainer-features/{index}");
             out.push_str(&format!("COPY features/{index} {dest}\n"));
-            let mut run = format!(
-                "RUN chmod -R 0755 {dest} && cd {dest} && chmod +x ./install.sh && "
-            );
+            let mut run =
+                format!("RUN chmod -R 0755 {dest} && cd {dest} && chmod +x ./install.sh && ");
             for (name, value) in &feature.options {
                 let mut quoted = String::new();
                 push_quoted(&mut quoted, value);
@@ -356,6 +357,7 @@ impl Plan {
     }
 
     /// Apple build argv, through the existing Apple build machinery.
+    #[cfg(test)]
     pub(super) fn apple_build_args(&self) -> Result<Vec<String>> {
         let build = self
             .build

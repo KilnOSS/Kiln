@@ -297,6 +297,7 @@ fn canonical_home(home_dir: &Path) -> PathBuf {
     fs::canonicalize(home_dir).unwrap_or_else(|_| home_dir.to_path_buf())
 }
 
+#[cfg(test)]
 pub(crate) fn rw_share_root(home_dir: &Path, configured: &Path) -> Result<PathBuf> {
     rw_share_root_at(&canonical_home(home_dir), configured)
 }

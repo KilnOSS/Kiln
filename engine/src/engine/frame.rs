@@ -87,7 +87,10 @@ impl<'a> Cursor<'a> {
     /// Escaped strings return `None` so the serde path decodes them.
     fn quoted(&mut self) -> Option<&'a [u8]> {
         self.expect(b"\"")?;
-        let end = self.at + self.bytes[self.at..].iter().position(|&byte| byte == b'"')?;
+        let end = self.at
+            + self.bytes[self.at..]
+                .iter()
+                .position(|&byte| byte == b'"')?;
         let body = &self.bytes[self.at..end];
         if body.iter().any(|&byte| byte == b'\\' || byte < 0x20) {
             return None;
@@ -110,9 +113,7 @@ impl<'a> Cursor<'a> {
             return None;
         }
         digits.iter().try_fold(0u64, |value, &digit| {
-            value
-                .checked_mul(10)?
-                .checked_add(u64::from(digit - b'0'))
+            value.checked_mul(10)?.checked_add(u64::from(digit - b'0'))
         })
     }
 }
@@ -218,6 +219,7 @@ pub(crate) fn out_frame_into(frame: &mut Vec<u8>, data: &[u8]) {
     frame.extend_from_slice(b"\"}");
 }
 
+#[cfg(test)]
 pub(crate) fn out_frame(data: &[u8]) -> String {
     let mut frame = Vec::with_capacity(data.len().div_ceil(3) * 4 + 10);
     out_frame_into(&mut frame, data);
@@ -280,9 +282,8 @@ fn next_escapable(bytes: &[u8]) -> Option<usize> {
         // Bytes below 0x20: lane sum reaches 0x80 exactly from 0x20 up, and
         // bytes at or above 0x80 are excluded by `!word`.
         let below = !((word & LANES) + 0x6060_6060_6060_6060) & !word & HIGHS;
-        let mask = below
-            | eq_mask(word, 0x2222_2222_2222_2222)
-            | eq_mask(word, 0x5c5c_5c5c_5c5c_5c5c);
+        let mask =
+            below | eq_mask(word, 0x2222_2222_2222_2222) | eq_mask(word, 0x5c5c_5c5c_5c5c_5c5c);
         if mask != 0 {
             return Some(index * 8 + (mask.trailing_zeros() / 8) as usize);
         }
@@ -349,10 +350,7 @@ mod tests {
         assert_eq!(parse(&error_frame("boom")), json!({"error": "boom"}));
         // The hand-written escaper matches serde_json byte for byte.
         let tricky = "quote\" slash\\ tab\t nul\0 bell\u{7} café ✓ 𝄞";
-        assert_eq!(
-            parse(&error_frame(tricky)),
-            json!({"error": tricky})
-        );
+        assert_eq!(parse(&error_frame(tricky)), json!({"error": tricky}));
     }
 
     #[test]
@@ -370,11 +368,18 @@ mod tests {
                 let mut text = "a".repeat(offset);
                 text.push(special as char);
                 text.push_str("tail");
-                assert_eq!(quoted(&text), serde_json::to_string(&text).unwrap(), "{text:?}");
+                assert_eq!(
+                    quoted(&text),
+                    serde_json::to_string(&text).unwrap(),
+                    "{text:?}"
+                );
             }
         }
         let all_ascii: String = (0..128u8).map(char::from).collect();
-        assert_eq!(quoted(&all_ascii), serde_json::to_string(&all_ascii).unwrap());
+        assert_eq!(
+            quoted(&all_ascii),
+            serde_json::to_string(&all_ascii).unwrap()
+        );
         for text in ["", "plain", "café ✓ 𝄞", &"x".repeat(1000)] {
             assert_eq!(quoted(text), serde_json::to_string(text).unwrap());
         }
@@ -435,7 +440,7 @@ mod tests {
             Input::Data(b"hi".to_vec())
         );
         assert_eq!(
-            decode_input(br#"{"in":"aG\u003d"}"#).unwrap(),
+            decode_input(br#"{"in":"aGk\u003d"}"#).unwrap(),
             Input::Data(b"hi".to_vec())
         );
         // Extra and duplicate fields keep the serde path's answers.
@@ -464,7 +469,11 @@ mod tests {
             br#"{"resize":{"cols":99999999999999999999999,"rows":4}}"#,
             br#"{"resize":{"cols":10}}"#,
         ] {
-            assert!(decode_input(bad).is_err(), "{:?}", String::from_utf8_lossy(bad));
+            assert!(
+                decode_input(bad).is_err(),
+                "{:?}",
+                String::from_utf8_lossy(bad)
+            );
         }
     }
 

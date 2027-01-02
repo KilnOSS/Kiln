@@ -238,8 +238,7 @@ struct LogSheet: View {
                 "\(stream.lines.count) lines, \(stream.status.title)")
             .onChange(of: stream.lines.last?.id) { _, id in
                 guard followsTail, !stream.paused, let id else { return }
-                if reduceMotion { proxy.scrollTo(id, anchor: .bottom) }
-                else { withAnimation(.easeOut(duration: 0.15)) { proxy.scrollTo(id, anchor: .bottom) } }
+                proxy.scrollTo(id, anchor: .bottom)
             }
             .onChange(of: stream.currentMatchID) { _, id in
                 guard let id else { return }

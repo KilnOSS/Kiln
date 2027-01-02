@@ -109,30 +109,38 @@ private final class PTYReader: @unchecked Sendable {
         lock.unlock()
 
         if !complete.isEmpty {
+            var producedOutput = false
             complete.withUnsafeBytes { raw in
                 guard let base = raw.bindMemory(to: UInt8.self).baseAddress else { return }
                 let bytes = UnsafeBufferPointer(start: base, count: raw.count)
                 var lineStart = 0
                 for index in 0..<bytes.count where bytes[index] == 0x0A {
-                    handle(PTYProtocol.decode(bytes, from: lineStart, to: index))
+                    if handle(PTYProtocol.decode(bytes, from: lineStart, to: index)) {
+                        producedOutput = true
+                    }
                     lineStart = index + 1
                 }
+            }
+            if producedOutput {
+                onOutput?()
             }
         }
     }
 
-    private func handle(_ event: PTYEvent) {
+    private func handle(_ event: PTYEvent) -> Bool {
         switch event {
         case .output(let bytes):
             for reply in emulator.feed(bytes) { onReply?(reply) }
-            onOutput?()
+            return true
         case .exit(let code):
             lock.lock(); sawExit = true; lock.unlock()
             onEvent?(.exit(code))
+            return false
         case .failure(let message):
             onEvent?(.failure(message))
+            return false
         case .ignored:
-            break
+            return false
         }
     }
 

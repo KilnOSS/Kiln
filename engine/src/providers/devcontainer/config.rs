@@ -481,10 +481,9 @@ pub(super) fn parse_config_text(text: &str, discovered: &Discovered) -> Result<C
             ));
         }
     }
-    for field in ["customizations"] {
-        if object.get(field).is_some_and(|v| !v.is_null()) {
-            warnings.push(format!("{field} were ignored by Kiln's devcontainer MVP"));
-        }
+    let field = "customizations";
+    if object.get(field).is_some_and(|v| !v.is_null()) {
+        warnings.push(format!("{field} were ignored by Kiln's devcontainer MVP"));
     }
     for field in [
         "shutdownAction",

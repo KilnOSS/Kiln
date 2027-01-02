@@ -174,7 +174,7 @@ fn split_key(content: &str) -> Option<(&str, &str)> {
     None
 }
 
-fn parse_quoted<'a>(text: &'a str, number: usize) -> Result<(String, &'a str)> {
+fn parse_quoted(text: &str, number: usize) -> Result<(String, &str)> {
     let mut chars = text.char_indices().peekable();
     let _ = chars.next();
     if text.starts_with('\'') {

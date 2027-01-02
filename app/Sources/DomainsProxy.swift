@@ -57,6 +57,29 @@ final class DomainsProxy: ObservableObject {
     @Published private(set) var dnsStatus: DNSStatus = .stopped
     /// Names the proxy can currently route, for copyable URLs in Settings.
     @Published private(set) var domainNames: [String] = []
+    /// Custom base domain suffix (defaults to `kiln.local`).
+    @Published var baseDomain: String = DomainHost.defaultBase
+    private var currentHosts: [String: [UInt16]] = [:]
+
+    func ports(for name: String) -> [UInt16] {
+        currentHosts[name.lowercased()] ?? []
+    }
+
+    /// Builds a preview URL for a container (and optional specific published port),
+    /// automatically omitting `:80` for HTTP and `:443` for HTTPS.
+    nonisolated static func previewURL(
+        for name: String,
+        port: UInt16? = nil,
+        scheme: String,
+        listenPort: UInt16,
+        base: String = DomainHost.defaultBase
+    ) -> String {
+        let hostPrefix = port.map { "\($0).\(name.lowercased())" } ?? name.lowercased()
+        let isDefaultPort = (scheme == "http" && listenPort == 80)
+            || (scheme == "https" && listenPort == 443)
+        let suffix = isDefaultPort ? "" : ":\(listenPort)"
+        return "\(scheme)://\(hostPrefix).\(base)\(suffix)"
+    }
 
     private var server: ProxyServer?
     private var httpsServer: ProxyServer?
@@ -70,23 +93,30 @@ final class DomainsProxy: ObservableObject {
     func update(containers: [Item]) {
         self.containers = containers
         let hosts = Self.hostMap(containers)
+        let activeBase = DomainHost.normalizeBase(baseDomain) ?? DomainHost.defaultBase
+        currentHosts = hosts
+        server?.updateBaseDomain(activeBase)
         server?.updateHosts(hosts)
+        httpsServer?.updateBaseDomain(activeBase)
         httpsServer?.updateHosts(hosts)
-        domainNames = hosts.keys.sorted()
-        dnsServer?.update(names: Self.dnsNames(containers))
+        let nextDomainNames = hosts.keys.sorted()
+        if domainNames != nextDomainNames {
+            domainNames = nextDomainNames
+        }
+        dnsServer?.update(names: Self.dnsNames(containers, base: activeBase))
     }
 
-    func start(port: UInt16 = DomainsProxy.defaultPort) {
+    func start(port: UInt16 = DomainsProxy.defaultPort, httpsPort: UInt16 = DomainsProxy.httpsPort) {
         startHTTP(port: port)
         startDNS()
-        startHTTPS()
+        startHTTPS(port: httpsPort)
     }
 
     /// Stops every listener. Used after install/uninstall so a new certificate
     /// or resolver state is picked up without a relaunch.
-    func restart(port: UInt16 = DomainsProxy.defaultPort) {
+    func restart(port: UInt16 = DomainsProxy.defaultPort, httpsPort: UInt16 = DomainsProxy.httpsPort) {
         stop()
-        start(port: port)
+        start(port: port, httpsPort: httpsPort)
     }
 
     private func startHTTP(port: UInt16) {
@@ -103,7 +133,7 @@ final class DomainsProxy: ObservableObject {
         }
     }
 
-    private func startHTTPS() {
+    private func startHTTPS(port: UInt16 = DomainsProxy.httpsPort) {
         guard httpsServer == nil else { return }
         guard let identity = DomainCertificates.loadIdentity() else {
             httpsStatus = .unavailable("Install the local CA to enable HTTPS")
@@ -111,7 +141,7 @@ final class DomainsProxy: ObservableObject {
         }
         httpsStatus = .starting
         let server = ProxyServer(
-            port: Self.httpsPort, hosts: Self.hostMap(containers), identity: identity
+            port: port, hosts: Self.hostMap(containers), identity: identity
         ) { [weak self] event in
             Task { @MainActor in self?.handleHTTPS(event) }
         }
@@ -201,12 +231,19 @@ final class DomainsProxy: ObservableObject {
     /// Names the DNS responder answers. Every known container is included,
     /// even a stopped one: a bookmark should reach the proxy's 503 page rather
     /// than time out. The apex is resolved only to reach the proxy index.
-    nonisolated static func dnsNames(_ containers: [Item]) -> Set<String> {
-        var names: Set<String> = [DomainHost.base]
+    /// Containers with multiple published ports also get `<port>.<name>.<base>`.
+    nonisolated static func dnsNames(_ containers: [Item], base: String = DomainHost.defaultBase) -> Set<String> {
+        var names: Set<String> = [base]
         for item in containers {
             let label = item.name.lowercased()
             guard !label.isEmpty else { continue }
-            names.insert(label + "." + DomainHost.base)
+            names.insert(label + "." + base)
+            let ports = (item.localPorts ?? []).filter { $0 > 0 }
+            if ports.count > 1 {
+                for port in ports {
+                    names.insert("\(port).\(label).\(base)")
+                }
+            }
         }
         return names
     }
@@ -268,18 +305,25 @@ final class ProxyServer: @unchecked Sendable {
     private let onEvent: @Sendable (Event) -> Void
     private var listener: NWListener?
     private var hosts: [String: [UInt16]]
+    private var baseDomain: String
     private var bridges: [ObjectIdentifier: Bridge] = [:]
 
     init(port: UInt16, hosts: [String: [UInt16]], identity: SecIdentity? = nil,
+         baseDomain: String = DomainHost.defaultBase,
          onEvent: @escaping @Sendable (Event) -> Void) {
         self.port = port
         self.identity = identity
         self.hosts = hosts
+        self.baseDomain = baseDomain
         self.onEvent = onEvent
     }
 
     func updateHosts(_ hosts: [String: [UInt16]]) {
         queue.async { self.hosts = hosts }
+    }
+
+    func updateBaseDomain(_ base: String) {
+        queue.async { self.baseDomain = base }
     }
 
     func start() throws {
@@ -448,20 +492,33 @@ final class ProxyServer: @unchecked Sendable {
                     body: "The request has no Host header.")
             return
         }
-        guard let host = DomainHost.parse(hostValue) else {
+        guard let host = DomainHost.parse(hostValue, base: baseDomain) else {
             respond(bridge, status: 400, reason: "Bad Request",
                     body: "The Host header is not a valid Kiln domain.")
             return
         }
-        guard let ports = hosts[host.label], let first = ports.first else {
+        var resolvedLabel = host.label
+        var subdomainPort: UInt16?
+        if hosts[resolvedLabel] == nil, let dot = host.label.firstIndex(of: ".") {
+            let prefix = host.label[..<dot]
+            let rest = String(host.label[host.label.index(after: dot)...])
+            if prefix.allSatisfy(\.isNumber), let parsed = UInt16(prefix), parsed > 0,
+               hosts[rest] != nil {
+                resolvedLabel = rest
+                subdomainPort = parsed
+            }
+        }
+        guard let ports = hosts[resolvedLabel], let first = ports.first else {
             respond(bridge, status: 404, reason: "Not Found",
                     body: "No running container is published as \(host.label).kiln.local.")
             return
         }
-        // A client-supplied port is honored only when the container already
-        // publishes it; otherwise the first published port is used. The
-        // request can never select an arbitrary upstream port.
-        let port = host.port.flatMap { ports.contains($0) ? $0 : nil } ?? first
+        // A client-supplied port (either via `<port>.<name>.kiln.local` or the
+        // Host header port) is honored only when the container already publishes
+        // it; otherwise the first published port is used. The request can never
+        // select an arbitrary upstream port.
+        let requestedPort = subdomainPort ?? host.port
+        let port = requestedPort.flatMap { ports.contains($0) ? $0 : nil } ?? first
         connect(bridge, head: head, rest: rest, port: port)
     }
 

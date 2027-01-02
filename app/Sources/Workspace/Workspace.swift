@@ -6,7 +6,7 @@ struct Workspace: View {
     @Environment(\.accessibilityReduceMotion) var reduceMotion
     @Environment(\.accessibilityReduceTransparency) var reduceTransparency
     @Environment(\.accessibilityDifferentiateWithoutColor) var differentiateWithoutColor
-    @ObservedObject var domainsProxy = DomainsProxy.shared
+    var domainsProxy: DomainsProxy { DomainsProxy.shared }
     /// Shared with the menu bar; owned by the app scene.
     let inventory: Inventory
     @State private var profile = "small"

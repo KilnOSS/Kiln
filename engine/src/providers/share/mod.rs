@@ -224,6 +224,7 @@ fn live_guest_path(source: &str, roots: &[vm::LiveShare]) -> Option<String> {
 /// Rewrite one `-v`/`--volume` value. Named volumes are untouched; an absolute
 /// host path under the live read-write root maps to it, anything else is
 /// staged read-only and replaced with its guest path.
+#[cfg(test)]
 fn rewrite_volume(value: &str, home: &Path, mounts: &mut Mounts) -> Result<String> {
     rewrite_volume_cached(value, home, mounts, &mut RewriteCache::default())
 }
@@ -280,6 +281,7 @@ fn rewrite_volume_cached(
 
 /// Rewrite one `--mount` value. Only `type=bind` carries a host path; volume
 /// and tmpfs mounts are left exactly as given.
+#[cfg(test)]
 fn rewrite_mount(value: &str, home: &Path, mounts: &mut Mounts) -> Result<String> {
     rewrite_mount_cached(value, home, mounts, &mut RewriteCache::default())
 }

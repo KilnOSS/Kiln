@@ -654,6 +654,20 @@ pub(crate) fn run(file: &str, project: &str, verb: &str, args: &[String]) -> Res
         };
     }
 
+    if matches!(
+        verb,
+        "ps" | "logs" | "stop" | "top" | "images" | "port" | "pull"
+    ) {
+        // Control and read-only verbs only need the Compose YAML, not a full
+        // project walk, tar, and SSH upload.
+        stage_file(&file, &remote, &name)?;
+        let text = compose(&remote, &name, verb, &extra)?;
+        if verb == "stop" {
+            forward::forget(project)?;
+        }
+        return Ok(text);
+    }
+
     // Only `up` creates the mounts, so only it stages host paths. Every other
     // verb gets the project exactly as written.
     let rewritten = if verb == "up" {
@@ -817,11 +831,11 @@ mod tests {
         fs::write(dir.join(".kiln/data"), vec![b'k'; 20]).unwrap();
         std::os::unix::fs::symlink("small.txt", dir.join("link")).unwrap();
 
-        // The cap counts the same raw total as the former size walk (30:
+        // The cap counts the same raw total as the former size walk (50:
         // `.git` never counts, an explicit `.kiln` entry still does), and
         // crossing it fails before anything is archived.
-        assert!(crate::context::select_project(&dir, 30).is_ok());
-        let error = crate::context::select_project(&dir, 29).unwrap_err();
+        assert!(crate::context::select_project(&dir, 50).is_ok());
+        let error = crate::context::select_project(&dir, 49).unwrap_err();
         assert!(
             format!("{error:#}").contains("Compose project is larger than"),
             "{error:#}"

@@ -6,8 +6,8 @@ use super::{
         substitute, validate_container_path, validate_env_key, validate_image_ref, validate_user,
         validate_volume_name,
     },
-    MAX_ENV_ENTRIES, MAX_ENV_VALUE_BYTES, MAX_FEATURE_OPTION_BYTES, MAX_FEATURE_OPTIONS,
-    MAX_FEATURE_REF_BYTES, MAX_FEATURES, MAX_FORWARD_PORTS, MAX_MOUNTS,
+    MAX_ENV_ENTRIES, MAX_ENV_VALUE_BYTES, MAX_FEATURES, MAX_FEATURE_OPTIONS,
+    MAX_FEATURE_OPTION_BYTES, MAX_FEATURE_REF_BYTES, MAX_FORWARD_PORTS, MAX_MOUNTS,
     MAX_POST_CREATE_COMMANDS, MAX_POST_CREATE_SHELL_BYTES, MAX_POST_CREATE_TOKENS,
     MAX_POST_CREATE_TOKEN_BYTES, MAX_RUN_ARGS, MAX_RUN_ARG_BYTES,
 };
@@ -136,8 +136,7 @@ pub(super) fn parse_features(
             FeatureId::Local(joined)
         } else {
             ensure!(
-                expanded.contains('/')
-                    && !expanded.starts_with('-'),
+                expanded.contains('/') && !expanded.starts_with('-'),
                 "Invalid feature id {raw_id:?}; use an OCI reference such as \
                  ghcr.io/devcontainers/features/node:1 or a local path such as ./my-feature"
             );

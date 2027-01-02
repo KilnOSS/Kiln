@@ -401,7 +401,7 @@ fn inspect_status(raw: &str) -> Option<String> {
 /// Map every container name the runtime knows to its state from one listing.
 /// `ls --format json` reports the name as the top-level `id` (with the same
 /// value under `configuration.id`) and the state under `status.state`.
-fn listed_states<'a>(value: &'a Value) -> Option<BTreeMap<&'a str, &'a str>> {
+fn listed_states(value: &Value) -> Option<BTreeMap<&str, &str>> {
     let items = value.as_array()?;
     let mut states = BTreeMap::new();
     for item in items {

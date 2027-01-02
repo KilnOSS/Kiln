@@ -763,11 +763,11 @@ struct FeatureModelTests {
         )
 
         check(commandAvailability(.openCompose, in: commandContext()) == .available,
-              "compose requires Docker")
+              "compose is available on Docker")
         check(
             commandAvailability(.openCompose, in: commandContext(runtime: .apple))
-                == .unavailable(.requiresDocker),
-            "compose explains the Docker requirement on Apple"
+                == .available,
+            "compose is also available on Apple Container"
         )
         check(
             commandAvailability(

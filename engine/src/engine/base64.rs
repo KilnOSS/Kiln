@@ -25,7 +25,7 @@ pub(crate) fn encode_into(out: &mut Vec<u8>, data: &[u8]) {
     // bounds/capacity check per four output bytes.
     let start = out.len();
     out.resize(start + blocks.len() * 4 + tail_len, 0);
-    for (slot, &block) in out[start..].chunks_exact_mut(4).zip(blocks) {
+    for (slot, &block) in out[start..].as_chunks_mut::<4>().0.iter_mut().zip(blocks) {
         slot.copy_from_slice(&encode_block(block));
     }
     if !tail.is_empty() {
@@ -77,7 +77,7 @@ pub(crate) fn decode(text: &str) -> Option<Vec<u8>> {
     };
     // One exact allocation, filled block by block in place.
     let mut out = vec![0u8; full.len() * 3 + used];
-    for (slot, &block) in out.chunks_exact_mut(3).zip(full) {
+    for (slot, &block) in out.as_chunks_mut::<3>().0.iter_mut().zip(full) {
         slot.copy_from_slice(&decode_block(block)?);
     }
     out[full.len() * 3..].copy_from_slice(&tail[..used]);

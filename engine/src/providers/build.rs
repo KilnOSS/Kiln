@@ -17,7 +17,7 @@ use anyhow::{bail, ensure, Context, Result};
 use std::{
     ffi::OsString,
     fs::{self, File},
-    io::{BufRead, BufReader, Write},
+    io::{BufRead, BufReader, BufWriter, Write},
     path::{Path, PathBuf},
     process::Command,
 };
@@ -90,6 +90,7 @@ pub(crate) fn dockerfile_in_context(
 
 /// Reject a Dockerfile that asks for another platform. A variable is allowed:
 /// it is resolved by the builder, which Kiln already pins to arm64.
+#[cfg(test)]
 pub(crate) fn check_platform(text: &str) -> Result<()> {
     for line in text.lines() {
         check_platform_line(line)?;
@@ -214,11 +215,23 @@ pub(crate) fn run(tag: &str, context: &str, dockerfile: Option<&str>) -> Result<
         Some(MAX_CONTEXT_BYTES),
     )?;
     let (list, mut handle) = vm::temp_file(&home, "build-list")?;
-    handle
-        .write_all(&selection.nul_list())
-        .with_context(|| "Could not write the build context list")?;
-    drop(handle);
     let _list_cleanup = TempFile(list.clone());
+    {
+        let mut writer = BufWriter::new(&mut handle);
+        for entry in &selection.entries {
+            writer
+                .write_all(entry.as_os_str().as_encoded_bytes())
+                .with_context(|| "Could not write the build context list")?;
+            writer
+                .write_all(&[0])
+                .with_context(|| "Could not write the build context list")?;
+        }
+        writer
+            .flush()
+            .with_context(|| "Could not write the build context list")?;
+    }
+    drop(handle);
+    drop(selection);
     let (tar, handle) = vm::temp_file(&home, "build-context")?;
     // tar truncates the file in place, so the handle is not needed.
     drop(handle);

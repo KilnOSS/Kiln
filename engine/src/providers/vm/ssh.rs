@@ -77,6 +77,7 @@ pub(crate) fn ssh_options(connect_timeout: &str) -> Vec<String> {
 
 /// [`ssh_options`] plus the connection multiplexing used by ordinary calls and
 /// the destination.
+#[cfg(test)]
 pub(super) fn ssh_args(connect_timeout: &str) -> Vec<String> {
     let timeout = format!("ConnectTimeout={connect_timeout}");
     let port = SSH_PORT.to_string();
@@ -134,6 +135,7 @@ pub(super) fn ssh_command(tty: bool) -> Result<Command> {
 /// so `true` would report ready too early; `docker info` is the real gate.
 /// The remote command is bounded by `timeout` so a wedged daemon cannot hold
 /// the probe open, and the SSH connect timeout stays at two seconds.
+#[cfg(test)]
 pub(super) fn probe_args() -> Vec<String> {
     let mut args = ssh_args("2");
     args.push("timeout 5 docker info".to_owned());
