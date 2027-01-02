@@ -355,6 +355,9 @@ pub(crate) fn stage_in(source: &str, home: &Path) -> Result<PathBuf> {
     let root = shares_root(home);
     fs::create_dir_all(&root)?;
     set_mode(&root, 0o700)?;
+    if let Some(dest) = already_staged(&canonical, &root)? {
+        return Ok(dest);
+    }
     let temp = temp_dir(&root)?;
     let staged = stage_into(&canonical, &root, &temp);
     // A successful directory publish renamed `temp`, so this is a no-op.
@@ -363,15 +366,6 @@ pub(crate) fn stage_in(source: &str, home: &Path) -> Result<PathBuf> {
 }
 
 pub(super) fn stage_into(canonical: &Path, root: &Path, temp: &Path) -> Result<PathBuf> {
-    // Unchanged since it was last staged: the published tree already holds
-    // exactly these bytes, so reuse it instead of copying the whole tree
-    // into `temp` only to discard it. On a probe miss the copy below runs
-    // as before and publishes under the digest of the bytes it actually
-    // wrote, so a source changed between probe and copy is still staged
-    // correctly rather than under the probed id.
-    if let Some(dest) = already_staged(canonical, root)? {
-        return Ok(dest);
-    }
     let is_dir = canonical.is_dir();
     let mut digest = root_digest(canonical, is_dir);
     if is_dir {
