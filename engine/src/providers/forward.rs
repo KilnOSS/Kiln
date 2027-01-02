@@ -319,6 +319,32 @@ fn hmp(command_line: &str) -> Result<()> {
 /// capabilities failed); an inner error is that command's own HMP failure.
 /// `stop_on_error` ends the session at the first failure, so no later command
 /// changes the guest when a caller needs all-or-nothing ordering.
+pub(crate) fn add_forwards(ports: &[(u16, u16)]) -> Result<()> {
+    if ports.is_empty() {
+        return Ok(());
+    }
+    let commands: Vec<String> = ports
+        .iter()
+        .map(|(host, guest)| format!("hostfwd_add tcp:127.0.0.1:{host}-:{guest}"))
+        .collect();
+    let results = hmp_session(&commands, true)?;
+    for result in results {
+        result?;
+    }
+    Ok(())
+}
+
+pub(crate) fn remove_forwards(host_ports: &[u16]) {
+    if host_ports.is_empty() {
+        return;
+    }
+    let commands: Vec<String> = host_ports
+        .iter()
+        .map(|host| format!("hostfwd_remove tcp:127.0.0.1:{host}"))
+        .collect();
+    let _ = hmp_session(&commands, false);
+}
+
 fn hmp_session(commands: &[String], stop_on_error: bool) -> Result<Vec<Result<()>>> {
     if commands.is_empty() {
         return Ok(Vec::new());

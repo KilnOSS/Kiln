@@ -176,26 +176,10 @@ pub(super) fn register_docker_ports(plan: &Plan, root: &Path) -> Result<()> {
     }
     let original_ledger = forward::load(root);
     let mut ledger = original_ledger.clone();
-    let mut added: Vec<u16> = Vec::new();
-    let rollback = |added: &[u16]| {
-        for host in added {
-            let _ = forward::remove_forward(*host);
-        }
-        let _ = forward::save(root, &original_ledger);
-    };
     for (host, guest) in &plan.ports {
-        let step = (|| -> Result<()> {
-            forward::validate_ports(*host, *guest)?;
-            forward::ensure_host_port(*host)?;
-            forward::allocate(&ledger, *host, *guest, &plan.container)?;
-            forward::add_forward(*host, *guest)?;
-            Ok(())
-        })();
-        if let Err(error) = step {
-            rollback(&added);
-            return Err(error);
-        }
-        added.push(*host);
+        forward::validate_ports(*host, *guest)?;
+        forward::ensure_host_port(*host)?;
+        forward::allocate(&ledger, *host, *guest, &plan.container)?;
         ledger.push(forward::Forward {
             container: plan.container.clone(),
             container_id: String::new(),
@@ -203,17 +187,23 @@ pub(super) fn register_docker_ports(plan: &Plan, root: &Path) -> Result<()> {
             guest_port: *guest,
         });
     }
+    let host_ports: Vec<u16> = plan.ports.iter().map(|(h, _)| *h).collect();
+    if let Err(error) = forward::add_forwards(&plan.ports) {
+        forward::remove_forwards(&host_ports);
+        let _ = forward::save(root, &original_ledger);
+        return Err(error);
+    }
     if let Err(error) = forward::save(root, &ledger) {
-        rollback(&added);
+        forward::remove_forwards(&host_ports);
+        let _ = forward::save(root, &original_ledger);
         return Err(error);
     }
     Ok(())
 }
 
 pub(super) fn rollback_docker_ports(plan: &Plan, root: &Path) {
-    for (host, _) in &plan.ports {
-        let _ = forward::remove_forward(*host);
-    }
+    let host_ports: Vec<u16> = plan.ports.iter().map(|(h, _)| *h).collect();
+    forward::remove_forwards(&host_ports);
     let mut ledger = forward::load(root);
     ledger.retain(|entry| entry.container != plan.container);
     let _ = forward::save(root, &ledger);

@@ -654,6 +654,20 @@ pub(crate) fn run(file: &str, project: &str, verb: &str, args: &[String]) -> Res
         };
     }
 
+    if matches!(
+        verb,
+        "ps" | "logs" | "stop" | "top" | "images" | "port" | "pull"
+    ) {
+        // Control and read-only verbs only need the Compose YAML, not a full
+        // project walk, tar, and SSH upload.
+        stage_file(&file, &remote, &name)?;
+        let text = compose(&remote, &name, verb, &extra)?;
+        if verb == "stop" {
+            forward::forget(project)?;
+        }
+        return Ok(text);
+    }
+
     // Only `up` creates the mounts, so only it stages host paths. Every other
     // verb gets the project exactly as written.
     let rewritten = if verb == "up" {
