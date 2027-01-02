@@ -90,6 +90,7 @@ pub(crate) fn dockerfile_in_context(
 
 /// Reject a Dockerfile that asks for another platform. A variable is allowed:
 /// it is resolved by the builder, which Kiln already pins to arm64.
+#[cfg(test)]
 pub(crate) fn check_platform(text: &str) -> Result<()> {
     for line in text.lines() {
         check_platform_line(line)?;

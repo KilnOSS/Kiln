@@ -219,6 +219,7 @@ pub(crate) fn out_frame_into(frame: &mut Vec<u8>, data: &[u8]) {
     frame.extend_from_slice(b"\"}");
 }
 
+#[cfg(test)]
 pub(crate) fn out_frame(data: &[u8]) -> String {
     let mut frame = Vec::with_capacity(data.len().div_ceil(3) * 4 + 10);
     out_frame_into(&mut frame, data);

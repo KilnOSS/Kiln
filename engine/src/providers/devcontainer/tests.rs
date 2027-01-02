@@ -861,9 +861,8 @@ fn features_dockerfile_layers_install_scripts_on_the_base() {
     );
     // Option values are shell-quoted as single words, names upper-cased.
     assert!(dockerfile.contains("VERSION='20 lts'"), "{dockerfile}");
-    assert_eq!(
+    assert!(
         dockerfile.contains("CMD='echo '\"'\"'x'\"'\"''"),
-        true,
         "{dockerfile}"
     );
     assert!(dockerfile.contains("_REMOTE_USER='vscode'"), "{dockerfile}");

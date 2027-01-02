@@ -6,7 +6,9 @@ use super::{
     fields::{FeatureId, FeatureSpec, MountSource, MountSpec},
     Provider, MAX_MOUNTS, SENSITIVE_RW_FOLDERS,
 };
-use crate::providers::{apple, forward, push_quoted, share};
+#[cfg(test)]
+use crate::providers::apple;
+use crate::providers::{forward, push_quoted, share};
 use anyhow::{ensure, Context, Result};
 use serde_json::{json, Value};
 use std::{
@@ -355,6 +357,7 @@ impl Plan {
     }
 
     /// Apple build argv, through the existing Apple build machinery.
+    #[cfg(test)]
     pub(super) fn apple_build_args(&self) -> Result<Vec<String>> {
         let build = self
             .build

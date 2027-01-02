@@ -267,6 +267,7 @@ impl Selection {
 
 /// Walk the context once, sorted, applying the ignore rules. Symlinks are kept
 /// as links (never followed here); sockets, FIFOs and devices are skipped.
+#[cfg(test)]
 pub(crate) fn select(
     context: &Path,
     dockerfile: Option<&Path>,
