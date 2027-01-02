@@ -9,6 +9,8 @@ publishes pre-release developer builds only.
 
 ## [Unreleased]
 
+## [0.2.5] - 2027-01-02
+
 ### Added
 
 - Dev Container `features` support: local feature folders and remote OCI
