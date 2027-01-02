@@ -201,12 +201,19 @@ final class DomainsProxy: ObservableObject {
     /// Names the DNS responder answers. Every known container is included,
     /// even a stopped one: a bookmark should reach the proxy's 503 page rather
     /// than time out. The apex is resolved only to reach the proxy index.
+    /// Containers with multiple published ports also get `<port>.<name>.kiln.local`.
     nonisolated static func dnsNames(_ containers: [Item]) -> Set<String> {
         var names: Set<String> = [DomainHost.base]
         for item in containers {
             let label = item.name.lowercased()
             guard !label.isEmpty else { continue }
             names.insert(label + "." + DomainHost.base)
+            let ports = (item.localPorts ?? []).filter { $0 > 0 }
+            if ports.count > 1 {
+                for port in ports {
+                    names.insert("\(port).\(label).\(DomainHost.base)")
+                }
+            }
         }
         return names
     }
@@ -453,15 +460,28 @@ final class ProxyServer: @unchecked Sendable {
                     body: "The Host header is not a valid Kiln domain.")
             return
         }
-        guard let ports = hosts[host.label], let first = ports.first else {
+        var resolvedLabel = host.label
+        var subdomainPort: UInt16?
+        if hosts[resolvedLabel] == nil, let dot = host.label.firstIndex(of: ".") {
+            let prefix = host.label[..<dot]
+            let rest = String(host.label[host.label.index(after: dot)...])
+            if prefix.allSatisfy(\.isNumber), let parsed = UInt16(prefix), parsed > 0,
+               hosts[rest] != nil {
+                resolvedLabel = rest
+                subdomainPort = parsed
+            }
+        }
+        guard let ports = hosts[resolvedLabel], let first = ports.first else {
             respond(bridge, status: 404, reason: "Not Found",
                     body: "No running container is published as \(host.label).kiln.local.")
             return
         }
-        // A client-supplied port is honored only when the container already
-        // publishes it; otherwise the first published port is used. The
-        // request can never select an arbitrary upstream port.
-        let port = host.port.flatMap { ports.contains($0) ? $0 : nil } ?? first
+        // A client-supplied port (either via `<port>.<name>.kiln.local` or the
+        // Host header port) is honored only when the container already publishes
+        // it; otherwise the first published port is used. The request can never
+        // select an arbitrary upstream port.
+        let requestedPort = subdomainPort ?? host.port
+        let port = requestedPort.flatMap { ports.contains($0) ? $0 : nil } ?? first
         connect(bridge, head: head, rest: rest, port: port)
     }
 
