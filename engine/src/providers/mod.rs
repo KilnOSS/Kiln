@@ -146,10 +146,7 @@ pub(crate) fn command_mounted(args: &[&str], mounts: share::Mounts) -> Result<Co
 /// reads commands and returns output and an exit status through the same
 /// frames; it just has no prompt, echo or job control of its own.
 fn interactive_remote(prefix: &str, id: &str, command: Option<&str>) -> String {
-    let capacity = prefix.len()
-        + id.len()
-        + 48
-        + command.map_or(0, |command| command.len() + 3);
+    let capacity = prefix.len() + id.len() + 48 + command.map_or(0, |command| command.len() + 3);
     let mut remote = String::with_capacity(capacity);
     remote.push_str(prefix);
     // A real TTY on both hops: the local side is already a PTY, `ssh -t`

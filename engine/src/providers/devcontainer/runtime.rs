@@ -10,7 +10,9 @@ use super::{
 };
 use crate::{
     engine::output::{capture, checked, checked_tail},
-    providers::{build, command, command_mounted, forward, inspect_command, remove_command, share, vm},
+    providers::{
+        build, command, command_mounted, forward, inspect_command, remove_command, share, vm,
+    },
 };
 use anyhow::{bail, ensure, Context, Result};
 use serde_json::Value;
@@ -116,11 +118,7 @@ fn feature_stage() -> Result<FeatureStage> {
 /// later file write outside staging), and cumulative size/count caps
 /// keep a hostile or accidental tree bounded. `budget` is
 /// `(files_copied, bytes_copied)` across all features.
-fn copy_feature_tree(
-    source: &Path,
-    dest: &Path,
-    budget: &mut (usize, u64),
-) -> Result<()> {
+fn copy_feature_tree(source: &Path, dest: &Path, budget: &mut (usize, u64)) -> Result<()> {
     let mut pending: Vec<PathBuf> = vec![source.to_path_buf()];
     let mut dests: Vec<PathBuf> = vec![dest.to_path_buf()];
     fs::create_dir_all(dest)
@@ -156,9 +154,8 @@ fn copy_feature_tree(
                     "Features are larger than {} MiB; refusing to stage them",
                     MAX_FEATURE_TOTAL_BYTES / (1024 * 1024)
                 );
-                fs::copy(&path, &target).with_context(|| {
-                    format!("Could not stage feature file {}", path.display())
-                })?;
+                fs::copy(&path, &target)
+                    .with_context(|| format!("Could not stage feature file {}", path.display()))?;
             } else {
                 bail!(
                     "Feature folder contains a non-regular file ({}) which Kiln does not stage",
@@ -283,7 +280,10 @@ fn curl_request(
     if let Some(cap) = max_filesize {
         cmd.args(["--max-filesize", &cap.to_string()]);
     }
-    cmd.args(["-o"]).arg(body_path).args(["-D"]).arg(headers_path);
+    cmd.args(["-o"])
+        .arg(body_path)
+        .args(["-D"])
+        .arg(headers_path);
     cmd.args(["-w", "%{http_code}"]);
     if let Some(token) = token {
         cmd.args(["-H", &format!("Authorization: Bearer {token}")]);
@@ -323,11 +323,7 @@ fn challenge_param(headers: &str, name: &str) -> Option<String> {
     Some(rest[..end].to_owned())
 }
 
-fn registry_token(
-    headers_path: &Path,
-    body_path: &Path,
-    dest_label: &str,
-) -> Result<String> {
+fn registry_token(headers_path: &Path, body_path: &Path, dest_label: &str) -> Result<String> {
     let headers = fs::read_to_string(headers_path)
         .with_context(|| format!("Could not read the registry challenge for {dest_label}"))?;
     let realm = challenge_param(&headers, "realm")
@@ -388,10 +384,7 @@ pub(super) fn parse_oci_ref(reference: &str) -> Result<(String, String, String)>
             match reference[last_slash..].split_once(':') {
                 Some((_, tag)) if !tag.is_empty() => {
                     let cut = last_slash + reference[last_slash..].find(':').unwrap();
-                    (
-                        reference[..cut].to_owned(),
-                        reference[cut + 1..].to_owned(),
-                    )
+                    (reference[..cut].to_owned(), reference[cut + 1..].to_owned())
                 }
                 _ => (reference.to_owned(), "latest".to_owned()),
             }
@@ -425,7 +418,8 @@ fn registry_json(
     body_path: &Path,
     headers_path: &Path,
 ) -> Result<(Value, Option<String>)> {
-    let accept = "application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json, \
+    let accept =
+        "application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json, \
                   application/vnd.docker.distribution.manifest.list.v2+json, \
                   application/vnd.docker.distribution.manifest.v2+json";
     let mut token: Option<String> = None;
@@ -512,15 +506,16 @@ fn fetch_and_stage_oci_feature(
         let digest = manifests
             .iter()
             .find(|entry| {
-                entry.pointer("/platform/architecture").and_then(Value::as_str) == Some("arm64")
+                entry
+                    .pointer("/platform/architecture")
+                    .and_then(Value::as_str)
+                    == Some("arm64")
                     && entry.pointer("/platform/os").and_then(Value::as_str) == Some("linux")
             })
             .or_else(|| manifests.first())
             .and_then(|entry| entry.get("digest"))
             .and_then(Value::as_str)
-            .with_context(|| {
-                format!("Feature {reference} index has no linux/arm64 manifest")
-            })?
+            .with_context(|| format!("Feature {reference} index has no linux/arm64 manifest"))?
             .to_owned();
         let url = format!("https://{api_host}/v2/{repo}/manifests/{digest}");
         (manifest, token) = registry_json(&url, reference, &body_path, &headers_path)?;
@@ -530,7 +525,10 @@ fn fetch_and_stage_oci_feature(
         .get("layers")
         .and_then(Value::as_array)
         .with_context(|| format!("Feature {reference} manifest has no layers"))?;
-    ensure!(!layers.is_empty(), "Feature {reference} manifest has no layers");
+    ensure!(
+        !layers.is_empty(),
+        "Feature {reference} manifest has no layers"
+    );
     let layer = layers
         .iter()
         .find(|layer| {
@@ -619,14 +617,17 @@ fn fetch_and_stage_oci_feature(
         );
         let clean = name.trim_end_matches('/');
         ensure!(
-            !clean.starts_with('/')
-                && !clean.split('/').any(|part| part == ".."),
+            !clean.starts_with('/') && !clean.split('/').any(|part| part == ".."),
             "Feature {reference} archive contains an unsafe path ({name}); refusing it"
         );
     }
     let raw_dir = scratch.join(format!("feature-{index}-raw"));
-    fs::create_dir_all(&raw_dir)
-        .with_context(|| format!("Could not create feature extraction folder {}", raw_dir.display()))?;
+    fs::create_dir_all(&raw_dir).with_context(|| {
+        format!(
+            "Could not create feature extraction folder {}",
+            raw_dir.display()
+        )
+    })?;
     let extracted = Command::new("/usr/bin/tar")
         .args(["-xzf"])
         .arg(&blob_path)
@@ -651,26 +652,24 @@ fn fetch_and_stage_oci_feature(
 fn stage_features(plan: &Plan) -> Result<(FeatureStage, Vec<(String, String)>)> {
     let stage = feature_stage()?;
     let features_dir = stage.dir.join("features");
-    fs::create_dir_all(&features_dir)
-        .with_context(|| format!("Could not create feature staging {}", features_dir.display()))?;
+    fs::create_dir_all(&features_dir).with_context(|| {
+        format!(
+            "Could not create feature staging {}",
+            features_dir.display()
+        )
+    })?;
     let mut budget = (0usize, 0u64);
     let mut feature_env: Vec<(String, String)> = Vec::new();
     for (index, feature) in plan.features.iter().enumerate() {
         let dest = features_dir.join(index.to_string());
         match &feature.id {
             FeatureId::Local(path) => {
-                copy_feature_tree(path, &dest, &mut budget).with_context(|| {
-                    format!("Could not stage local feature {}", path.display())
-                })?;
+                copy_feature_tree(path, &dest, &mut budget)
+                    .with_context(|| format!("Could not stage local feature {}", path.display()))?;
             }
             FeatureId::Oci(reference) => {
-                let env = fetch_and_stage_oci_feature(
-                    reference,
-                    index,
-                    &stage.dir,
-                    &dest,
-                    &mut budget,
-                )?;
+                let env =
+                    fetch_and_stage_oci_feature(reference, index, &stage.dir, &dest, &mut budget)?;
                 feature_env.extend(env);
             }
         }
@@ -730,16 +729,29 @@ pub(super) fn run_up(provider: Provider, input: &str) -> Result<Value> {
     if plan.has_features() {
         let base_ref = if let Some(build_plan) = &plan.build {
             let base_tag = plan.features_base_tag();
-            build_image(&plan, &base_tag, &build_plan.context, &build_plan.dockerfile)
-                .with_context(|| {
-                    format!("build features base image {base_tag} (Dockerfile {})", build_plan.dockerfile.display())
-                })?;
+            build_image(
+                &plan,
+                &base_tag,
+                &build_plan.context,
+                &build_plan.dockerfile,
+            )
+            .with_context(|| {
+                format!(
+                    "build features base image {base_tag} (Dockerfile {})",
+                    build_plan.dockerfile.display()
+                )
+            })?;
             lines.push(format!("built base image {base_tag}"));
             base_tag
         } else {
             let base = plan
                 .base_image_ref()
-                .with_context(|| format!("devcontainer {} has no base image for its features", plan.container))?
+                .with_context(|| {
+                    format!(
+                        "devcontainer {} has no base image for its features",
+                        plan.container
+                    )
+                })?
                 .to_owned();
             if image_present(docker, &base) {
                 lines.push(format!("image {base} is already present; pull skipped"));
@@ -754,8 +766,11 @@ pub(super) fn run_up(provider: Provider, input: &str) -> Result<Value> {
             lines.push(format!("staged feature {}", feature.id.label()));
         }
         let generated = stage.dir.join("Dockerfile.features");
-        fs::write(&generated, plan.features_dockerfile(&base_ref, &feature_env))
-            .with_context(|| format!("Could not write {}", generated.display()))?;
+        fs::write(
+            &generated,
+            plan.features_dockerfile(&base_ref, &feature_env),
+        )
+        .with_context(|| format!("Could not write {}", generated.display()))?;
         let final_tag = plan.features_tag();
         build_image(&plan, &final_tag, &stage.dir, &generated)
             .with_context(|| format!("build devcontainer image {final_tag} with features"))?;
@@ -765,7 +780,12 @@ pub(super) fn run_up(provider: Provider, input: &str) -> Result<Value> {
             plan.features.len()
         ));
     } else if let Some(build_plan) = &plan.build {
-        build_image(&plan, &build_plan.tag, &build_plan.context, &build_plan.dockerfile)?;
+        build_image(
+            &plan,
+            &build_plan.tag,
+            &build_plan.context,
+            &build_plan.dockerfile,
+        )?;
         lines.push(format!("built image {}", build_plan.tag));
     } else if image_present(docker, &plan.image_ref()) {
         lines.push(format!(
@@ -913,8 +933,8 @@ pub(super) fn run_down(provider: Provider, input: &str) -> Result<Value> {
     // below is the real check and reports any remaining problem.
     let stop_args = down_stop_args(&plan.container);
     let stop_refs: Vec<&str> = stop_args.iter().map(String::as_str).collect();
-    let mut stop_cmd = command(docker, &stop_refs)
-        .with_context(|| format!("stop for {}", plan.container))?;
+    let mut stop_cmd =
+        command(docker, &stop_refs).with_context(|| format!("stop for {}", plan.container))?;
     let stopped = capture(&mut stop_cmd, Duration::from_secs(120))?;
     if stopped.code == Some(0) {
         lines.push(format!("stopped container {}", plan.container));

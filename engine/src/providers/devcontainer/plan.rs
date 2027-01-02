@@ -332,9 +332,8 @@ impl Plan {
         for (index, feature) in self.features.iter().enumerate() {
             let dest = format!("/tmp/kiln-devcontainer-features/{index}");
             out.push_str(&format!("COPY features/{index} {dest}\n"));
-            let mut run = format!(
-                "RUN chmod -R 0755 {dest} && cd {dest} && chmod +x ./install.sh && "
-            );
+            let mut run =
+                format!("RUN chmod -R 0755 {dest} && cd {dest} && chmod +x ./install.sh && ");
             for (name, value) in &feature.options {
                 let mut quoted = String::new();
                 push_quoted(&mut quoted, value);
