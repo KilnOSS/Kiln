@@ -242,7 +242,7 @@ final class LocalDomainsInstaller: ObservableObject {
     }
 
     static let shared = LocalDomainsInstaller()
-    static var currentBase: String {
+    nonisolated static var currentBase: String {
         DomainHost.normalizeBase(
             UserDefaults.standard.string(forKey: "kiln.domainsProxy.baseDomain") ?? ""
         ) ?? DomainHost.defaultBase
