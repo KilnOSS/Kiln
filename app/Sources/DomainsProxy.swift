@@ -100,17 +100,17 @@ final class DomainsProxy: ObservableObject {
         dnsServer?.update(names: Self.dnsNames(containers))
     }
 
-    func start(port: UInt16 = DomainsProxy.defaultPort) {
+    func start(port: UInt16 = DomainsProxy.defaultPort, httpsPort: UInt16 = DomainsProxy.httpsPort) {
         startHTTP(port: port)
         startDNS()
-        startHTTPS()
+        startHTTPS(port: httpsPort)
     }
 
     /// Stops every listener. Used after install/uninstall so a new certificate
     /// or resolver state is picked up without a relaunch.
-    func restart(port: UInt16 = DomainsProxy.defaultPort) {
+    func restart(port: UInt16 = DomainsProxy.defaultPort, httpsPort: UInt16 = DomainsProxy.httpsPort) {
         stop()
-        start(port: port)
+        start(port: port, httpsPort: httpsPort)
     }
 
     private func startHTTP(port: UInt16) {
@@ -127,7 +127,7 @@ final class DomainsProxy: ObservableObject {
         }
     }
 
-    private func startHTTPS() {
+    private func startHTTPS(port: UInt16 = DomainsProxy.httpsPort) {
         guard httpsServer == nil else { return }
         guard let identity = DomainCertificates.loadIdentity() else {
             httpsStatus = .unavailable("Install the local CA to enable HTTPS")
@@ -135,7 +135,7 @@ final class DomainsProxy: ObservableObject {
         }
         httpsStatus = .starting
         let server = ProxyServer(
-            port: Self.httpsPort, hosts: Self.hostMap(containers), identity: identity
+            port: port, hosts: Self.hostMap(containers), identity: identity
         ) { [weak self] event in
             Task { @MainActor in self?.handleHTTPS(event) }
         }
