@@ -127,19 +127,18 @@ jobs:
             if [ -n "$changelog_section" ]; then
               printf '%s\n\n' "$changelog_section"
             fi
-            cat <<EOF
-## Downloads
-
-- \`Kiln-${version}.dmg\` — open and drag Kiln to Applications.
-- \`Kiln-${version}.zip\` — zipped app bundle.
-- SHA-256 checksums (\`Kiln-${version}.dmg.sha256\`, \`Kiln-${version}.zip.sha256\`) are attached alongside both.
-
-## Requirements and signing
-
-Apple Silicon Mac, macOS 14+. Apple Container is the default runtime; Docker VM, Kubernetes and Linux machines are optional.
-
-${notes}
-EOF
+            printf '%s\n' \
+              "## Downloads" \
+              "" \
+              "- \`Kiln-${version}.dmg\` — open and drag Kiln to Applications." \
+              "- \`Kiln-${version}.zip\` — zipped app bundle." \
+              "- SHA-256 checksums (\`Kiln-${version}.dmg.sha256\`, \`Kiln-${version}.zip.sha256\`) are attached alongside both." \
+              "" \
+              "## Requirements and signing" \
+              "" \
+              "Apple Silicon Mac, macOS 14+. Apple Container is the default runtime; Docker VM, Kubernetes and Linux machines are optional." \
+              "" \
+              "${notes}"
           } > "$notes_file"
           assets=(.build/Kiln-*.zip .build/Kiln-*.dmg .build/Kiln-*.sha256)
           if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
