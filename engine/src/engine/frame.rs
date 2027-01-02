@@ -439,7 +439,7 @@ mod tests {
             Input::Data(b"hi".to_vec())
         );
         assert_eq!(
-            decode_input(br#"{"in":"aG\u003d"}"#).unwrap(),
+            decode_input(br#"{"in":"aGk\u003d"}"#).unwrap(),
             Input::Data(b"hi".to_vec())
         );
         // Extra and duplicate fields keep the serde path's answers.

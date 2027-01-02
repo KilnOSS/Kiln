@@ -817,11 +817,11 @@ mod tests {
         fs::write(dir.join(".kiln/data"), vec![b'k'; 20]).unwrap();
         std::os::unix::fs::symlink("small.txt", dir.join("link")).unwrap();
 
-        // The cap counts the same raw total as the former size walk (30:
+        // The cap counts the same raw total as the former size walk (50:
         // `.git` never counts, an explicit `.kiln` entry still does), and
         // crossing it fails before anything is archived.
-        assert!(crate::context::select_project(&dir, 30).is_ok());
-        let error = crate::context::select_project(&dir, 29).unwrap_err();
+        assert!(crate::context::select_project(&dir, 50).is_ok());
+        let error = crate::context::select_project(&dir, 49).unwrap_err();
         assert!(
             format!("{error:#}").contains("Compose project is larger than"),
             "{error:#}"

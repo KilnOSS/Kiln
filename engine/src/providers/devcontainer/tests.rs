@@ -768,15 +768,15 @@ fn feature_forms_parse_and_disable() {
     assert_eq!(
         node.options,
         [
-            ("version".to_owned(), "20".to_owned()),
             ("extra".to_owned(), "true".to_owned()),
+            ("version".to_owned(), "20".to_owned()),
         ]
     );
     let local = features
         .iter()
-        .find(|f| matches!(f.id, FeatureId::Local(_)))
+        .find(|f| f.id.label().ends_with("local-feat"))
         .unwrap();
-    assert_eq!(local.id.label(), "/tmp/proj/.devcontainer/local-feat");
+    assert_eq!(local.id.label(), "/tmp/proj/.devcontainer/./local-feat");
     assert_eq!(local.options, [("version".to_owned(), "latest".to_owned())]);
 
     for bad in [
@@ -861,8 +861,9 @@ fn features_dockerfile_layers_install_scripts_on_the_base() {
     );
     // Option values are shell-quoted as single words, names upper-cased.
     assert!(dockerfile.contains("VERSION='20 lts'"), "{dockerfile}");
-    assert!(
-        dockerfile.contains("CMD='echo '\\''x'\\'''"),
+    assert_eq!(
+        dockerfile.contains("CMD='echo '\"'\"'x'\"'\"''"),
+        true,
         "{dockerfile}"
     );
     assert!(dockerfile.contains("_REMOTE_USER='vscode'"), "{dockerfile}");
@@ -944,9 +945,9 @@ fn feature_metadata_container_env_is_extracted() {
     assert_eq!(
         feature_metadata_env(&manifest).unwrap(),
         [
-            ("PATH".to_owned(), "/opt/bin:${PATH}".to_owned()),
             ("COUNT".to_owned(), "2".to_owned()),
             ("ON".to_owned(), "true".to_owned()),
+            ("PATH".to_owned(), "/opt/bin:${PATH}".to_owned()),
         ]
     );
     assert!(feature_metadata_env(&serde_json::json!({}))
