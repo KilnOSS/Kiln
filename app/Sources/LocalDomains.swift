@@ -138,7 +138,7 @@ enum DomainCertificates {
         prompt = no
 
         [dn]
-        CN = *.kiln.local
+        CN = *.\(LocalDomainsInstaller.currentBase)
 
         [v3_leaf]
         basicConstraints = critical,CA:FALSE
@@ -147,8 +147,8 @@ enum DomainCertificates {
         subjectAltName = @alt
 
         [alt]
-        DNS.1 = *.kiln.local
-        DNS.2 = kiln.local
+        DNS.1 = *.\(LocalDomainsInstaller.currentBase)
+        DNS.2 = \(LocalDomainsInstaller.currentBase)
         """
         try Data(text.utf8).write(to: config, options: .atomic)
         defer {
@@ -242,7 +242,13 @@ final class LocalDomainsInstaller: ObservableObject {
     }
 
     static let shared = LocalDomainsInstaller()
-    static let resolverPath = "/etc/resolver/kiln.local"
+    static var currentBase: String {
+        DomainHost.normalizeBase(
+            UserDefaults.standard.string(forKey: "kiln.domainsProxy.baseDomain") ?? ""
+        ) ?? DomainHost.defaultBase
+    }
+
+    static var resolverPath: String { "/etc/resolver/\(currentBase)" }
     static let resolverContents = """
     nameserver 127.0.0.1
     port 15353

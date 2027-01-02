@@ -93,11 +93,14 @@ final class DomainsProxy: ObservableObject {
     func update(containers: [Item]) {
         self.containers = containers
         let hosts = Self.hostMap(containers)
+        let activeBase = DomainHost.normalizeBase(baseDomain) ?? DomainHost.defaultBase
         currentHosts = hosts
+        server?.updateBaseDomain(activeBase)
         server?.updateHosts(hosts)
+        httpsServer?.updateBaseDomain(activeBase)
         httpsServer?.updateHosts(hosts)
         domainNames = hosts.keys.sorted()
-        dnsServer?.update(names: Self.dnsNames(containers))
+        dnsServer?.update(names: Self.dnsNames(containers, base: activeBase))
     }
 
     func start(port: UInt16 = DomainsProxy.defaultPort, httpsPort: UInt16 = DomainsProxy.httpsPort) {
@@ -225,17 +228,17 @@ final class DomainsProxy: ObservableObject {
     /// Names the DNS responder answers. Every known container is included,
     /// even a stopped one: a bookmark should reach the proxy's 503 page rather
     /// than time out. The apex is resolved only to reach the proxy index.
-    /// Containers with multiple published ports also get `<port>.<name>.kiln.local`.
-    nonisolated static func dnsNames(_ containers: [Item]) -> Set<String> {
-        var names: Set<String> = [DomainHost.base]
+    /// Containers with multiple published ports also get `<port>.<name>.<base>`.
+    nonisolated static func dnsNames(_ containers: [Item], base: String = DomainHost.defaultBase) -> Set<String> {
+        var names: Set<String> = [base]
         for item in containers {
             let label = item.name.lowercased()
             guard !label.isEmpty else { continue }
-            names.insert(label + "." + DomainHost.base)
+            names.insert(label + "." + base)
             let ports = (item.localPorts ?? []).filter { $0 > 0 }
             if ports.count > 1 {
                 for port in ports {
-                    names.insert("\(port).\(label).\(DomainHost.base)")
+                    names.insert("\(port).\(label).\(base)")
                 }
             }
         }
@@ -299,18 +302,25 @@ final class ProxyServer: @unchecked Sendable {
     private let onEvent: @Sendable (Event) -> Void
     private var listener: NWListener?
     private var hosts: [String: [UInt16]]
+    private var baseDomain: String
     private var bridges: [ObjectIdentifier: Bridge] = [:]
 
     init(port: UInt16, hosts: [String: [UInt16]], identity: SecIdentity? = nil,
+         baseDomain: String = DomainHost.defaultBase,
          onEvent: @escaping @Sendable (Event) -> Void) {
         self.port = port
         self.identity = identity
         self.hosts = hosts
+        self.baseDomain = baseDomain
         self.onEvent = onEvent
     }
 
     func updateHosts(_ hosts: [String: [UInt16]]) {
         queue.async { self.hosts = hosts }
+    }
+
+    func updateBaseDomain(_ base: String) {
+        queue.async { self.baseDomain = base }
     }
 
     func start() throws {
@@ -479,7 +489,7 @@ final class ProxyServer: @unchecked Sendable {
                     body: "The request has no Host header.")
             return
         }
-        guard let host = DomainHost.parse(hostValue) else {
+        guard let host = DomainHost.parse(hostValue, base: baseDomain) else {
             respond(bridge, status: 400, reason: "Bad Request",
                     body: "The Host header is not a valid Kiln domain.")
             return
