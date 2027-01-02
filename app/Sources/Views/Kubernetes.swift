@@ -448,14 +448,14 @@ struct PodLogSheet: View {
 
     @State private var text = ""
     @State private var query = ""
+    @State private var shown = K8sLogText.result("", query: "")
     @State private var lines = 500
     @State private var busy = false
     @State private var error: String?
     @FocusState private var searchFocused: Bool
 
     var body: some View {
-        let shown = K8sLogText.result(text, query: query)
-        return VStack(spacing: 0) {
+        VStack(spacing: 0) {
             HStack(spacing: 10) {
                 Image(systemName: "text.alignleft")
                     .font(.title3)
@@ -553,6 +553,13 @@ struct PodLogSheet: View {
             .padding(.vertical, 10)
         }
         .frame(width: 780, height: 540)
+        .onAppear { shown = K8sLogText.result(text, query: query) }
+        .onChange(of: text) { _, newText in
+            shown = K8sLogText.result(newText, query: query)
+        }
+        .onChange(of: query) { _, newQuery in
+            shown = K8sLogText.result(text, query: newQuery)
+        }
         .task(id: lines) { await load() }
     }
 
