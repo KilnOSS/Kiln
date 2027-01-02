@@ -99,7 +99,10 @@ final class DomainsProxy: ObservableObject {
         server?.updateHosts(hosts)
         httpsServer?.updateBaseDomain(activeBase)
         httpsServer?.updateHosts(hosts)
-        domainNames = hosts.keys.sorted()
+        let nextDomainNames = hosts.keys.sorted()
+        if domainNames != nextDomainNames {
+            domainNames = nextDomainNames
+        }
         dnsServer?.update(names: Self.dnsNames(containers, base: activeBase))
     }
 
